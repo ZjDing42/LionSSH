@@ -32,6 +32,7 @@ pub const PUBLIC_METHODS: &[&str] = &[
     "set-language",
     "save-profile",
     "delete-profile",
+    "reorder-profiles",
     "connect",
     "test-connection",
     "cancel-test-connection",
@@ -1100,6 +1101,24 @@ impl Service {
             }
             return Ok(result);
         }
+        if method == "reorder-profiles" {
+            if args.len() != 1 {
+                return Err("设备顺序参数无效".into());
+            }
+            let values = args[0].as_array().ok_or("设备顺序格式不正确")?;
+            let mut ids = Vec::with_capacity(values.len());
+            for value in values {
+                ids.push(value.as_str().ok_or("设备顺序格式不正确")?.to_owned());
+            }
+            let profiles = self
+                .store
+                .lock()
+                .await
+                .as_mut()
+                .unwrap()
+                .reorder(&ids)?;
+            return Ok(Value::Array(profiles));
+        }
         let id = string_argument(&args, 0, "设备标识")?.to_string();
         self.profile(&id).await?;
         if method.starts_with("terminal-") {
@@ -1770,6 +1789,43 @@ mod tests {
             std::fs::read(directory.join("credentials.json")).unwrap(),
             before
         );
+        service.shutdown().await;
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reorder_profiles_persists_new_order_and_validates_input() {
+        let (directory, service, mut first) = fixture();
+        first["id"] = json!("a");
+        first["name"] = json!("Alpha");
+        let mut second = first.clone();
+        second["id"] = json!("b");
+        second["name"] = json!("Beta");
+        service.request("save-profile", vec![first]).await.unwrap();
+        service.request("save-profile", vec![second]).await.unwrap();
+
+        let reordered = service
+            .request("reorder-profiles", vec![json!(["b", "a"])])
+            .await
+            .unwrap();
+        let ids: Vec<&str> = reordered
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["b", "a"]);
+
+        assert!(service
+            .request("reorder-profiles", vec![json!("not-an-array")])
+            .await
+            .is_err());
+
+        let stored: Value =
+            serde_json::from_slice(&std::fs::read(directory.join("profiles.json")).unwrap())
+                .unwrap();
+        assert_eq!(stored[0]["id"], "b");
+        assert_eq!(stored[1]["id"], "a");
         service.shutdown().await;
         std::fs::remove_dir_all(directory).unwrap();
     }

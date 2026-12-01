@@ -260,6 +260,7 @@ export interface LionApi {
   onLanguage?(callback: (language: LanguageState) => void): () => void;
   saveProfile(profile: Profile, secrets?: Secrets): Promise<Profile>;
   deleteProfile(id: string): Promise<void>;
+  reorderProfiles?(ids: string[]): Promise<Profile[]>;
   connect(id: string, secrets?: Secrets): Promise<void>;
   testConnection(id: string, profile: Profile, secrets?: Secrets, throughHopId?: string): Promise<ConnectionTestResult>;
   cancelTestConnection(id: string): Promise<void>;

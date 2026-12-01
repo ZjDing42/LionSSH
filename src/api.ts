@@ -57,6 +57,7 @@ function createTauriApi(): LionApi {
     onLanguage: callback => subscribe('lion:language', callback),
     saveProfile: (profile, secrets) => request('save-profile', profile, secrets),
     deleteProfile: id => request('delete-profile', id),
+    reorderProfiles: ids => request('reorder-profiles', ids),
     connect: (id, secrets) => request('connect', id, secrets),
     testConnection: (id, profile, secrets, through) => request('test-connection', id, profile, secrets, through),
     cancelTestConnection: id => request('cancel-test-connection', id),

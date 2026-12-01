@@ -251,9 +251,17 @@ h1, h2, p { margin: 0; }
   font-weight: 600;
   color: var(--text-subtle);
 }
-.server-list { overflow-y: auto; min-height: 0; padding: 2px 0; }
+.server-list {
+  position: relative;
+  overflow-y: auto;
+  overflow-x: clip;
+  min-height: 0;
+  margin: 0 -8px;
+  padding: 4px 8px;
+}
 .server-item {
   position: relative;
+  z-index: 1;
   display: flex;
   align-items: flex-start;
   gap: 10px;
@@ -274,10 +282,103 @@ h1, h2, p { margin: 0; }
   display: flex;
   justify-content: center;
   align-items: center;
-  margin-top: 2px;
+  width: 28px;
+  height: 28px;
+  margin: -3px -2px 0 -4px;
+  flex-shrink: 0;
+  border-radius: var(--radius-sm);
   color: var(--icon-muted);
+  transition: background-color .15s ease, color .15s ease, transform .18s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.server-item-icon.draggable {
+  cursor: grab;
+  touch-action: none;
+}
+.server-item-icon.draggable:hover {
+  background: var(--accent-soft);
+  color: var(--primary-bg);
+  transform: scale(1.06);
 }
 .server-item.selected .server-item-icon { color: var(--nav-active-fg); }
+.server-item.selected .server-item-icon.draggable:hover {
+  background: rgba(255, 255, 255, 0.18);
+  color: var(--nav-active-fg);
+}
+[data-theme="light"] .server-item.selected .server-item-icon.draggable:hover {
+  background: rgba(25, 118, 210, 0.14);
+  color: var(--nav-active-fg);
+}
+.server-item.is-dragging .server-item-icon.draggable {
+  cursor: grabbing;
+  background: var(--accent-soft);
+  color: var(--primary-bg);
+  transform: scale(1.04);
+}
+.server-item.selected.is-dragging .server-item-icon.draggable {
+  background: rgba(255, 255, 255, 0.18);
+  color: var(--nav-active-fg);
+}
+[data-theme="light"] .server-item.selected.is-dragging .server-item-icon.draggable {
+  background: rgba(25, 118, 210, 0.14);
+  color: var(--nav-active-fg);
+}
+html.reordering-servers,
+html.reordering-servers * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
+.server-drop-slot {
+  position: absolute;
+  top: 0;
+  left: 8px;
+  right: 8px;
+  z-index: 0;
+  border-radius: var(--radius-md);
+  background: var(--accent-soft);
+  border: 1.5px dashed var(--primary-bg);
+  opacity: 0.65;
+  pointer-events: none;
+  will-change: translate;
+  transition: translate 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease;
+}
+.server-item.is-reordering-sibling {
+  pointer-events: none;
+  opacity: 0.88;
+  will-change: translate;
+  transition: translate 240ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
+}
+.server-item.is-dragging {
+  z-index: 20;
+  pointer-events: none;
+  scale: 1.025;
+  background: var(--surface);
+  box-shadow: 0 14px 30px -8px rgba(15, 23, 42, 0.24), 0 0 0 1.5px var(--primary-bg);
+  will-change: translate, scale;
+  transition: scale 180ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 180ms ease, background-color 180ms ease;
+}
+[data-theme="dark"] .server-item.is-dragging {
+  background: var(--surface-elevated);
+  box-shadow: 0 16px 34px -8px rgba(0, 0, 0, 0.62), 0 0 0 1.5px var(--primary-bg);
+}
+.server-item.selected.is-dragging {
+  background: var(--nav-active-bg);
+}
+.server-item.is-settling {
+  z-index: 20;
+  pointer-events: none;
+  scale: 1;
+  background: var(--surface);
+  box-shadow: 0 4px 12px -4px rgba(15, 23, 42, 0.1);
+  will-change: translate, scale;
+  transition: translate 220ms cubic-bezier(0.22, 1, 0.36, 1), scale 220ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 220ms ease, background-color 220ms ease;
+}
+[data-theme="dark"] .server-item.is-settling {
+  background: var(--surface-elevated);
+  box-shadow: 0 4px 12px -4px rgba(0, 0, 0, 0.35);
+}
+.server-item.selected.is-settling {
+  background: var(--nav-active-bg);
+}
 .server-item-text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
 .server-item-text strong {
   font-size: 13px;
@@ -1865,4 +1966,5 @@ h1, h2, p { margin: 0; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
   .terminal-surface .xterm-cursor { animation: none !important; }
+  .server-drop-slot, .server-item.is-reordering-sibling, .server-item.is-dragging, .server-item.is-settling { transition: none !important; }
 }

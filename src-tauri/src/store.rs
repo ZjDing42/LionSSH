@@ -336,6 +336,43 @@ impl Store {
         Ok(())
     }
 
+    pub fn reorder(&mut self, ids: &[String]) -> Result<Vec<Value>, String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut reordered = Vec::with_capacity(self.profiles.len());
+        for id in ids {
+            if seen.insert(id.as_str()) {
+                if let Some(profile) = self
+                    .profiles
+                    .iter()
+                    .find(|profile| profile["id"].as_str() == Some(id.as_str()))
+                {
+                    reordered.push(profile.clone());
+                }
+            }
+        }
+        for profile in &self.profiles {
+            let id = profile["id"].as_str().unwrap_or("");
+            if seen.insert(id) {
+                reordered.push(profile.clone());
+            }
+        }
+        let unchanged = self
+            .profiles
+            .iter()
+            .map(|profile| profile["id"].as_str())
+            .eq(reordered.iter().map(|profile| profile["id"].as_str()));
+        if unchanged {
+            return Ok(self.public_profiles());
+        }
+        let previous_profiles = self.profiles.clone();
+        self.profiles = reordered;
+        if let Err(error) = self.persist() {
+            self.profiles = previous_profiles;
+            return Err(error);
+        }
+        Ok(self.public_profiles())
+    }
+
     pub fn connected_profile_ids(&self) -> Vec<String> {
         let saved = self.settings["connectedProfileIds"].as_array();
         self.profiles
@@ -870,5 +907,72 @@ mod tests {
         let data: Value =
             serde_json::from_slice(&fs::read(fixture.0.join(FILES[2])).unwrap()).unwrap();
         assert_eq!(data, json!({"192.0.2.10:22":["SHA256:fixture"]}));
+    }
+
+    #[test]
+    fn reordering_profiles_persists_order_and_preserves_fields_and_secrets() {
+        let fixture = Fixture::new();
+        let mut p1 = profile();
+        p1["id"] = json!("p1");
+        p1["name"] = json!("Server 1");
+        p1["extension"] = json!({"future": "kept"});
+        let mut p2 = profile();
+        p2["id"] = json!("p2");
+        p2["name"] = json!("Server 2");
+        let mut p3 = profile();
+        p3["id"] = json!("p3");
+        p3["name"] = json!("Server 3");
+        fs::write(fixture.0.join(FILES[0]), json!([p1, p2, p3]).to_string()).unwrap();
+        fs::write(fixture.0.join(FILES[1]), r#"{"p1":"native:v1:secret"}"#).unwrap();
+
+        let mut store = fixture.open();
+        let reordered = store
+            .reorder(&["p3".into(), "p1".into(), "p2".into()])
+            .unwrap();
+        let returned_ids: Vec<&str> = reordered
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(returned_ids, vec!["p3", "p1", "p2"]);
+        assert_eq!(reordered[1]["hasSavedSecret"], true);
+
+        let reopened = fixture.open();
+        let persisted_ids: Vec<String> = reopened
+            .public_profiles()
+            .into_iter()
+            .map(|item| item["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(persisted_ids, vec!["p3", "p1", "p2"]);
+        let raw: Value =
+            serde_json::from_slice(&fs::read(fixture.0.join(FILES[0])).unwrap()).unwrap();
+        assert_eq!(raw[1]["extension"], json!({"future": "kept"}));
+        assert_eq!(reopened.secrets["p1"], "native:v1:secret");
+    }
+
+    #[test]
+    fn reordering_with_missing_duplicate_or_unknown_ids_preserves_all_profiles() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        for id in ["p1", "p2", "p3"] {
+            let mut item = profile();
+            item["id"] = json!(id);
+            item["name"] = json!(id);
+            store.save(&item, None).unwrap();
+        }
+        let reordered = store
+            .reorder(&["p3".into(), "unknown".into(), "p3".into()])
+            .unwrap();
+        let ids: Vec<String> = reordered
+            .into_iter()
+            .map(|item| item["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ids, vec!["p3", "p1", "p2"]);
+        let persisted_ids: Vec<String> = fixture
+            .open()
+            .public_profiles()
+            .into_iter()
+            .map(|item| item["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(persisted_ids, vec!["p3", "p1", "p2"]);
     }
 }

@@ -9,6 +9,7 @@ import { gpuUsers } from './gpu-process';
 import { api as desktopApi } from './api';
 import { applyLanguage, language, message, resolveLanguage, t } from './i18n';
 import { useCardHeight } from './useCardHeight';
+import { useServerReorder } from './useServerReorder';
 import type { LanguagePreference, LanguageState } from './types';
 import type { CodexState, GpuCard, GpuSettings, HostKeyRequest, JobCancelPreview, Profile, JumpHost, LoginSecret, Secrets, ServerState, ShutdownNotice, SlurmJob, SlurmScope, ThemePreference, ThemeState, TmpCleanupPreview, Tunnel, UpdateState } from './types';
 const api = window.lion ?? desktopApi;
@@ -55,6 +56,23 @@ const {
     startResize: startSlurmResize, moveResize: moveSlurmResize, finishResize: finishSlurmResize,
     resizeKey: resizeSlurmKey, resetHeight: resetSlurmHeight,
 } = useCardHeight('lion-slurm-card-height');
+const serverListElement = ref<HTMLElement | null>(null);
+function commitServerReorder(nextProfiles: Profile[], orderedIds: string[]) {
+    const previous = [...profiles.value];
+    profiles.value = nextProfiles;
+    if (api?.reorderProfiles) {
+        void api.reorderProfiles(orderedIds).catch(error => {
+            profiles.value = previous;
+            notify(() => t("无法保存设备顺序：{0}", { "0": message(cleanError(error)) }), true);
+        });
+    }
+}
+const serverReorder = useServerReorder({
+    listElement: serverListElement,
+    profiles,
+    isDisabled: () => Boolean(shutdown.value || anyModal.value),
+    onCommit: commitServerReorder,
+});
 const notices = ref<{
     id: number;
     message: string | (() => string);
@@ -690,6 +708,11 @@ async function cleanupTmpConfirmed() {
     else
         tmpCleanup.value = null;
 }
+function clickProfile(profile: Profile) {
+    if (serverReorder.consumeSuppressedClick())
+        return;
+    selectProfile(profile);
+}
 function selectProfile(profile: Profile) {
     if (selectedId.value !== profile.id) {
         jobCancellation.value = null;
@@ -944,6 +967,8 @@ function keyHandler(event: KeyboardEvent) {
         return;
     }
     if (event.key === 'Escape') {
+        if (serverReorder.isDragging.value)
+            return;
         if (hostRequest.value)
             return;
         if (jobLog.value)
@@ -1096,9 +1121,10 @@ onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clock
         <div><strong>Lion <span>SSH</span></strong></div>
       </div>
       <div class="sidebar-section-title"><span>{{ t('我的设备') }}</span><button class="icon-button subtle" :title="t('添加设备')" :aria-label="t('添加设备')" @click="openDevice()"><Icon name="plus" :size="18" /></button></div>
-      <div class="server-list">
-        <button v-for="profile in profiles" :key="profile.id" class="server-item" :class="{ selected: selectedId === profile.id }" @click="selectProfile(profile)">
-          <span class="server-item-icon"><Icon name="server" :size="19" /></span>
+      <div ref="serverListElement" class="server-list" :class="{ 'is-reordering': serverReorder.isDragging.value }">
+        <div v-if="serverReorder.dropSlotStyle.value" class="server-drop-slot" :style="serverReorder.dropSlotStyle.value" aria-hidden="true" />
+        <button v-for="(profile, index) in profiles" :key="profile.id" class="server-item" :class="[{ selected: selectedId === profile.id }, serverReorder.itemClasses(profile.id)]" :style="serverReorder.itemStyle(profile.id, index)" @click="clickProfile(profile)">
+          <span class="server-item-icon" :class="{ draggable: profiles.length > 1 }" :title="profiles.length > 1 ? t('拖动以调整顺序') : undefined" @pointerdown="serverReorder.startDrag($event, profile.id, index)"><Icon name="server" :size="19" /></span>
           <span class="server-item-text"><strong>{{ profile.name }}</strong><small>{{ profile.host }}</small><span class="server-item-status"><i class="status-dot" :class="statusClass(getState(profile).status)" />{{ statusLabel(getState(profile).status) }}<span v-if="sampleIsFresh(profile, getState(profile))" class="sidebar-gpu">{{ getState(profile).gpu.initialConfirming ? t("确认空闲中") : getState(profile).gpu.idleCount + t(" 张空闲") }}</span></span></span>
           <Icon v-if="selectedId === profile.id" name="chevron" :size="15" />
         </button>

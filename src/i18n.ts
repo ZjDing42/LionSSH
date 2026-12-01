@@ -476,6 +476,8 @@ const translations: Record<string, string> = {
   "跳板机不存在": "Jump host not found",
   "跳板机配置格式不正确": "Invalid jump host settings",
   "跳板机凭据格式不正确": "Invalid jump host credentials",
+  '拖动以调整顺序': 'Drag to reorder',
+  '无法保存设备顺序：{0}': 'Could not save device order: {0}',
   ...terminalTranslations,
   ...fileTranslations,
 };
