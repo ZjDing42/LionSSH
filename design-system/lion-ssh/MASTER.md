@@ -2,16 +2,16 @@
 
 ## 1. Visual Direction
 Inspired directly by **Clash Verge Rev**'s mature Tauri desktop aesthetic:
-- **Light Mode**: Crisp light-white sidebar (`#fafbfd`), soft cool-gray canvas (`#eff1f5`), borderless pure-white elevated cards (`#ffffff`) with gentle ambient lift, ice-blue active navigation blocks (`#d6e7fa`), and vivid Verge Blue (`#1e88e5` / `#1976d2`) interactive controls.
-- **Dark Mode**: Restrained matte charcoal canvas (`#1b1d24`), balanced dark-slate sidebar (`#262832`) and cards (`#252731`), deep-blue active navigation blocks (`#224e85`), and crisp unified Verge Blue + Warm Orange telemetry accents.
+- **Light Mode**: Soft off-white sidebar (`#eff2f6`), muted cool-gray canvas (`#e8edf3`), low-glare mist-white cards (`#f5f7fa`) with subtle ambient lift, dusty-sky active navigation blocks (`#dbe6f3`), and calm Slate Blue (`#4277b0` / `#3a71aa`) interactive controls.
+- **Dark Mode**: Low-contrast matte charcoal canvas (`#22252d`), gentle slate-gray sidebar (`#282c35`) and cards (`#2a2e38`) with soft off-white text (`#cfd6e0`), dusty-navy active navigation blocks (`#2f4763`), and muted Blue + Warm Amber telemetry accents.
 
 ---
 
 ## 2. Core Principles
 - **Surface Hierarchy via Contrast, Not Heavy Borders**: Floating cards rely on canvas-to-surface tone separation and subtle elevation rather than harsh 1px grids.
-- **Unified Action Language**: Solid Verge Blue (`#1e88e5`) for primary buttons, active tabs/scopes, and switches; crisp blue-outlined buttons (`--outline-btn-border`) for card-header secondary actions.
-- **Borderless Soft-Tinted Section Icons**: `32px` rounded-8 tinted badges (warm orange for GPU telemetry, soft blue for Storage/Slurm/Tunnels/Tools, neutral gray for Events) with crisp `15px` headings.
-- **Plump `6px` Dual-Color GPU Meters**: Verge Blue (`#1e88e5` / `#2196f3`) for GPU Utilization and Warm Orange (`#ea7c1f` / `#f59e42`) for VRAM usage. Idle GPUs stay clean neutral without flooding the entire card green.
+- **Unified Action Language**: Calm Slate Blue (`#4277b0` light / `#3e74ae` dark) for primary buttons, active tabs/scopes, and switches; soft blue-outlined buttons (`--outline-btn-border`) for card-header secondary actions.
+- **Borderless Soft-Tinted Section Icons**: `32px` rounded-8 tinted badges (warm amber for GPU telemetry, soft blue for Storage/Slurm/Tunnels/Tools, neutral gray for Events) with crisp `15px` headings.
+- **Plump `6px` Dual-Color GPU Meters**: Muted Steel Blue (`#4d86c2` / `#5592cf`) for GPU Utilization and Soft Amber (`#c78846` / `#cc8e4d`) for VRAM usage. Idle GPUs stay clean neutral without flooding the entire card green.
 
 ---
 

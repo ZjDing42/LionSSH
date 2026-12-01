@@ -165,7 +165,7 @@ function applyTheme(next: ThemeState) {
     theme.value = next;
     document.documentElement.dataset.theme = next.resolved;
     document.documentElement.style.colorScheme = next.resolved;
-    document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.setAttribute('content', next.resolved === 'dark' ? '#1b1d24' : '#eff1f5');
+    document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.setAttribute('content', next.resolved === 'dark' ? '#22252d' : '#e8edf3');
     try {
         localStorage.setItem('lion-theme', next.preference);
     }
