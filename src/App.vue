@@ -147,7 +147,7 @@ function applyTheme(next: ThemeState) {
     theme.value = next;
     document.documentElement.dataset.theme = next.resolved;
     document.documentElement.style.colorScheme = next.resolved;
-    document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.setAttribute('content', next.resolved === 'dark' ? '#0b0e14' : '#f4f5f7');
+    document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.setAttribute('content', next.resolved === 'dark' ? '#0e0e10' : '#f4f4f2');
     try {
         localStorage.setItem('lion-theme', next.preference);
     }
@@ -1285,8 +1285,8 @@ onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clock
 .credential-hop > strong { color: var(--text-secondary); font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
 .credential-modal { max-height: 85vh; overflow-y: auto; }
 
-.language-control { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; color: var(--text-subtle); font-size: 11px; font-weight: 500; }
-.language-control select { min-width: 104px; max-width: 132px; height: 30px; padding: 0 8px; color: var(--text); background: var(--surface); border: 1px solid var(--surface-border); border-radius: var(--radius-sm); font: inherit; font-size: 12px; cursor: pointer; transition: border-color .16s, box-shadow .16s; }
+.language-control { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 9px; color: var(--text-subtle); font-size: 11px; font-weight: 500; }
+.language-control select { min-width: 104px; max-width: 132px; height: 28px; padding: 0 8px; color: var(--text); background: var(--surface); border: 1px solid var(--surface-border); border-radius: var(--radius-sm); font: inherit; font-size: 11.5px; cursor: pointer; transition: border-color .16s, box-shadow .16s; }
 .language-control select:hover:not(:disabled) { border-color: var(--accent-border); }
 .language-control select:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 </style>

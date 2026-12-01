@@ -181,7 +181,7 @@ onMounted(() => {
     cols: props.session.cols || 100, rows: props.session.rows || 28,
     fontFamily: '"Cascadia Mono", "Cascadia Code", "JetBrains Mono", Consolas, "SFMono-Regular", Menlo, monospace',
     fontSize: 14, lineHeight: 1.25, cursorBlink: !reducedMotion.matches, cursorStyle: 'block', cursorInactiveStyle: 'outline', scrollback: 5000,
-    theme: { background: '#0d1117', foreground: '#e5eaf2', cursor: '#60a5fa', cursorAccent: '#0d1117', selectionBackground: '#264f78aa', black: '#1b2330', red: '#ed8796', green: '#8cd4ae', yellow: '#e9c58d', blue: '#85acf4', magenta: '#c7a0ed', cyan: '#8bd7df', white: '#d5dce8', brightBlack: '#7b879b', brightRed: '#f7a7b2', brightGreen: '#b0e7c9', brightYellow: '#f4dca9', brightBlue: '#b4ccff', brightMagenta: '#dbbdf5', brightCyan: '#b3e9ee', brightWhite: '#ffffff' },
+    theme: { background: '#111113', foreground: '#ececef', cursor: '#d4d4d8', cursorAccent: '#111113', selectionBackground: '#2e3340', black: '#1b2330', red: '#ed8796', green: '#8cd4ae', yellow: '#e9c58d', blue: '#85acf4', magenta: '#c7a0ed', cyan: '#8bd7df', white: '#d5dce8', brightBlack: '#7b879b', brightRed: '#f7a7b2', brightGreen: '#b0e7c9', brightYellow: '#f4dca9', brightBlue: '#b4ccff', brightMagenta: '#dbbdf5', brightCyan: '#b3e9ee', brightWhite: '#ffffff' },
     disableStdin: !writable.value,
     rightClickSelectsWord: false,
     linkHandler: { activate: openWebLink, allowNonHttpProtocols: false },
