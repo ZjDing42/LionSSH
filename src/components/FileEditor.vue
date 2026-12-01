@@ -33,22 +33,22 @@ let fileDocument: ReturnType<typeof createFileDocument>;
 let generation = 0;
 const theme = EditorView.theme({
   '&': { height: '100%', backgroundColor: 'var(--surface-input)', color: 'var(--text)' },
-  '.cm-scroller': { overflow: 'auto', fontFamily: 'Consolas, Menlo, monospace', fontSize: '13px', lineHeight: '1.65' },
+  '.cm-scroller': { overflow: 'auto', fontFamily: 'var(--font-mono)', fontSize: '13px', lineHeight: '1.65' },
   '.cm-content': { caretColor: 'var(--text)', padding: '12px 0' },
   '.cm-gutters': { backgroundColor: 'var(--surface-soft)', color: 'var(--muted)', borderRight: '1px solid var(--line)' },
   '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: 'transparent' },
-  '.cm-cursor': { borderLeftColor: 'var(--text)' },
+  '.cm-cursor': { borderLeftColor: 'var(--blue)' },
   '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground': { backgroundColor: 'var(--progress-track)' },
   '.cm-panels, .cm-tooltip': { backgroundColor: 'var(--surface-soft)', color: 'var(--text)', borderColor: 'var(--line)' },
   '.cm-panel.cm-search': { padding: '8px 30px 8px 10px', color: 'var(--text)' },
-  '.cm-panel .cm-textfield': { color: 'var(--text)', background: 'var(--surface-input)', border: '1px solid var(--surface-border)', borderRadius: '4px', padding: '4px 6px' },
-  '.cm-panel .cm-button': { color: 'var(--text)', background: 'var(--surface-input)', border: '1px solid var(--surface-border)', borderRadius: '4px', padding: '4px 8px', cursor: 'pointer' },
-  '.cm-panel .cm-button:hover': { background: 'var(--accent-soft)' },
-  '.cm-panel input:focus-visible, .cm-panel button:focus-visible': { outline: '1px solid var(--blue)', outlineOffset: '1px' },
+  '.cm-panel .cm-textfield': { color: 'var(--text)', background: 'var(--surface-input)', border: '1px solid var(--surface-border)', borderRadius: '6px', padding: '4px 8px' },
+  '.cm-panel .cm-button': { color: 'var(--text)', background: 'var(--surface-input)', border: '1px solid var(--surface-border)', borderRadius: '6px', padding: '4px 10px', cursor: 'pointer' },
+  '.cm-panel .cm-button:hover': { background: 'var(--accent-soft)', color: 'var(--blue)' },
+  '.cm-panel input:focus-visible, .cm-panel button:focus-visible': { outline: '2px solid var(--blue)', outlineOffset: '1px' },
   '.cm-panel.cm-search label': { display: 'inline-flex', alignItems: 'center', gap: '4px', margin: '4px 6px' },
   '.cm-panel input[type=checkbox]': { accentColor: 'var(--blue)', margin: '0' },
   '.cm-panel button[name=close]': { color: 'var(--text)', background: 'transparent', top: '5px', right: '5px' },
-  '.cm-searchMatch': { backgroundColor: '#b78b2340' },
+  '.cm-searchMatch': { backgroundColor: 'rgba(245, 158, 11, 0.25)' },
 });
 async function openMenu(event: MouseEvent) {
   event.preventDefault(); event.stopPropagation();

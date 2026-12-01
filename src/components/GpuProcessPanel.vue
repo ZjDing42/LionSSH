@@ -189,32 +189,33 @@ onUnmounted(() => {
 <style scoped>
 .gpu-process-overlay { position: fixed; top: 0; bottom: 0; z-index: 24; display: flex; align-items: center; padding-left: var(--panel-left); padding-right: var(--panel-right); color: var(--text); }
 .gpu-process-overlay.closing { pointer-events: none; }
-.gpu-process-backdrop { position: absolute; inset: 0; background: #17233525; backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); opacity: 0; }
-.gpu-process-panel { position: relative; z-index: 1; visibility: hidden; display: flex; flex-direction: column; width: 100%; height: 50vh; min-height: 240px; max-height: calc(100vh - 40px); color: var(--text); border: 1px solid var(--surface-border); border-radius: 16px; background: var(--surface-soft); box-shadow: 0 20px 70px #0003; overflow: hidden; transform-origin: top left; outline: none; }
+.gpu-process-backdrop { position: absolute; inset: 0; background: var(--backdrop-scrim); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); opacity: 0; }
+.gpu-process-panel { position: relative; z-index: 1; visibility: hidden; display: flex; flex-direction: column; width: 100%; height: 50vh; min-height: 240px; max-height: calc(100vh - 40px); color: var(--text); border: 1px solid var(--surface-border); border-radius: var(--radius-lg); background: var(--surface-soft); box-shadow: var(--shadow-elevated); overflow: hidden; transform-origin: top left; outline: none; }
 .gpu-process-content { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .gpu-process-overlay :deep(.gpu-process-morph) { position: absolute; z-index: 2; isolation: isolate; overflow: hidden; pointer-events: none; color: var(--text); background: var(--surface-soft); transform-origin: top left; will-change: left, top, width, height, filter; }
 .gpu-process-overlay :deep(.gpu-motion-layer) { position: absolute; left: 0; top: 0; margin: 0; min-height: 0; max-height: none; transform-origin: top left; pointer-events: none; box-shadow: none; transition: none; }
-.gpu-process-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 18px 20px; border-bottom: 1px solid var(--line); }
-.gpu-process-header h2 { font-size: 17px; font-weight: 600; color: var(--text); }
-.gpu-process-header p { color: var(--text-subtle); font-size: 11px; margin-top: 5px; }
-.gpu-process-actions { display: flex; gap: 8px; }
+.gpu-process-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 20px; border-bottom: 1px solid var(--line); background: var(--surface); }
+.gpu-process-header h2 { font-size: 16px; font-weight: 700; color: var(--text); }
+.gpu-process-header p { color: var(--text-subtle); font-size: 11px; margin-top: 4px; }
+.gpu-process-actions { display: flex; gap: 6px; }
 .gpu-process-table-wrap { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; background: var(--surface); }
 .gpu-process-table { width: 100%; color: var(--text); border-collapse: collapse; table-layout: fixed; font-size: 12px; }
-.gpu-process-table th, .gpu-process-table td { padding: 11px 13px; text-align: left; border-bottom: 1px solid var(--line); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.gpu-process-table th { position: sticky; top: 0; z-index: 1; background: var(--surface-soft); color: var(--text-secondary); font-weight: 500; }
+.gpu-process-table th, .gpu-process-table td { padding: 11px 14px; text-align: left; border-bottom: 1px solid var(--line); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gpu-process-table th { position: sticky; top: 0; z-index: 1; background: var(--surface-soft); color: var(--text-subtle); font-size: 11px; font-weight: 600; }
 .gpu-process-table th:first-child { width: 88px; }
 .gpu-process-table th:nth-child(2) { width: 30%; }
 .gpu-process-table th:nth-child(4), .gpu-process-table th:nth-child(5) { width: 115px; }
 .gpu-process-table th:nth-child(6), .gpu-process-table th:nth-child(7) { width: 65px; }
-.gpu-process-table td { color: var(--text); font-variant-numeric: tabular-nums; height: 43px; }
+.gpu-process-table td { color: var(--text); font-family: var(--font-mono); font-variant-numeric: tabular-nums; height: 43px; }
+.gpu-process-table td.gpu-process-name { font-family: var(--font-sans); font-weight: 500; }
 .gpu-process-table tbody tr:hover { background: var(--accent-soft); }
-.gpu-process-table .gpu-process-empty { padding: 40px 20px; text-align: center; color: var(--text-subtle); }
+.gpu-process-table .gpu-process-empty { font-family: var(--font-sans); padding: 40px 20px; text-align: center; color: var(--text-subtle); }
 .gpu-stop-button { color: var(--red); }
-.gpu-process-footer { display: flex; justify-content: space-between; gap: 15px; padding: 10px 18px; color: var(--text-subtle); font-size: 11px; border-top: 1px solid var(--line); }
-.gpu-process-message { padding: 9px 18px; color: var(--green); font-size: 12px; overflow-wrap: anywhere; }
-.gpu-process-message.error { color: var(--red); }
-.gpu-stop-backdrop { position: absolute; inset: 0; z-index: 4; display: flex; align-items: center; justify-content: center; background: #14203355; backdrop-filter: blur(3px); padding: 20px; }
+.gpu-process-footer { display: flex; justify-content: space-between; gap: 15px; padding: 10px 18px; color: var(--text-subtle); font-size: 11px; border-top: 1px solid var(--line); background: var(--surface-soft); }
+.gpu-process-message { padding: 9px 18px; color: var(--green); background: var(--green-soft); border-bottom: 1px solid var(--line); font-size: 12px; overflow-wrap: anywhere; }
+.gpu-process-message.error { color: var(--red); background: var(--red-soft); }
+.gpu-stop-backdrop { position: absolute; inset: 0; z-index: 4; display: flex; align-items: center; justify-content: center; background: var(--backdrop-scrim); backdrop-filter: blur(4px); padding: 20px; }
 .gpu-stop-confirm { width: 490px; max-width: 100%; }
-.gpu-stop-confirm .gpu-stop-warning { color: var(--amber); background: var(--surface-soft); padding: 10px 12px; border-radius: 8px; margin-top: 14px; }
+.gpu-stop-confirm .gpu-stop-warning { color: var(--amber); background: var(--amber-soft); border: 1px solid var(--amber-border); padding: 10px 12px; border-radius: var(--radius-sm); margin-top: 14px; }
 @media (max-width: 1050px) { .gpu-process-table { min-width: 700px; } }
 </style>

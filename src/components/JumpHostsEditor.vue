@@ -69,9 +69,9 @@ async function chooseKey(hop: JumpHost) {
 .jump-toolbar,.jump-heading,.jump-controls,.jump-test { display: flex; align-items: center; gap: 8px; }
 .jump-toolbar { justify-content: space-between; }.jump-toolbar>span { font-weight: 600; }
 .jump-hint { color: var(--text-secondary); font-size: 11px; margin: 0; line-height: 1.6; }
-.jump-card { border: 1px solid var(--surface-border); border-radius: 10px; background: var(--surface-input); padding: 12px; }
+.jump-card { border: 1px solid var(--surface-border); border-radius: var(--radius-md); background: var(--surface-soft); padding: 13px; }
 .jump-heading { margin-bottom: 12px; }.jump-toggle { display: flex; align-items: center; gap: 6px; padding: 0; min-width: 0; flex: 1; border: 0; background: transparent; color: var(--text); cursor: pointer; font: inherit; text-align: left; }
-.jump-toggle strong { white-space: nowrap; font-size: 12px; }.jump-toggle span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--text-secondary); }
+.jump-toggle strong { white-space: nowrap; font-size: 12px; font-weight: 600; }.jump-toggle span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 11px; color: var(--text-subtle); }
 .jump-controls { gap: 2px; }.jump-controls .icon-button { width: 26px; height: 26px; }.point-down { transform: rotate(180deg); }
 .jump-fields { border: 0; padding: 0; margin: 0; min-width: 0; display: grid; gap: 14px; }.jump-test { margin-top: 12px; }.jump-test>span { color: var(--text-secondary); font-size: 11px; }
 .jump-fields .field,.jump-fields .segmented-control,.jump-fields .checkbox-row { margin: 0; }

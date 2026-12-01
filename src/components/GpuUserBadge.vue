@@ -36,8 +36,8 @@ onUnmounted(() => { clearTimeout(timer); document.removeEventListener('pointerdo
 .gpu-user-wrap.single-user { pointer-events: none; }
 .gpu-user-wrap.users-open { z-index: 4; }
 .gpu-user-badge { padding: 0; font: inherit; text-align: left; }
-.gpu-user-popover { position: absolute; top: calc(100% + 9px); right: 0; width: 180px; padding: 5px; border: 1px solid var(--surface-border); border-radius: 9px; color: var(--text); background: var(--slurm-sticky-surface); box-shadow: 0 8px 24px #101c3430; cursor: default; animation: gpu-users-enter .11s ease-out; }
-.gpu-user-popover::before { content: ''; position: absolute; top: -5px; right: 24px; width: 7px; height: 7px; transform: rotate(45deg); border-top: 1px solid var(--surface-border); border-left: 1px solid var(--surface-border); background: var(--slurm-sticky-surface); }
+.gpu-user-popover { position: absolute; top: calc(100% + 9px); right: 0; width: 184px; padding: 5px; border: 1px solid var(--surface-border); border-radius: var(--radius-md); color: var(--text); background: var(--surface-elevated); box-shadow: var(--shadow-elevated); cursor: default; animation: gpu-users-enter .11s ease-out; }
+.gpu-user-popover::before { content: ''; position: absolute; top: -5px; right: 24px; width: 8px; height: 8px; transform: rotate(45deg); border-top: 1px solid var(--surface-border); border-left: 1px solid var(--surface-border); background: var(--surface-elevated); }
 .gpu-user-popover::after { content: ''; position: absolute; top: -12px; left: 0; right: 0; height: 12px; }
 .gpu-user-popover p { padding: 5px 9px 7px; color: var(--text-subtle); font-size: 11px; border-bottom: 1px solid var(--line); }
 .gpu-user-popover ul { list-style: none; padding: 3px 0 0; margin: 0; max-height: 220px; overflow: auto; overscroll-behavior: contain; }
