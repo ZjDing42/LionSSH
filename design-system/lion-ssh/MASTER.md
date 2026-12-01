@@ -1,25 +1,17 @@
-# Lion SSH Design System — Direction A (Graphite Dark + Editorial Mineral Light)
+# Lion SSH Design System — Clash Verge Desktop Style
 
 ## 1. Visual Direction
-Lion SSH follows a restrained desktop-tool aesthetic inspired by Linear and Raycast — zero blue-tinted dark slates, zero background glows, zero gradient buttons, zero colored icon boxes, and zero box-in-box nesting:
-
-- **Dark Mode (Neutral Graphite)**: Pure neutral charcoal canvas (`#0e0e10`), rail (`#111113`), surface (`#161619`), and hairline rules (`#252529`), paired with high-contrast monochrome CTAs (`#f4f4f5` / `#09090b`) and calm telemetry accents.
-- **Light Mode (Warm Alabaster + Mineral Accents)**: Warm paper-stone canvas (`#f4f4f2`) and distinct rail (`#ededeb`) with crisp white cards (`#ffffff`), accented by **Mineral Cobalt (`#2f5bea`)**, **Iris Violet (`#7c5cfa`)**, and **Emerald (`#15803d`)** so the daylight UI feels crisp, lively, and well-proportioned without looking washed out or gray-only.
+Inspired directly by **Clash Verge Rev**'s mature Tauri desktop aesthetic:
+- **Light Mode**: Crisp light-white sidebar (`#fafbfd`), soft cool-gray canvas (`#eff1f5`), borderless pure-white elevated cards (`#ffffff`) with gentle ambient lift, ice-blue active navigation blocks (`#d6e7fa`), and vivid Verge Blue (`#1e88e5` / `#1976d2`) interactive controls.
+- **Dark Mode**: Restrained matte charcoal canvas (`#1b1d24`), balanced dark-slate sidebar (`#262832`) and cards (`#252731`), deep-blue active navigation blocks (`#224e85`), and crisp unified Verge Blue + Warm Orange telemetry accents.
 
 ---
 
-## 2. Design Tokens
-
-### Typography
-- **UI & KPI Numbers (`--font-sans`)**: `'Segoe UI Variable Text', 'Segoe UI', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif` with `font-variant-numeric: tabular-nums` for counters and KPI figures.
-- **Technical Mono (`--font-mono`)**: `'Cascadia Mono', 'Cascadia Code', 'JetBrains Mono', 'Fira Code', Consolas, 'SFMono-Regular', Menlo, monospace` — used strictly for hosts, paths, Job IDs, ports, timestamps, SSH fingerprints, and terminal/editor surfaces.
-
-### Geometry & Anti-AI Rules
-- Tight radii: `--radius-xs: 4px`, `--radius-sm: 6px`, `--radius-md: 8px`, `--radius-lg: 9px`.
-- Plain inline section icons (no 28px colored square backgrounds).
-- Clean solid-border sidebar actions (no dashed borders).
-- Horizontal 3-column storage strip separated by 1px vertical rules (no nested cards or full-tile color washes).
-- Idle GPU tiles keep neutral surfaces with a crisp `2.5px` left emerald indicator (`--green`) rather than green background flooding.
+## 2. Core Principles
+- **Surface Hierarchy via Contrast, Not Heavy Borders**: Floating cards rely on canvas-to-surface tone separation and subtle elevation rather than harsh 1px grids.
+- **Unified Action Language**: Solid Verge Blue (`#1e88e5`) for primary buttons, active tabs/scopes, and switches; crisp blue-outlined buttons (`--outline-btn-border`) for card-header secondary actions.
+- **Borderless Soft-Tinted Section Icons**: `32px` rounded-8 tinted badges (warm orange for GPU telemetry, soft blue for Storage/Slurm/Tunnels/Tools, neutral gray for Events) with crisp `15px` headings.
+- **Plump `6px` Dual-Color GPU Meters**: Verge Blue (`#1e88e5` / `#2196f3`) for GPU Utilization and Warm Orange (`#ea7c1f` / `#f59e42`) for VRAM usage. Idle GPUs stay clean neutral without flooding the entire card green.
 
 ---
 
