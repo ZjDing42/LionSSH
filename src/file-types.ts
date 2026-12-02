@@ -10,3 +10,4 @@ export interface FileTransfer {
 }
 export interface FileDrop { type: 'enter' | 'over' | 'leave' | 'drop'; paths?: string[]; sources?: FileLocation[]; x?: number; y?: number; logical?: boolean }
 export interface FileDropRegion { left: number; top: number; right: number; bottom: number; scale: number; moveAllowed?: boolean; moveRows?: { top: number; bottom: number; allowed: boolean }[] }
+export interface FileDeleteProgress { profileId: string; path: string; done: number; total: number }

@@ -1,5 +1,9 @@
 //! SFTP operations reuse authenticated SSH transports. File bytes never enter the store.
-use crate::{service::Service, ssh::Connection, transfers::Transfers};
+use crate::{
+    service::Service,
+    ssh::{Connection, Executor},
+    transfers::Transfers,
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use russh_sftp::{client::SftpSession, protocol::OpenFlags};
 use serde_json::{json, Value};
@@ -7,14 +11,19 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::Mutex as AsyncMutex,
+    task::JoinSet,
 };
 
 pub const TEXT_LIMIT: usize = 5 * 1024 * 1024;
 const PREVIEW_LIMIT: u64 = 20 * 1024 * 1024;
+const DELETE_CONCURRENCY: usize = 24;
+const DELETE_SCAN_LIMIT: usize = 200_000;
+const DELETE_EXEC_TIMEOUT: Duration = Duration::from_secs(300);
 type CachedSession = Arc<AsyncMutex<Option<(Arc<Connection>, Arc<SftpSession>)>>>;
 
 pub struct FileManager {
@@ -221,7 +230,16 @@ impl FileManager {
                 Ok(json!({"path":target}))
             }
             "move" => move_entry(&session, &path, field(args, "target")?).await,
-            "delete" => delete_entry(&session, &path).await,
+            "delete" => {
+                delete_entry(
+                    service,
+                    profile,
+                    &session,
+                    service.file_connection(profile)?.as_ref(),
+                    &path,
+                )
+                .await
+            }
             _ => Err("不支持的文件操作".into()),
         };
         if result.is_err() {
@@ -282,47 +300,163 @@ async fn move_entry(session: &SftpSession, path: &str, target: &str) -> Result<V
     Ok(json!({"path":destination}))
 }
 
-async fn delete_entry(session: &SftpSession, path: &str) -> Result<Value, String> {
-    let path = entry_path(session, path).await?;
-    let mut pending = vec![path.clone()];
-    let mut entries = Vec::new();
-    while let Some(current) = pending.pop() {
-        // Reject changes to intermediate directories instead of following a new symlink.
-        if entry_path(session, &current).await? != current {
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+fn remote_delete_dir_command(path: &str, parent_dir: &str) -> String {
+    let script = format!(
+        "target={target}\nparent={parent}\nreal_parent=$(CDPATH= cd -P -- \"$parent\" 2>/dev/null && pwd -P) || exit 42\n[ \"$real_parent\" = \"$parent\" ] || exit 43\n[ -L \"$target\" ] && exit 43\n[ -d \"$target\" ] || exit 44\nprintf '__LION_RM_START__\\n'\nrm -rf -- \"$target\"\n",
+        target = shell_quote(path),
+        parent = shell_quote(parent_dir),
+    );
+    format!("sh -c {}", shell_quote(&script))
+}
+
+async fn try_exec_delete_dir(executor: &dyn Executor, path: &str) -> Option<Result<(), String>> {
+    let command = remote_delete_dir_command(path, parent(path));
+    let output = executor.exec(&command, DELETE_EXEC_TIMEOUT, 16 * 1024).await.ok()?;
+    if output.exit_code == Some(43) {
+        return Some(Err("目录路径已改变，请刷新后重试".into()));
+    }
+    if !output.stdout.contains("__LION_RM_START__") {
+        return None;
+    }
+    if output.exit_code == Some(0) {
+        Some(Ok(()))
+    } else {
+        let detail = output.stderr.trim();
+        Some(Err(if detail.is_empty() {
+            "删除目录失败".to_string()
+        } else {
+            detail.to_string()
+        }))
+    }
+}
+
+async fn delete_dir_sftp(
+    service: &Service,
+    profile: &str,
+    requested_path: &str,
+    session: &Arc<SftpSession>,
+    root: &str,
+) -> Result<(), String> {
+    let mut pending_dirs = vec![root.to_owned()];
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+
+    while let Some(dir) = pending_dirs.pop() {
+        // Re-verify each directory's canonical path once so symlink swaps cannot escape.
+        if entry_path(session, &dir).await? != dir {
             return Err("目录路径已改变，请刷新后重试".into());
         }
-        let metadata = session
-            .symlink_metadata(current.clone())
+        for entry in session
+            .read_dir(dir.clone())
             .await
-            .map_err(|e| e.to_string())?;
-        if metadata.is_dir() {
-            for entry in session
-                .read_dir(current.clone())
-                .await
-                .map_err(|e| e.to_string())?
-            {
-                let label = entry.file_name();
-                valid_name(&label)?;
-                pending.push(join(&current, &label));
+            .map_err(|e| e.to_string())?
+        {
+            let label = entry.file_name();
+            valid_name(&label)?;
+            let child = join(&dir, &label);
+            let metadata = entry.metadata();
+            if metadata.is_dir() && !metadata.is_symlink() {
+                pending_dirs.push(child);
+            } else {
+                files.push(child);
+            }
+            if files.len() + dirs.len() + pending_dirs.len() >= DELETE_SCAN_LIMIT {
+                return Err("目录项目过多，请使用终端或分批删除".into());
             }
         }
-        entries.push((current, metadata.is_dir()));
-        if entries.len() + pending.len() > 100_000 {
-            return Err("目录项目过多，请分批删除".into());
+        dirs.push(dir);
+    }
+
+    let total = files.len() + dirs.len();
+    let mut completed = 0usize;
+    let mut last_emit = Instant::now() - Duration::from_millis(100);
+    let emit_progress = |done: usize, force: bool, last: &mut Instant| {
+        if force || last.elapsed() >= Duration::from_millis(80) {
+            *last = Instant::now();
+            service.file_event(json!({
+                "deleteProgress": {
+                    "profileId": profile,
+                    "path": requested_path,
+                    "done": done,
+                    "total": total,
+                }
+            }));
+        }
+    };
+
+    emit_progress(0, true, &mut last_emit);
+
+    let mut file_iter = files.into_iter();
+    let mut set = JoinSet::new();
+    for _ in 0..DELETE_CONCURRENCY {
+        let Some(file) = file_iter.next() else {
+            break;
+        };
+        let session = session.clone();
+        set.spawn(async move { session.remove_file(file).await.map_err(|e| e.to_string()) });
+    }
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(Ok(())) => {
+                completed += 1;
+                emit_progress(completed, false, &mut last_emit);
+            }
+            Ok(Err(error)) => {
+                set.abort_all();
+                return Err(error);
+            }
+            Err(error) => {
+                set.abort_all();
+                return Err(error.to_string());
+            }
+        }
+        if let Some(file) = file_iter.next() {
+            let session = session.clone();
+            set.spawn(async move { session.remove_file(file).await.map_err(|e| e.to_string()) });
         }
     }
-    for (current, directory) in entries.into_iter().rev() {
-        if entry_path(session, &current).await? != current {
-            return Err("目录路径已改变，请刷新后重试".into());
-        }
-        if directory {
-            session.remove_dir(current).await
-        } else {
-            session.remove_file(current).await
-        }
+
+    for dir in dirs.into_iter().rev() {
+        session.remove_dir(dir).await.map_err(|e| e.to_string())?;
+        completed += 1;
+        emit_progress(completed, completed == total, &mut last_emit);
+    }
+
+    Ok(())
+}
+
+async fn delete_entry(
+    service: &Service,
+    profile: &str,
+    session: &Arc<SftpSession>,
+    connection: &Connection,
+    requested_path: &str,
+) -> Result<Value, String> {
+    let path = entry_path(session, requested_path).await?;
+    if path == "/" || path == "." || path.is_empty() {
+        return Err("不能删除根目录".into());
+    }
+    let metadata = session
+        .symlink_metadata(path.clone())
+        .await
         .map_err(|e| e.to_string())?;
+    if !metadata.is_dir() {
+        session
+            .remove_file(path.clone())
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(json!({"path": path}));
     }
-    Ok(json!({"path":path}))
+    if let Some(outcome) = try_exec_delete_dir(connection, &path).await {
+        outcome?;
+        return Ok(json!({"path": path}));
+    }
+    delete_dir_sftp(service, profile, requested_path, session, &path).await?;
+    Ok(json!({"path": path}))
 }
 
 async fn list(session: &SftpSession, path: &str) -> Result<Value, String> {
@@ -525,6 +659,18 @@ async fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ssh::CommandOutput;
+    use async_trait::async_trait;
+
+    struct StubExecutor(Result<CommandOutput, String>);
+
+    #[async_trait]
+    impl Executor for StubExecutor {
+        async fn exec(&self, _command: &str, _timeout: Duration, _max_output: usize) -> Result<CommandOutput, String> {
+            self.0.clone()
+        }
+    }
+
     #[test]
     fn path_and_encoding_validation() {
         for name in ["", ".", "..", "a/b", "a\0b"] {
@@ -539,5 +685,48 @@ mod tests {
         );
         assert_eq!(decode(b"\xff\xfeA\0").unwrap(), ("A".into(), "utf16le"));
         assert!(decode(b"\0binary").is_err());
+    }
+
+    #[test]
+    fn shell_delete_command_safely_quotes_special_paths() {
+        let cmd = remote_delete_dir_command("/home/user/中文 ' $(rm) -rf", "/home/user");
+        assert!(cmd.starts_with("sh -c '"));
+        assert!(cmd.contains("rm -rf -- \"$target\""));
+        assert!(cmd.contains("__LION_RM_START__"));
+    }
+
+    #[tokio::test]
+    async fn try_exec_delete_dir_handles_success_errors_and_fallback() {
+        let ok_exec = StubExecutor(Ok(CommandOutput {
+            stdout: "__LION_RM_START__\n".into(),
+            stderr: String::new(),
+            exit_code: Some(0),
+        }));
+        assert!(matches!(try_exec_delete_dir(&ok_exec, "/data/run").await, Some(Ok(()))));
+
+        let symlink_exec = StubExecutor(Ok(CommandOutput {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: Some(43),
+        }));
+        let err = try_exec_delete_dir(&symlink_exec, "/data/run").await.unwrap().unwrap_err();
+        assert!(err.contains("刷新后重试"));
+
+        let perm_exec = StubExecutor(Ok(CommandOutput {
+            stdout: "__LION_RM_START__\n".into(),
+            stderr: "rm: permission denied\n".into(),
+            exit_code: Some(1),
+        }));
+        assert!(try_exec_delete_dir(&perm_exec, "/data/run").await.unwrap().unwrap_err().contains("permission denied"));
+
+        let rejected_exec = StubExecutor(Err("channel rejected".into()));
+        assert!(try_exec_delete_dir(&rejected_exec, "/data/run").await.is_none());
+
+        let no_marker_exec = StubExecutor(Ok(CommandOutput {
+            stdout: String::new(),
+            stderr: "'sh' is not recognized".into(),
+            exit_code: Some(1),
+        }));
+        assert!(try_exec_delete_dir(&no_marker_exec, "/data/run").await.is_none());
     }
 }

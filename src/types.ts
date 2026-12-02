@@ -242,7 +242,7 @@ export interface UpdateState {
 export interface LionApi {
   fileRequest?<T = unknown>(action: string, args: Record<string, unknown>): Promise<T>;
   fileDialog?(kind: 'upload-files' | 'upload-folder' | 'download'): Promise<string[] | null>;
-  onFiles?(callback: (event: import('./file-types').FileTransfer | { removed: string }) => void): () => void;
+  onFiles?(callback: (event: import('./file-types').FileTransfer | { removed: string } | { deleteProgress: import('./file-types').FileDeleteProgress }) => void): () => void;
   onFileDrop?(callback: (event: import('./file-types').FileDrop) => void): () => void;
   dragFiles?(sources: import('./file-types').FileLocation[]): Promise<void>;
   setFileDropRegion?(region: import('./file-types').FileDropRegion | null): Promise<void>;

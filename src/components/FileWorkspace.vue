@@ -5,7 +5,7 @@ import FileIcon from './FileIcon.vue';
 import FileTransfers from './FileTransfers.vue';
 import { t, message } from '../i18n';
 import type { LionApi, Profile, ServerState } from '../types';
-import type { FileContent, FileDrop, FileEntry, FileListing, FileLocation, FileTransfer } from '../file-types';
+import type { FileContent, FileDeleteProgress, FileDrop, FileEntry, FileListing, FileLocation, FileTransfer } from '../file-types';
 const FileEditor = defineAsyncComponent(() => import('./FileEditor.vue'));
 const props = defineProps<{ visible: boolean; api: LionApi | undefined; profileId: string; profiles: Profile[]; states: Record<string, ServerState>; disabled: boolean }>();
 defineEmits<{ back: []; connect: [] }>();
@@ -25,7 +25,30 @@ const clipboard = ref<FileLocation[]>([]);
 const editing = ref<{ profileId: string; parent: string; path?: string; name: string; directory: boolean; busy: boolean; error: string } | null>(null);
 const menu = ref<{ x: number; y: number; entry?: FileEntry } | null>(null);
 const uploadMenu = ref<{ x: number; y: number } | null>(null);
-const operationPrompt = ref<{ kind: 'move' | 'delete'; profileId: string; entries: FileEntry[]; target?: string; busy: boolean; error: string } | null>(null);
+const operationPrompt = ref<{ kind: 'move' | 'delete'; profileId: string; entries: FileEntry[]; target?: string; busy: boolean; error: string; total: number; done: number; currentPath: string; subDone: number; subTotal: number } | null>(null);
+function openOperationPrompt(kind: 'move' | 'delete', profileId: string, entries: FileEntry[], target?: string) {
+  operationPrompt.value = { kind, profileId, entries, target, busy: false, error: '', total: entries.length, done: 0, currentPath: '', subDone: 0, subTotal: 0 };
+}
+const operationProgress = computed(() => {
+  const prompt = operationPrompt.value;
+  if (!prompt?.busy) return null;
+  const label = prompt.kind === 'move' ? t('正在移动') : t('正在删除');
+  const currentName = prompt.currentPath.split('/').filter(Boolean).pop() || prompt.currentPath;
+  const title = currentName ? `${label} ${currentName}` : `${label}…`;
+  if (prompt.subTotal > 0) {
+    if (prompt.total <= 1) {
+      const percent = Math.min(100, Math.round((prompt.subDone / prompt.subTotal) * 100));
+      return { title, percent, detail: `${prompt.subDone.toLocaleString()} / ${prompt.subTotal.toLocaleString()} (${percent}%)` };
+    }
+    const percent = Math.min(100, Math.round(((prompt.done + prompt.subDone / prompt.subTotal) / prompt.total) * 100));
+    return { title, percent, detail: `${prompt.done + 1} / ${prompt.total} · ${prompt.subDone.toLocaleString()} / ${prompt.subTotal.toLocaleString()}` };
+  }
+  if (prompt.total > 1) {
+    const percent = Math.max(6, Math.round((prompt.done / prompt.total) * 100));
+    return { title, percent, detail: `${prompt.done} / ${prompt.total}` };
+  }
+  return { title, percent: null as number | null, detail: '' };
+});
 const moving = ref(false);
 const nativeDrag = ref<{ entries: FileEntry[]; profileId: string } | null>(null);
 let dragging: { x: number; y: number; entries: FileEntry[]; profileId: string; pointer: number; element: HTMLElement } | null = null;
@@ -271,7 +294,7 @@ async function blankClick(event: MouseEvent) {
 }
 function promptDelete() {
   dismissMenu();
-  if (selectedRoots.value.length) operationPrompt.value = { kind: 'delete', profileId: props.profileId, entries: [...selectedRoots.value], busy: false, error: '' };
+  if (selectedRoots.value.length) openOperationPrompt('delete', props.profileId, [...selectedRoots.value]);
 }
 function relocateTabs(current: Group, from: string, to?: string) {
   for (const tab of [...current.tabs]) if (tab.path === from || tab.path.startsWith(`${from}/`)) {
@@ -285,17 +308,21 @@ async function confirmOperation() {
   const prompt = operationPrompt.value; if (!prompt || prompt.busy) return;
   const current = getGroup(prompt.profileId), refresh = new Set([current.path, ...current.expanded]);
   prompt.busy = true; prompt.error = '';
+  prompt.total = prompt.entries.length; prompt.done = 0; prompt.subDone = 0; prompt.subTotal = 0;
   try {
     for (const entry of [...prompt.entries]) {
+      prompt.currentPath = entry.path; prompt.subDone = 0; prompt.subTotal = 0;
       const result = await request<{ path?: string }>(prompt.kind, { profileId: prompt.profileId, path: entry.path, target: prompt.target });
       relocateTabs(current, entry.path, prompt.kind === 'move' ? result.path : undefined);
       refresh.add(inputParent(entry.path)); if (prompt.target) refresh.add(prompt.target);
+      prompt.done += 1;
       prompt.entries = prompt.entries.filter(e => e.path !== entry.path);
     }
     current.selected = []; current.anchor = ''; operationPrompt.value = null;
   } catch (error) { prompt.error = errorText(error); }
   finally {
     prompt.busy = false;
+    prompt.currentPath = '';
     for (const path of refresh) if (path === current.path || current.expanded.includes(path)) await guarded(() => load(path, false, prompt.profileId), current);
   }
 }
@@ -328,7 +355,7 @@ function dropped(event: FileDrop) {
     const allowed = id === props.profileId && event.sources.every(source => source.profileId === id) && entries.every((entry): entry is FileEntry => Boolean(entry)) && canMoveEntries(entries, target);
     moving.value = true; dropTarget.value = allowed ? target : null;
     if (allowed && target && event.type === 'drop') {
-      operationPrompt.value = { kind: 'move', profileId: id!, entries: entries as FileEntry[], target, busy: false, error: '' };
+      openOperationPrompt('move', id!, entries as FileEntry[], target);
       moving.value = false; dropTarget.value = null;
     }
     return;
@@ -389,7 +416,7 @@ function endDrag(event: PointerEvent) {
   if (nativeDrag.value) return;
   if (moving.value && dragging) {
     const target = targetAt(event.clientX, event.clientY);
-    if (canMove(target)) operationPrompt.value = { kind: 'move', profileId: dragging.profileId, entries: [...dragging.entries], target: target!, busy: false, error: '' };
+    if (canMove(target)) openOperationPrompt('move', dragging.profileId, [...dragging.entries], target!);
   }
   cancelDrag(); setTimeout(() => { suppressClick = false; }, 0);
 }
@@ -418,7 +445,15 @@ function resize(event: PointerEvent) {
   const end = () => { handle.removeEventListener('pointermove', move); handle.removeEventListener('pointerup', end); handle.removeEventListener('pointercancel', end); };
   handle.addEventListener('pointermove', move); handle.addEventListener('pointerup', end); handle.addEventListener('pointercancel', end);
 }
-function fileEvent(event: FileTransfer | { removed: string }) {
+function fileEvent(event: FileTransfer | { removed: string } | { deleteProgress: FileDeleteProgress }) {
+  if ('deleteProgress' in event) {
+    const progress = event.deleteProgress;
+    if (operationPrompt.value?.busy && operationPrompt.value.kind === 'delete' && operationPrompt.value.profileId === progress.profileId) {
+      operationPrompt.value.subDone = progress.done;
+      operationPrompt.value.subTotal = progress.total;
+    }
+    return;
+  }
   if ('removed' in event) { tasks.value = tasks.value.filter(t => t.id !== event.removed); return; }
   const index = tasks.value.findIndex(t => t.id === event.id);
   const old = tasks.value[index]; if (index < 0) tasks.value.push(event); else tasks.value[index] = event;
@@ -500,7 +535,11 @@ onBeforeUnmount(() => { clearTimeout(completionTimer); completionGeneration++; u
         <p v-if="operationPrompt.target" class="files-operation-target">{{ t('目标目录') }}：{{ operationPrompt.target }}</p>
         <p v-if="operationPrompt.kind === 'delete' && getGroup(operationPrompt.profileId).tabs.some(tab => tab.text !== tab.saved && operationPrompt!.entries.some(e => tab.path === e.path || tab.path.startsWith(`${e.path}/`)))">{{ t('这些项目中未保存的编辑内容也会丢弃。') }}</p>
         <p v-if="operationPrompt.error" class="files-inline-error" role="alert">{{ operationPrompt.error }}</p>
-        <div class="modal-actions"><button class="button secondary" :disabled="operationPrompt.busy" @click="operationPrompt = null">{{ t('取消') }}</button><button class="button primary" :disabled="operationPrompt.busy" data-testid="files-confirm-operation" @click="confirmOperation">{{ t(operationPrompt.kind === 'move' ? '确认移动' : '确认删除') }}</button></div>
+        <div v-if="operationProgress" class="files-op-progress" role="status" aria-live="polite">
+          <div class="files-op-progress-head"><span class="files-op-progress-label">{{ operationProgress.title }}</span><span v-if="operationProgress.detail" class="files-op-progress-detail">{{ operationProgress.detail }}</span></div>
+          <div class="files-op-bar" :class="{ indeterminate: operationProgress.percent === null }"><span :style="operationProgress.percent === null ? undefined : { width: `${operationProgress.percent}%` }" /></div>
+        </div>
+        <div class="modal-actions"><button class="button secondary" :disabled="operationPrompt.busy" @click="operationPrompt = null">{{ t('取消') }}</button><button class="button primary" :disabled="operationPrompt.busy" data-testid="files-confirm-operation" @click="confirmOperation"><span v-if="operationPrompt.busy" class="files-btn-spinner" aria-hidden="true" />{{ t(operationPrompt.busy ? (operationPrompt.kind === 'move' ? '正在移动…' : '正在删除…') : (operationPrompt.kind === 'move' ? '确认移动' : '确认删除')) }}</button></div>
       </section></div>
       <div v-if="closePrompt" class="modal-backdrop"><section class="modal" role="alertdialog" aria-modal="true" aria-labelledby="files-unsaved-title"><h2 id="files-unsaved-title">{{ t('保存文件修改？') }}</h2><p>{{ closePrompt.tab.path }}</p><p v-if="closePrompt.tab.error" class="files-inline-error">{{ closePrompt.tab.error }}</p><div class="modal-actions"><button class="button secondary" @click="closePrompt = null">{{ t('取消') }}</button><button class="button secondary" :disabled="closePrompt.tab.saving" @click="removeTab(closePrompt.group, closePrompt.tab)">{{ t('不保存') }}</button><button class="button primary" :disabled="closePrompt.tab.saving" @click="saveAndClose">{{ t('保存') }}</button></div></section></div>
     </Teleport>
@@ -517,4 +556,14 @@ onBeforeUnmount(() => { clearTimeout(completionTimer); completionGeneration++; u
 .files-actions { padding-inline:6px; }.files-actions .icon-button { padding:5px; }.files-moving * { cursor:not-allowed!important; }.files-moving.files-move-allowed * { cursor:move!important; }.files-row.drop-active { background:var(--accent-soft); color:var(--blue); }.files-drop-label { pointer-events:none; }.files-operation ul { list-style:none; padding:0; max-height:220px; overflow:auto; }.files-operation li { display:flex; gap:8px; align-items:start; margin:8px 0; overflow-wrap:anywhere; }.files-operation li svg { flex-shrink:0; }.files-operation-target { overflow-wrap:anywhere; }
 @media(max-width:1100px) { .files-workspace { --files-width:250px!important; }.files-actions .icon-button { padding:5px; } }
 .files-enter { margin-left:auto; flex-shrink:0; padding:4px; }
+.files-btn-spinner { display:inline-block; width:14px; height:14px; flex-shrink:0; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; animation:spin .75s linear infinite; opacity:.9; }
+.files-op-progress { margin-top:14px; display:flex; flex-direction:column; gap:7px; }
+.files-op-progress-head { display:flex; align-items:center; justify-content:space-between; gap:10px; font-size:12px; color:var(--text-secondary); }
+.files-op-progress-label { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.files-op-progress-detail { font-family:var(--font-mono); font-size:11px; color:var(--text-subtle); flex-shrink:0; font-variant-numeric:tabular-nums; }
+.files-op-bar { position:relative; height:6px; border-radius:999px; background:var(--progress-track); overflow:hidden; }
+.files-op-bar > span { display:block; height:100%; border-radius:inherit; background:var(--primary-bg); transition:width .18s ease; }
+.files-op-bar.indeterminate > span { position:absolute; top:0; left:0; width:42%; animation:files-op-slide 1.15s cubic-bezier(.4, 0, .2, 1) infinite; }
+@keyframes files-op-slide { 0% { transform:translateX(-110%); } 100% { transform:translateX(260%); } }
+@media (prefers-reduced-motion: reduce) { .files-op-bar.indeterminate > span { animation:none; width:45%; transform:translateX(60%); } }
 </style>

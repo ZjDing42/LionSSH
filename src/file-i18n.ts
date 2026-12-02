@@ -18,4 +18,5 @@ export const fileTranslations: Record<string, string> = {
   '等待重新连接': 'Waiting for connection', '同名文件：右键选择处理方式': 'Name conflict: right-click to resolve', '传输失败': 'Transfer failed', '已完成': 'Completed', '已取消': 'Cancelled',
   '进度': 'Progress', '已传 / 大小': 'Transferred / Size', '来源路径': 'Source', '目标路径': 'Destination', '拖放目标文件夹': 'Drop destination folder', '速度': 'Speed', '已耗时': 'Elapsed', '预计剩余': 'Remaining',
   '覆盖': 'Overwrite', '跳过': 'Skip', '保留两份': 'Keep both', '应用到本批次': 'Apply to this batch', '暂停': 'Pause', '继续': 'Resume', '失败重试': 'Retry', '取消传输': 'Cancel transfer', '清除记录': 'Clear record',
+  '正在删除…': 'Deleting…', '正在移动…': 'Moving…', '正在删除': 'Deleting', '正在移动': 'Moving',
 };
