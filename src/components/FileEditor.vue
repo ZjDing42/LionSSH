@@ -32,10 +32,10 @@ let editor: EditorView | undefined;
 let fileDocument: ReturnType<typeof createFileDocument>;
 let generation = 0;
 const theme = EditorView.theme({
-  '&': { height: '100%', backgroundColor: 'var(--surface-input)', color: 'var(--text)' },
+  '&': { height: '100%', backgroundColor: 'var(--editor-surface, var(--surface-input))', color: 'var(--text)' },
   '.cm-scroller': { overflow: 'auto', fontFamily: 'var(--font-mono)', fontSize: '13px', lineHeight: '1.65' },
-  '.cm-content': { caretColor: 'var(--text)', padding: '12px 0' },
-  '.cm-gutters': { backgroundColor: 'var(--surface-soft)', color: 'var(--muted)', borderRight: '1px solid var(--line)' },
+  '.cm-content': { caretColor: 'var(--text)', padding: '12px 0', backgroundColor: 'transparent' },
+  '.cm-gutters': { backgroundColor: 'var(--editor-gutter, var(--surface-soft))', color: 'var(--muted)', borderRight: '1px solid var(--line)' },
   '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: 'transparent' },
   '.cm-cursor': { borderLeftColor: 'var(--blue)' },
   '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground': { backgroundColor: 'var(--progress-track)' },

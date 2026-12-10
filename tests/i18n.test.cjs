@@ -55,3 +55,16 @@ test('interpolation preserves user values and translates app-owned terminal erro
   assert.equal(i18n.message(name), name);
   assert.equal(i18n.t('终端 {number}', { number: 3 }), 'Terminal 3');
 });
+
+test('appearance settings and preset names are available in Chinese and English', () => {
+  const i18n = loadI18n('en-US');
+  const labels = {
+    外观: 'Appearance', 明暗模式: 'Display mode', 外观主题: 'Skin',
+    晴光霜璃: 'Classic Frost', 静谧石板: 'Matte Slate', 当前使用: 'In use',
+    自定义背景图: 'Custom background', 不透明度: 'Opacity', 移除背景图: 'Remove background',
+  };
+  for (const [source, english] of Object.entries(labels)) assert.equal(i18n.t(source), english);
+  assert.equal(i18n.message('背景图片格式无效'), 'Invalid background image format');
+  i18n.applyLanguage({ preference: 'zh', resolved: 'zh' });
+  for (const source of Object.keys(labels)) assert.equal(i18n.t(source), source);
+});

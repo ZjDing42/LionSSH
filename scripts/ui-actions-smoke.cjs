@@ -20,6 +20,7 @@ const output = path.join(root, 'test-output');
       const state = { profileId: profile.id, status: 'connected', gpu: { status: 'ready', availability: 'available', cards: [{ index: 0, uuid: 'GPU-1', name: 'NVIDIA RTX 4090', memoryTotalMiB: 24576, memoryUsedMiB: 0, utilization: 0, computeProcesses: [], idle: true, stableCount: 2 }], idleCount: 1, total: 1, intervalSec: 5, lastUpdated: Date.now(), nextPollAt: Date.now() + 5000 }, slurm: { availability: 'available', status: 'ready', scope: 'all', jobs: [job('4101', 'tester'), job('4102', 'another')], lastUpdated: Date.now(), intervalSec: 30 }, storage: { status: 'ready', homePath: '/home/tester', homeBytes: 1024 ** 3 * 2, tmpBytes: 1024 ** 2 * 32, totalBytes: 1024 ** 3 * 2 + 1024 ** 2 * 32, intervalSec: 300, lastUpdated: Date.now() }, tunnels: [], events: [] };
       let onState = () => {};
       let onTheme = () => {};
+      let onAppearance = () => {};
       let onHostKey = () => {};
       let onBackendError = () => {};
       let onUpdate = () => {};
@@ -29,10 +30,15 @@ const output = path.join(root, 'test-output');
       const calls = [];
       const clone = value => JSON.parse(JSON.stringify(value));
       const record = name => calls.push(name);
+      const appearance = { skin: 'classic', revision: 0, background: { file: null, opacity: 30, blur: 45, revision: 0 } };
+      const publishAppearance = () => { appearance.revision++; onAppearance(clone(appearance)); return clone(appearance); };
+      let candidate = null;
       window.mock = { calls, state, hostTrust: [], expire: false, update, setUpdate: patch => { Object.assign(update, patch); onUpdate(clone(update)); }, emit: () => onState(clone(state)), requestHostKey: () => { state.status = 'awaiting-trust'; onState(clone(state)); onHostKey(clone(hostKey)); }, failBackend: () => onBackendError({ message: '本地连接服务已退出，请重新启动应用。' }) };
       const backend = {
         getInitial: async () => {
-          if (window.mock.eventRegistrations.length !== 8) throw Error('Initial snapshot requested before all native listeners were installed');
+          if (Object.keys(eventMethods).some(event => !window.mock.eventRegistrations.includes(event))) {
+            throw Error('Initial snapshot requested before all native listeners were installed');
+          }
           const staleSnapshot = clone(state);
           staleSnapshot.storage.homeBytes = 1;
           // A live state received while initial is in flight must beat its snapshot.
@@ -40,9 +46,44 @@ const output = path.join(root, 'test-output');
           onHostKey(clone(hostKey));
           onUpdate(clone(update));
           const expiredState = { ...clone(state), profileId: 'expired-profile', status: 'error' };
-          return { profiles: [profile], states: [staleSnapshot, expiredState], version: '1.6.0', update: { ...clone(update), status: 'idle', version: null }, theme: { preference: 'light', resolved: 'light' }, pendingHostKeys: [clone(hostKey), { ...clone(hostKey), profileId: 'expired-profile' }] };
+          return { profiles: [profile], states: [staleSnapshot, expiredState], version: '1.6.0', update: { ...clone(update), status: 'idle', version: null }, theme: { preference: 'light', resolved: 'light' }, appearance: clone(appearance), pendingHostKeys: [clone(hostKey), { ...clone(hostKey), profileId: 'expired-profile' }] };
         },
         setTheme: async preference => { const theme = { preference, resolved: preference === 'dark' ? 'dark' : 'light' }; onTheme(theme); return theme; },
+        setSkin: async skin => { appearance.skin = skin; return publishAppearance(); },
+        onAppearance: callback => { onAppearance = callback; return () => {}; },
+        pickBackgroundImage: async () => {
+          record('pickBackgroundImage');
+          const token = crypto.randomUUID().replaceAll('-', '');
+          candidate = { token, file: `background-${token}.png` };
+          return candidate;
+        },
+        commitBackgroundImage: async token => {
+          record('commitBackgroundImage');
+          if (token !== candidate?.token) throw Error('Stale candidate');
+          appearance.background.file = candidate.file;
+          appearance.background.revision++;
+          candidate = null;
+          return publishAppearance();
+        },
+        discardBackgroundImage: async token => {
+          record('discardBackgroundImage');
+          if (token === candidate?.token) candidate = null;
+        },
+        clearBackgroundImage: async () => {
+          appearance.background.file = null;
+          appearance.background.revision++;
+          return publishAppearance();
+        },
+        setBackgroundOpacity: async opacity => {
+          record('setBackgroundOpacity');
+          appearance.background.opacity = opacity;
+          return publishAppearance();
+        },
+        setBackgroundBlur: async blur => {
+          record('setBackgroundBlur');
+          appearance.background.blur = blur;
+          return publishAppearance();
+        },
         onState: callback => { onState = callback; return () => {}; }, onTheme: callback => { onTheme = callback; return () => {}; }, onHostKey: callback => { onHostKey = callback; return () => {}; }, onShutdown: () => () => {}, onBackendError: callback => { onBackendError = callback; return () => {}; },
         onUpdate: callback => { onUpdate = callback; return () => {}; },
         openUpdateDownload: async () => record('openUpdateDownload'),
@@ -63,7 +104,7 @@ const output = path.join(root, 'test-output');
       // Exercise the production Tauri bridge without starting SSH or a native process.
       const callbacks = new Map();
       const unlisteners = new Map();
-      const eventMethods = { 'lion:state': 'onState', 'lion:theme': 'onTheme', 'lion:language': 'onLanguage', 'lion:host-key': 'onHostKey', 'lion:shutdown': 'onShutdown', 'lion:backend-error': 'onBackendError', 'lion:update': 'onUpdate', 'lion:detached-windows': 'onDetachedWindows' };
+      const eventMethods = { 'lion:state': 'onState', 'lion:theme': 'onTheme', 'lion:appearance': 'onAppearance', 'lion:language': 'onLanguage', 'lion:host-key': 'onHostKey', 'lion:shutdown': 'onShutdown', 'lion:backend-error': 'onBackendError', 'lion:update': 'onUpdate', 'lion:detached-windows': 'onDetachedWindows' };
       let nextId = 1;
       window.mock.eventRegistrations = [];
       window.isTauri = true;
@@ -85,6 +126,16 @@ const output = path.join(root, 'test-output');
             return id;
           }
           if (command === 'plugin:event|unlisten') return;
+          if (command === 'lion_background_image') {
+            record('lion_background_image');
+            if (args.stagedToken ? args.stagedToken !== candidate?.token : args.revision !== appearance.background.revision) throw Error('Stale background');
+            // The postMessage IPC fallback delivers a JavaScript array.
+            if (window.mock.corruptNextImage) {
+              window.mock.corruptNextImage = false;
+              return [137, 80, 78, 71, 13, 10, 26, 10];
+            }
+            return Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGOoXffpPwAG5gMdbeS1iAAAAABJRU5ErkJggg=='), char => char.charCodeAt(0));
+          }
           if (command !== 'lion_request') throw Error(`Unexpected native command: ${command}`);
           const name = args.method === 'initial' ? 'getInitial' : args.method.replace(/-([a-z])/g, (_, char) => char.toUpperCase());
           if (!backend[name]) throw Error(`Unexpected backend method: ${args.method}`);
@@ -186,19 +237,110 @@ const output = path.join(root, 'test-output');
     assert.equal(await page.getByTestId('tmp-cleanup').isDisabled(), true);
     await page.evaluate(() => { window.mock.state.status = 'connected'; window.mock.state.slurm.jobs.unshift({ id: '4101', partition: 'gpu', name: '我的训练', user: 'tester', stateCode: 'R', stateLabel: '运行中', stateTone: 'positive', elapsed: '1:20:30', nodes: 1, nodeList: 'gpu01', reasonCode: '', reasonLabel: '' }); window.mock.state.storage.homeBytes = 2 * 1024 ** 3; window.mock.state.storage.tmpBytes = 32 * 1024 ** 2; window.mock.state.storage.totalBytes = 2 * 1024 ** 3 + 32 * 1024 ** 2; window.mock.state.storage.partial = false; window.mock.emit(); });
     assert.equal(await page.getByTestId('job-priority-4101').innerText(), '—', 'unknown priority displays a dash');
-    for (const theme of ['light', 'dark']) {
+    for (const [skin, theme] of ['classic', 'slate'].flatMap(skin => ['light', 'dark'].map(theme => [skin, theme]))) {
+      await page.setViewportSize({ width: 1440, height: 1100 });
       await page.getByTestId('open-settings').click();
+      await page.getByTestId('settings-tab-appearance').click();
+      await page.getByTestId(`skin-${skin}`).click();
       await page.getByTestId(`theme-${theme}`).click();
       await page.getByTestId('settings-close').click();
       await page.waitForFunction(theme => document.documentElement.dataset.theme === theme, theme);
+      assert.equal(await page.locator('html').getAttribute('data-skin'), skin);
+      assert.equal(await page.locator('.tunnel-card + .tools-card').count(), 1);
+      assert.deepEqual(await page.locator('.tools-card .tool-entry').evaluateAll(tiles =>
+        tiles.map(tile => tile.dataset.testid)), ['tool-codex', 'tool-terminal', 'tool-files']);
+      assert.equal(await page.locator('.tool-entry-icon').first().evaluate(icon => getComputedStyle(icon).width),
+        skin === 'classic' ? '48px' : '42px');
+      assert.equal(await page.locator('.gpu-progress-center').evaluate(element => getComputedStyle(element).backgroundColor), 'rgba(0, 0, 0, 0)');
       await page.evaluate(() => window.scrollTo(0, 0));
-      await page.screenshot({ path: path.join(output, `desktop-actions-${theme}.png`), animations: 'disabled', fullPage: true });
+      await page.screenshot({ path: path.join(output, `desktop-actions-${skin}-${theme}.png`), animations: 'disabled', fullPage: true });
+      for (const width of [800, 880, 1030, 1180, 1440, 2560]) {
+        await page.setViewportSize({ width, height: 1100 });
+        const layout = await page.evaluate(() => {
+          const workspace = getComputedStyle(document.querySelector('.workspace'));
+          return {
+            fits: document.documentElement.scrollWidth <= innerWidth,
+            padding: [workspace.paddingLeft, workspace.paddingRight],
+            headingCase: getComputedStyle(document.querySelector('.sidebar-section-title')).textTransform,
+          };
+        });
+        assert(layout.fits, `${skin}/${theme} overflows at ${width}px`);
+        assert.deepEqual(layout.padding, ['44px', '44px']);
+        assert.notEqual(layout.headingCase, 'uppercase');
+      }
     }
     await page.setViewportSize({ width: 900, height: 1100 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, `only the jobs table scrolls horizontally: ${JSON.stringify(await page.evaluate(() => [...document.querySelectorAll('.app-shell, .workspace, .storage-card, .storage-metrics, .slurm-card, .slurm-table-wrap, .gpu-card, .device-card')].map(e => ({ cls: e.className, left: e.getBoundingClientRect().left, right: e.getBoundingClientRect().right, width: e.getBoundingClientRect().width }))))}`);
+    await page.getByTestId('open-settings').click();
+    await page.getByTestId('settings-tab-appearance').click();
+    await page.getByTestId('background-pick').click();
+    await page.getByTestId('background-thumbnail').waitFor();
+    assert.equal(await page.getByTestId('background-file').count(), 0);
+    assert.equal((await calls()).filter(call => call === 'lion_background_image').length, 1);
+    const range = page.getByTestId('background-opacity-range');
+    await range.evaluate(element => {
+      for (const value of ['35', '49', '71']) {
+        element.value = value;
+        element.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    });
+    assert.equal(await page.getByTestId('background-opacity-value').inputValue(), '71');
+    assert(!(await calls()).includes('setBackgroundOpacity'));
+    await range.dispatchEvent('change');
+    assert.equal((await calls()).filter(call => call === 'setBackgroundOpacity').length, 1);
+    const blurRange = page.getByTestId('background-blur-range');
+    await blurRange.evaluate(element => {
+      for (const value of ['20', '65']) {
+        element.value = value;
+        element.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    });
+    assert.equal(await page.getByTestId('background-blur-value').inputValue(), '65');
+    assert(!(await calls()).includes('setBackgroundBlur'));
+    await blurRange.dispatchEvent('change');
+    assert.equal((await calls()).filter(call => call === 'setBackgroundBlur').length, 1);
+    assert.equal((await calls()).filter(call => call === 'lion_background_image').length, 1, 'opacity/blur updates reuse the same Blob');
+    const goodSource = await page.getByTestId('background-thumbnail').getAttribute('src');
+    await page.evaluate(() => { window.mock.corruptNextImage = true; });
+    await page.getByTestId('background-pick').click();
+    await page.waitForFunction(() => window.mock.calls.includes('discardBackgroundImage'));
+    assert.equal((await calls()).filter(call => call === 'commitBackgroundImage').length, 1, 'a failed decode must never commit');
+    assert.equal(await page.getByTestId('background-thumbnail').getAttribute('src'), goodSource);
+    assert.equal(await page.getByTestId('background-opacity-value').inputValue(), '71');
+    assert.equal(await page.getByTestId('background-blur-value').inputValue(), '65');
+    for (const skin of ['slate', 'classic']) {
+      await page.getByTestId(`skin-${skin}`).click();
+      await page.getByTestId('settings-close').click();
+      const wrap = page.locator('.slurm-table-wrap');
+      const firstCell = page.locator('.slurm-table tbody tr').first().locator('td:first-child');
+      await wrap.evaluate(el => { el.scrollLeft = 0; el.dispatchEvent(new Event('scroll')); });
+      assert.equal(await wrap.getAttribute('data-scroll-left'), null);
+      assert.equal(await firstCell.evaluate(el => getComputedStyle(el).backgroundColor), 'rgba(0, 0, 0, 0)', 'unscrolled sticky Slurm cell blends transparently into glass');
+      await wrap.evaluate(el => { el.scrollLeft = 120; el.dispatchEvent(new Event('scroll')); });
+      assert.equal(await wrap.getAttribute('data-scroll-left'), 'true');
+      const scrolledSticky = await firstCell.evaluate(el => {
+        const css = getComputedStyle(el);
+        return { bg: css.backgroundColor, blur: css.backdropFilter };
+      });
+      assert.notEqual(scrolledSticky.bg, 'rgba(0, 0, 0, 0)', 'scrolled sticky Slurm cell activates frosted mask');
+      assert.match(scrolledSticky.blur, /blur/);
+      await wrap.evaluate(el => { el.scrollLeft = 0; el.dispatchEvent(new Event('scroll')); });
+      await page.getByTestId('open-settings').click();
+      await page.getByTestId('settings-tab-appearance').click();
+    }
+    await page.getByTestId('background-clear').click();
+    await page.getByTestId('background-thumbnail').waitFor({ state: 'hidden' });
+    await page.getByTestId('settings-close').click();
+    const opaqueCells = page.locator('.slurm-table tbody tr').first().locator('td:first-child, td:last-child');
+    assert((await opaqueCells.evaluateAll(elements => elements.map(el => getComputedStyle(el).backgroundColor)))
+      .every(color => /^rgb\(/.test(color)), 'clearing wallpaper restores opaque sticky Slurm cells');
     await page.evaluate(() => window.mock.failBackend());
     await page.getByTestId('startup-screen').waitFor();
     assert((await page.getByTestId('startup-screen').innerText()).includes('本地连接服务已退出，请重新启动应用。'));
+    assert.deepEqual(await page.locator('.startup-mark').evaluate(mark => {
+      const css = getComputedStyle(mark);
+      return [css.width, css.height, css.borderRadius];
+    }), ['72px', '72px', '23px']);
     assert.equal(errors.length, 0, errors.join('\n'));
     const report = { serverOperations: 'mock only', tauriBridge: true, asyncListenersBeforeInitial: true, liveStateBeatsInitialSnapshot: true, startupHostKeyRecoveredAndDeduplicated: true, staleHostKeySnapshotIgnored: true, expiredHostKeyDismissed: true, disconnectedHostKeyDismissed: true, nativeKeyPicker: true, backendFailureVisible: true, ownJobsOnly: true, priorityFromQueue: true, confirmsBeforeCancel: true, confirmsBeforeCleanup: true, expiredTokenDisabled: true, nullUsageIsUnknown: true, clockCenterRestored: true, missingPriorityIsUnknown: true, calls: await calls(), rendererErrors: errors };
     await fs.writeFile(path.join(output, 'ui-actions-smoke.json'), JSON.stringify(report, null, 2));

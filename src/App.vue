@@ -5,6 +5,9 @@ import GpuProcessPanel from './components/GpuProcessPanel.vue';
 import GpuUserBadge from './components/GpuUserBadge.vue';
 import JumpHostsEditor from './components/JumpHostsEditor.vue';
 import SettingsDialog from './components/SettingsDialog.vue';
+import AppBackground from './components/AppBackground.vue';
+import { cachedTheme, writeAppearanceCache } from './appearance-bootstrap';
+import { useAppearance } from './useAppearance';
 import SlurmLogDialog from './components/SlurmLogDialog.vue';
 import { gpuUsers } from './gpu-process';
 import { api as desktopApi } from './api';
@@ -33,7 +36,7 @@ const pendingTerminalRefresh = reactive<Record<string, boolean>>({});
 let reclaimGeneration = 0;
 const preview = !api;
 const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
-const theme = ref<ThemeState>({ preference: cachedTheme(), resolved: 'light' });
+const theme = ref<ThemeState>(cachedTheme());
 let themeRevision = 0;
 let languageRevision = 0;
 applyLanguage(api?.initialLanguage || language.value);
@@ -43,7 +46,11 @@ const themeOptions = computed<{ value: ThemePreference; label: string; icon: str
     { value: 'system', label: t("系统"), icon: 'monitor', title: t("跟随系统主题") },
 ]);
 const shutdown = ref<ShutdownNotice | null>(null);
-applyTheme(api?.initialTheme || { preference: theme.value.preference, resolved: theme.value.preference === 'system' ? systemTheme.matches ? 'dark' : 'light' : theme.value.preference });
+applyTheme(api?.initialTheme || theme.value);
+const appearance = useAppearance(api, theme, error => {
+    notify(() => t('无法更新外观：{0}', { 0: message(cleanError(error)) }), true);
+});
+const { state: appearanceState, imageUrl: backgroundUrl, opacity: backgroundOpacity, blur: backgroundBlur, busy: appearanceBusy } = appearance;
 const profiles = ref<Profile[]>([]);
 const states = reactive<Record<string, ServerState>>({});
 const selectedId = ref('');
@@ -64,6 +71,29 @@ const busy = reactive<Record<string, boolean>>({});
 const pendingSlurmScopes = reactive<Record<string, SlurmScope>>({});
 const slurmPage = ref(1);
 const slurmPageSize = 100;
+const slurmTableWrap = ref<HTMLDivElement | null>(null);
+const slurmScrollLeft = ref(false);
+const slurmScrollRight = ref(false);
+function syncSlurmScroll() {
+    const el = slurmTableWrap.value;
+    if (!el) {
+        slurmScrollLeft.value = false;
+        slurmScrollRight.value = false;
+        return;
+    }
+    const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
+    slurmScrollLeft.value = el.scrollLeft > 1;
+    slurmScrollRight.value = maxScroll > 1 && el.scrollLeft < maxScroll - 1;
+}
+watch(slurmTableWrap, (el, _prev, onCleanup) => {
+    syncSlurmScroll();
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(syncSlurmScroll);
+    observer.observe(el);
+    const table = el.querySelector('table');
+    if (table) observer.observe(table);
+    onCleanup(() => observer.disconnect());
+}, { flush: 'post' });
 const {
     cardElement: slurmCardElement, cardHeight: slurmCardHeight, currentHeight: slurmCurrentHeight,
     resizing: slurmResizing, minHeight: slurmMinHeight, maxHeight: slurmMaxHeight,
@@ -164,25 +194,10 @@ async function changeLanguage(preference: LanguagePreference) {
 function systemLanguageChanged() {
     if (!api && language.value.preference === 'system') receiveLanguage({ preference: 'system', resolved: resolveLanguage('system') });
 }
-function cachedTheme(): ThemePreference {
-    try {
-        const saved = localStorage.getItem('lion-theme');
-        return saved === 'light' || saved === 'dark' ? saved : 'system';
-    }
-    catch {
-        return 'system';
-    }
-}
 function applyTheme(next: ThemeState) {
     themeRevision += 1;
     theme.value = next;
-    document.documentElement.dataset.theme = next.resolved;
-    document.documentElement.style.colorScheme = next.resolved;
-    document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.setAttribute('content', next.resolved === 'dark' ? '#22252d' : '#e8edf3');
-    try {
-        localStorage.setItem('lion-theme', next.preference);
-    }
-    catch { /* Theme still works when browser storage is unavailable. */ }
+    writeAppearanceCache('lion-theme', next.preference);
 }
 async function changeTheme(preference: ThemePreference) {
     if (busy.theme || shutdown.value)
@@ -1157,7 +1172,8 @@ function keyHandler(event: KeyboardEvent) {
         const panel = activePanel();
         if (!panel)
             return;
-        const elements = [...panel.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex="0"]')];
+        const elements = [...panel.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex="0"]')]
+            .filter(element => element.tabIndex >= 0 && element.getClientRects().length > 0);
         const first = elements[0], last = elements[elements.length - 1];
         if (event.shiftKey && document.activeElement === first) {
             event.preventDefault();
@@ -1191,6 +1207,7 @@ async function initialize() {
                 receiveUpdate(initial.update);
             if (initial.theme && themeRevision === startingThemeRevision)
                 applyTheme(initial.theme);
+            appearance.receive(initial.appearance);
             if (initial.language && languageRevision === startingLanguageRevision)
                 receiveLanguage(initial.language);
             if (initial.detachedWindows)
@@ -1277,6 +1294,7 @@ onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clock
 </script>
 
 <template>
+  <AppBackground :url="backgroundUrl" />
   <main v-if="loading" class="startup-screen" data-testid="startup-screen" :aria-busy="!startupError" :inert="Boolean(shutdown)">
     <section class="startup-panel" :role="startupError ? 'alert' : 'status'" aria-live="polite">
       <div class="startup-mark"><Icon name="shield" :size="37" /></div>
@@ -1400,7 +1418,7 @@ onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clock
           </div>
           <div v-if="slurmWarning" class="slurm-warning" role="status"><Icon name="info" :size="15" /><span>{{ message(slurmWarning) }}</span></div>
           <div v-if="slurmInitialLoading" class="slurm-empty" data-testid="slurm-loading" role="status"><Icon name="refresh" :size="19" class="spinning" /><span>{{ t(slurmScope === 'mine' ? '正在读取个人作业…' : '正在读取全部作业…') }}</span></div>
-          <div v-else-if="slurmJobs.length" class="slurm-table-wrap" tabindex="0" role="region" :aria-label="t('Slurm 作业列表，可横向滚动')">
+          <div v-else-if="slurmJobs.length" ref="slurmTableWrap" class="slurm-table-wrap" :data-scroll-left="slurmScrollLeft ? 'true' : undefined" :data-scroll-right="slurmScrollRight ? 'true' : undefined" tabindex="0" role="region" :aria-label="t('Slurm 作业列表，可横向滚动')" @scroll="syncSlurmScroll">
             <table class="slurm-table" data-testid="slurm-table">
               <colgroup>
                 <col class="slurm-col-id" />
@@ -1463,7 +1481,32 @@ onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clock
     </section></div></Transition>
 
   <SlurmLogDialog v-if="jobLog && api" :api="api" :profile-id="jobLog.profileId" :initial-job-id="jobLog.jobId" :jobs="slurmLogJobs" @close="closeJobLog()" />
-  <SettingsDialog v-if="settingsOpen" :inert="Boolean(hostRequest || deleting || jobCancellation || jobLog || tmpCleanup || credentialProfile)" :theme="theme" :theme-options="themeOptions" :theme-busy="Boolean(busy.theme)" :language="language" :language-busy="Boolean(busy.language)" @close="closeSettings()" @change-theme="changeTheme" @change-language="changeLanguage" />
+  <SettingsDialog
+    v-if="settingsOpen"
+    :inert="Boolean(hostRequest || deleting || jobCancellation || jobLog || tmpCleanup || credentialProfile)"
+    :theme="theme"
+    :theme-options="themeOptions"
+    :theme-busy="Boolean(busy.theme)"
+    :language="language"
+    :language-busy="Boolean(busy.language)"
+    :skin="appearanceState.skin"
+    :has-background="Boolean(appearanceState.background.file || backgroundUrl)"
+    :background-url="backgroundUrl"
+    :background-opacity="backgroundOpacity"
+    :background-blur="backgroundBlur"
+    :appearance-busy="appearanceBusy"
+    :native-picker="appearance.nativePicker"
+    @close="closeSettings()"
+    @change-theme="changeTheme"
+    @change-language="changeLanguage"
+    @change-skin="appearance.selectSkin"
+    @pick-background="appearance.pickImage"
+    @clear-background="appearance.clearImage"
+    @preview-opacity="appearance.previewOpacity"
+    @commit-opacity="appearance.commitOpacity"
+    @preview-blur="appearance.previewBlur"
+    @commit-blur="appearance.commitBlur"
+  />
 
   <div v-if="credentialProfile" class="modal-backdrop" @click.self="credentialProfile = null"><form class="modal credential-modal" role="dialog" aria-modal="true" aria-labelledby="credential-title" @submit.prevent="submitCredentials"><div class="modal-top"><span class="modal-icon blue"><Icon name="key" :size="25" /></span><button class="icon-button" type="button" :aria-label="t('关闭认证')" @click="credentialProfile = null"><Icon name="close" :size="19" /></button></div><h2 id="credential-title">{{ t('连接') }} {{ credentialProfile.name }}</h2><p>{{ credentialProfile.username }}@{{ credentialProfile.host }}:{{ credentialProfile.port }}</p><label v-if="credentialProfile.authType === 'password'" class="field">{{ t('连接密码') }}<input v-model="credentialPassword" type="password" :placeholder="t('输入密码，或留空使用已记住的密码')" autocomplete="current-password" /></label><label v-else class="field">{{ t('密钥口令') }}<input v-model="credentialPassphrase" type="password" :placeholder="t('未加密私钥可留空')" autocomplete="current-password" /></label><label class="checkbox-row"><input v-model="credentialRemember" type="checkbox" /><span>{{ t('使用系统加密记住凭据') }}</span></label><div v-for="(hop, index) in credentialProfile.jumpHosts || []" :key="hop.id" class="credential-hop"><strong>{{ t('跳板机 {n}', { n: index + 1 }) }} · {{ hop.username }}@{{ hop.host }}</strong><label class="field">{{ t(hop.authType === 'password' ? '连接密码' : '密钥口令') }}<input v-if="hop.authType === 'password'" v-model="credentialJumpSecrets[hop.id]!.password" type="password" :placeholder="t('输入密码，或留空使用已记住的密码')" autocomplete="current-password" /><input v-else v-model="credentialJumpSecrets[hop.id]!.passphrase" type="password" :placeholder="t('未加密私钥可留空')" autocomplete="current-password" /></label><label class="checkbox-row"><input v-model="credentialJumpSecrets[hop.id]!.remember" type="checkbox" /><span>{{ t('使用系统加密记住凭据') }}</span></label></div><div class="modal-actions"><button type="button" class="button secondary" @click="credentialProfile = null">{{ t('取消') }}</button><button type="submit" class="button primary"><Icon name="link" :size="16" />{{ t('连接') }}</button></div></form></div>
   <div v-if="deleting" class="modal-backdrop" @click.self="!busy.delete && (deleting = null)"><section class="modal confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="delete-title"><span class="modal-icon red"><Icon name="trash" :size="25" /></span><h2 id="delete-title">{{ t(deleting.kind === 'device' ? '移除设备？' : '移除隧道？') }}</h2><p>{{ t(deleting.kind === 'device' ? '「{name}」的连接会先关闭，然后移除设备配置。' : '「{name}」的转发会先停止，然后移除隧道配置。', { name: deleting.name }) }}</p><div class="modal-actions"><button class="button secondary" :disabled="busy.delete" @click="deleting = null">{{ t('取消') }}</button><button class="button danger" :disabled="busy.delete" @click="deleteConfirmed()">{{ busy.delete ? t("正在移除") : t("确认移除") }}</button></div></section></div>

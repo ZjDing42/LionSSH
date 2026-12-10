@@ -2,3 +2,8 @@
 identifier = "allow-lion-request"
 description = "Allows the main window to call the allowlisted SSH application bridge."
 commands.allow = ["lion_request"]
+
+[[permission]]
+identifier = "allow-lion-background-image"
+description = "Allows reading the current managed background image by revision."
+commands.allow = ["lion_background_image"]

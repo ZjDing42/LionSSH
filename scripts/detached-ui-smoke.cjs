@@ -26,6 +26,7 @@ const root = path.resolve(__dirname, '..');
     const index = await fs.readFile(path.join(root, 'dist/index.html'), 'utf8');
     let productionCsp = security.csp;
     const disabled = security.dangerousDisableAssetCspModification;
+    assert(!/<script\b(?![^>]*\bsrc=)/i.test(index), 'production HTML uses only external scripts');
     if (disabled !== true && !(Array.isArray(disabled) && disabled.includes('style-src'))) {
       const inlineStyle = index.match(/<style[^>]*>([\s\S]*?)<\/style>/i)?.[1] || '';
       const hash = `'sha256-${createHash('sha256').update(inlineStyle).digest('base64')}'`;
@@ -100,6 +101,13 @@ const root = path.resolve(__dirname, '..');
         let onDetachedFlush = () => {};
         let onDetachedCloseRequest = () => {};
         let onLanguage = () => {};
+        let onAppearance = () => {};
+        const backgroundReads = [];
+        const backgroundReplies = [];
+        const backgroundGates = new Map();
+        let backgroundBlobs = 0;
+        const createObjectURL = URL.createObjectURL.bind(URL);
+        URL.createObjectURL = blob => { backgroundBlobs++; return createObjectURL(blob); };
         let onState = () => {};
         let onProfileUpdated = () => {};
         let openSeq = 0;
@@ -181,6 +189,16 @@ const root = path.resolve(__dirname, '..');
           emitFlush(token) { onDetachedFlush({ token }); },
           emitCloseRequest(token) { onDetachedCloseRequest({ token }); },
           emitLanguage(next) { language = next; onLanguage(next); },
+          emitAppearance(next) { onAppearance(next); },
+          backgroundReads,
+          backgroundReplies,
+          backgroundBlobCount: () => backgroundBlobs,
+          holdBackground(revision) {
+            let release;
+            const wait = new Promise(resolve => { release = resolve; });
+            backgroundGates.set(revision, { wait, release });
+          },
+          releaseBackground(revision) { backgroundGates.get(revision).release(); },
           emitProfileUpdated(profile) { onProfileUpdated(clone(profile)); },
         };
 
@@ -198,6 +216,15 @@ const root = path.resolve(__dirname, '..');
           onState: cb => { onState = cb; return () => {}; },
           onHostKey: () => () => {},
           onTheme: () => () => {},
+          onAppearance: cb => { onAppearance = cb; return () => {}; },
+          getBackgroundImage: async revision => {
+            backgroundReads.push(revision);
+            await backgroundGates.get(revision)?.wait;
+            backgroundReplies.push(revision);
+            return Uint8Array.from(atob(
+              'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGOoXffpPwAG5gMdbeS1iAAAAABJRU5ErkJggg==',
+            ), char => char.charCodeAt(0));
+          },
           onLanguage: cb => { onLanguage = cb; return () => {}; },
           onShutdown: () => () => {},
           setTheme: async preference => ({ preference, resolved: preference === 'dark' ? 'dark' : 'light' }),
@@ -328,6 +355,61 @@ const root = path.resolve(__dirname, '..');
       }, initialDetachedSnapshot);
     };
 
+    async function applyDetachedAppearance(page) {
+      await page.evaluate(() => window.detachedMock.emitAppearance({
+        skin: 'slate', revision: 1, background: { file: 'background.png', opacity: 67, blur: 75, revision: 1 },
+      }));
+      await page.waitForFunction(() => document.documentElement.dataset.hasBg === 'true');
+      assert.equal(await page.locator('html').getAttribute('data-skin'), 'slate');
+      assert.equal(await page.locator('meta[name="theme-color"]').getAttribute('content'), '#22252d');
+      assert.equal(await page.locator('html').evaluate(el => el.style.getPropertyValue('--app-bg-blur')), '30px');
+      const source = await page.locator('.app-background img').getAttribute('src');
+      await page.evaluate(() => window.detachedMock.emitAppearance({
+        skin: 'slate', revision: 2, background: { file: 'background.png', opacity: 42, blur: 25, revision: 1 },
+      }));
+      assert.equal(await page.locator('.app-background img').getAttribute('src'), source);
+      assert.equal(await page.locator('.app-background img').evaluate(img => getComputedStyle(img).opacity), '0.42');
+      assert.equal(await page.locator('html').evaluate(el => el.style.getPropertyValue('--app-bg-blur')), '10px');
+    }
+
+    async function clearDetachedAppearance(page, replaceFirst = false) {
+      await page.evaluate(() => {
+        window.detachedMock.holdBackground(2);
+        window.detachedMock.emitAppearance({
+          skin: 'slate', revision: 3, background: { file: 'background-old.png', opacity: 42, revision: 2 },
+        });
+      });
+      await page.waitForFunction(() => window.detachedMock.backgroundReads.includes(2));
+      assert.equal(await page.evaluate(() => window.detachedMock.backgroundReplies.includes(2)), false);
+      if (replaceFirst) {
+        const image = page.locator('.app-background img');
+        const previous = await image.getAttribute('src');
+        await page.evaluate(() => window.detachedMock.emitAppearance({
+          skin: 'slate', revision: 4, background: { file: 'background-new.png', opacity: 42, revision: 3 },
+        }));
+        await page.waitForFunction(src => document.querySelector('.app-background img')?.getAttribute('src') !== src, previous);
+        const latest = await image.getAttribute('src');
+        const blobs = await page.evaluate(() => window.detachedMock.backgroundBlobCount());
+        await page.evaluate(() => window.detachedMock.releaseBackground(2));
+        await page.waitForFunction(() => window.detachedMock.backgroundReplies.includes(2));
+        assert.equal(await page.evaluate(() => window.detachedMock.backgroundBlobCount()), blobs);
+        assert.equal(await image.getAttribute('src'), latest);
+      }
+      await page.evaluate(() => {
+        window.detachedMock.emitAppearance({
+          skin: 'classic', revision: 5, background: { file: null, opacity: 42, revision: 4 },
+        });
+      });
+      if (!replaceFirst) {
+        const blobs = await page.evaluate(() => window.detachedMock.backgroundBlobCount());
+        await page.evaluate(() => window.detachedMock.releaseBackground(2));
+        await page.waitForFunction(() => window.detachedMock.backgroundReplies.includes(2));
+        assert.equal(await page.evaluate(() => window.detachedMock.backgroundBlobCount()), blobs);
+      }
+      assert.equal(await page.locator('html').getAttribute('data-skin'), 'classic');
+      assert.equal(await page.locator('html').getAttribute('data-has-bg'), null);
+    }
+
     // 1. Test main window: detach -> return to workspace -> reclaim on tool click & sidebar switch -> Option A draft stash/restore
     const mainPage = await browser.newPage({ locale: 'zh-CN', viewport: { width: 1380, height: 920 } });
     attachErrorListeners(mainPage);
@@ -457,6 +539,11 @@ const root = path.resolve(__dirname, '..');
     assert.equal(await termPage.locator('.tool-page-toolbar').count(), 0, 'detached terminal hides back/detach toolbar');
     assert.equal(await termPage.locator('aside.sidebar').count(), 0, 'detached terminal hides main sidebar');
     assert.equal(await termPage.title(), 'Alpha 服务器 - 终端');
+    await applyDetachedAppearance(termPage);
+    const viewport = termPage.locator('.xterm-scrollable-element').first();
+    assert.match(await viewport.evaluate(el => getComputedStyle(el).backgroundColor), /^rgba\(34, 37, 45, 0\.6[78]\d*\)$/);
+    await clearDetachedAppearance(termPage, true);
+    assert.equal(await viewport.evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(8, 12, 18)');
     await termPage.evaluate(() => window.detachedMock.emitFlush('tok-term-1'));
     await termPage.waitForFunction(() => window.detachedMock.calls.some(c => c[0] === 'ackDetachedFlush' && c[1] === 'tok-term-1'));
     await termPage.evaluate(() => window.detachedMock.emitProfileUpdated({
@@ -780,6 +867,27 @@ const root = path.resolve(__dirname, '..');
     assert.equal(await filesPage.locator('.tool-page-toolbar').count(), 0, 'detached files hides toolbar');
     assert.equal(await filesPage.locator('aside.sidebar').count(), 0, 'detached files hides sidebar');
     assert.equal(await filesPage.title(), 'Alpha 服务器 - 文件管理器');
+    await applyDetachedAppearance(filesPage);
+    for (const selector of ['.cm-editor', '.cm-gutters']) {
+      const alpha = await filesPage.locator(selector).first().evaluate(el => {
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d');
+        if (el.matches('.cm-gutters')) {
+          ctx.fillStyle = getComputedStyle(el.closest('.cm-editor')).backgroundColor;
+          ctx.fillRect(0, 0, 1, 1);
+        }
+        ctx.fillStyle = getComputedStyle(el).backgroundColor;
+        ctx.fillRect(0, 0, 1, 1);
+        return ctx.getImageData(0, 0, 1, 1).data[3];
+      });
+      assert(alpha >= 158 && alpha <= 185, `${selector} keeps 62–72% opacity`);
+    }
+    const content = filesPage.locator('.cm-content').first();
+    assert.equal(await content.evaluate(el => getComputedStyle(el).backgroundColor), 'rgba(0, 0, 0, 0)');
+    await content.press('Home');
+    await content.press('Shift+End');
+    assert.notEqual(await filesPage.locator('.cm-selectionBackground').first().evaluate(el => getComputedStyle(el).backgroundColor), 'rgba(0, 0, 0, 0)');
+    await clearDetachedAppearance(filesPage);
     await filesPage.evaluate(() => window.detachedMock.emitCloseRequest('tok-close-1'));
     await filesPage.waitForFunction(() => window.detachedMock.calls.some(c => c[0] === 'ackDetachedFlush' && c[1] === 'tok-close-1'));
     const ackCall = await filesPage.evaluate(() => window.detachedMock.calls.find(c => c[0] === 'ackDetachedFlush' && c[1] === 'tok-close-1'));

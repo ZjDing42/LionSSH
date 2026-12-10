@@ -245,6 +245,7 @@ async function main() {
     assert.match(JSON.parse(ciphertext)[id], /^native:v1:/);
     report.nativeCredentialEncryption = true;
     await app.page.getByTestId('open-settings').click();
+    await app.page.getByTestId('settings-tab-appearance').click();
     await app.page.getByTestId('theme-dark').click();
     // The OS may already resolve system preference to dark; wait for the
     // selected preference after its persistence RPC, rather than its color.

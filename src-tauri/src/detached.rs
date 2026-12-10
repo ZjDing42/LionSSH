@@ -238,7 +238,7 @@ impl DetachedManager {
             return;
         }
         let targets: Vec<String> = match event {
-            "lion:theme" | "lion:language" | "lion:shutdown" => {
+            "lion:theme" | "lion:appearance" | "lion:language" | "lion:shutdown" => {
                 entries.into_iter().map(|entry| entry.label).collect()
             }
             "lion:host-key" | "lion:backend-error" | "lion:update" | "lion:detached-windows" => {
@@ -636,7 +636,7 @@ pub fn authorize_request(
         return Err("不允许的调用来源".into());
     };
     match method {
-        "initial" | "detached-list" => return Ok(()),
+        "initial" | "detached-list" | "background-image" => return Ok(()),
         "open-web-link" | "detached-focus-main" => return Ok(()),
         "detached-save-snapshot" | "detached-flush-done" => return Ok(()),
         "detached-peek-snapshot" | "detached-commit-snapshot" => return Ok(()),
@@ -840,6 +840,33 @@ mod tests {
             &[json!("srv-a"), json!(80), json!(24)]
         )
         .is_err());
+    }
+
+    #[test]
+    fn appearance_reads_are_shared_but_mutations_are_main_only() {
+        assert!(authorize_request("unknown", None, "background-image", &[]).is_err());
+        for kind in [DetachedKind::Terminal, DetachedKind::Files] {
+            let key = DetachedKey {
+                kind,
+                profile_id: "srv-a".into(),
+            };
+            for method in ["initial", "background-image"] {
+                assert!(authorize_request("detached-1", Some(&key), method, &[]).is_ok());
+            }
+            for method in [
+                "set-skin",
+                "pick-background-image",
+                "staged-background-image",
+                "commit-background-image",
+                "discard-background-image",
+                "clear-background-image",
+                "set-background-opacity",
+                "set-background-blur",
+            ] {
+                assert!(authorize_request("detached-1", Some(&key), method, &[]).is_err());
+                assert!(authorize_request("main", None, method, &[]).is_ok());
+            }
+        }
     }
 
     #[tokio::test]

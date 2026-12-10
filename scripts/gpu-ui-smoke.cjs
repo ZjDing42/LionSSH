@@ -50,7 +50,8 @@ async function inspect(page, language, clamps = false) {
       const fillBounds = fill.getBoundingClientRect();
       const cardBounds = card.getBoundingClientRect();
       const labelBounds = label.getBoundingClientRect();
-      return { width: bounds.width, fillWidth: fillBounds.width, percent: meter.getAttribute('aria-valuenow'), text: meter.getAttribute('aria-valuetext'), label: label.textContent, color: getComputedStyle(fill).backgroundColor, unknown: meter.classList.contains('unknown'), role: meter.getAttribute('role'), top: bounds.top, bottom: bounds.bottom, labelBottom: labelBounds.bottom, inside: bounds.left >= cardBounds.left && bounds.right <= cardBounds.right && bounds.bottom <= cardBounds.bottom };
+      const style = getComputedStyle(meter);
+      return { width: bounds.width, fillWidth: fillBounds.width, percent: meter.getAttribute('aria-valuenow'), text: meter.getAttribute('aria-valuetext'), label: label.textContent, color: getComputedStyle(fill).backgroundColor, minWidth: getComputedStyle(fill).minWidth, padding: [style.paddingTop, style.paddingRight, style.paddingBottom, style.paddingLeft], unknown: meter.classList.contains('unknown'), role: meter.getAttribute('role'), top: bounds.top, bottom: bounds.bottom, labelBottom: labelBounds.bottom, inside: bounds.left >= cardBounds.left && bounds.right <= cardBounds.right && bounds.bottom <= cardBounds.bottom };
     };
     return { utilization: measure('.utilization-meter'), memory: measure('.memory-meter') };
   }));
@@ -63,6 +64,8 @@ async function inspect(page, language, clamps = false) {
     assert(row.memory.top > row.utilization.bottom, `GPU ${index} meters must be stacked`);
     for (const [name, expected] of [['utilization', expectedUtilization[index]], ['memory', expectedMemory[index]]]) {
       const metric = row[name];
+      assert.deepEqual(metric.padding, ['0px', '0px', '0px', '0px']);
+      assert(['0px', 'auto'].includes(metric.minWidth));
       assert.equal(metric.role, 'progressbar');
       assert(metric.width > 100 && metric.inside, `GPU ${index} ${name} meter stays inside its card`);
       assert(metric.top >= metric.labelBottom, `GPU ${index} ${name} label precedes its meter`);
@@ -100,9 +103,11 @@ async function main() {
     await page.getByTestId('gpu-utilization-meter').first().waitFor();
     assert.equal(await page.locator('.gpu-detail > strong').first().textContent(), 'NVIDIA RTX PRO 5000 Blackwell');
     for (const language of ['zh', 'en']) {
-      for (const theme of ['light', 'dark']) {
+      for (const [skin, theme] of ['classic', 'slate'].flatMap(skin => ['light', 'dark'].map(theme => [skin, theme]))) {
         await page.getByTestId('open-settings').click();
         await page.getByTestId('language-select').selectOption(language);
+        await page.getByTestId('settings-tab-appearance').click();
+        await page.getByTestId(`skin-${skin}`).click();
         await page.getByTestId(`theme-${theme}`).click();
         await page.getByTestId('settings-close').click();
         await page.waitForFunction(theme => document.documentElement.dataset.theme === theme, theme);
@@ -118,8 +123,8 @@ async function main() {
               return lines.length > 1 && lines.every(line => line.right <= bounds.right + 1);
             }), 'long GPU model wraps within the card');
           }
-          reports.push({ language, theme, width, ...report });
-          if (language === 'zh') await page.getByTestId('gpu-card').screenshot({ path: path.join(output, `gpu-meters-${theme}-${width}.png`), animations: 'disabled' });
+          reports.push({ language, skin, theme, width, ...report });
+          if (language === 'zh') await page.getByTestId('gpu-card').screenshot({ path: path.join(output, `gpu-meters-${skin}-${theme}-${width}.png`), animations: 'disabled' });
         }
       }
     }

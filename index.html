@@ -3,16 +3,18 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#e8edf3" />
+    <meta name="theme-color" content="#f4f6fa" />
+    <!-- appearance-bootstrap-script -->
     <title>Lion SSH</title>
     <style>
-      body { margin: 0; background: #e8edf3; }
-      #startup-shell { position: fixed; inset: 0; display: grid; place-content: center; justify-items: center; gap: 14px; background: #e8edf3; color: #343c49; font: 14px "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif; }
+      body { margin: 0; }
+      #startup-shell { position: fixed; inset: 0; display: grid; place-content: center; justify-items: center; gap: 14px; background: var(--startup-canvas, var(--startup-color, #f4f6fa)); color: var(--text, #253249); font: 14px var(--font-sans, sans-serif); }
       #startup-shell strong { font-size: 23px; font-weight: 700; letter-spacing: -.02em; }
-      #startup-shell span { color: #747f91; font-size: 13px; }
-      .startup-ring { width: 28px; height: 28px; margin-bottom: 6px; border: 2.5px solid #d9dfe9; border-top-color: #4277b0; border-radius: 50%; animation: startup-spin .85s linear infinite; }
+      #startup-shell span { color: var(--text-subtle, #5b6b80); font-size: 13px; }
+      :root[data-theme='dark'] #startup-shell { color: var(--text, #e4ebf6); }
+      :root[data-theme='dark'] #startup-shell span { color: var(--text-subtle, #afbdd1); }
+      .startup-ring { width: 28px; height: 28px; margin-bottom: 6px; border: 2.5px solid var(--progress-track, #dce5f5); border-top-color: var(--primary-bg, #3865ce); border-radius: 50%; animation: startup-spin .85s linear infinite; }
       @keyframes startup-spin { to { transform: rotate(360deg); } }
-      @media (prefers-color-scheme: dark) { body { background: #22252d; } #startup-shell { background: #22252d; color: #cfd6e0; } #startup-shell span { color: #7e899b; } .startup-ring { border-color: #3a404f; border-top-color: #74aae0; } }
       @media (prefers-reduced-motion: reduce) { .startup-ring { animation-duration: 3s; } }
     </style>
   </head>

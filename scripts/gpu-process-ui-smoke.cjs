@@ -132,6 +132,7 @@ async function contrast(page) {
     assert.equal(await page.locator('.gpu-user-popover').count(), 0, 'single user has no popover');
     for (const theme of ['light', 'dark']) {
       await page.getByTestId('open-settings').click();
+      await page.getByTestId('settings-tab-appearance').click();
       await page.getByTestId(`theme-${theme}`).click();
       await page.getByTestId('settings-close').click();
       for (const fallback of [false, true]) {

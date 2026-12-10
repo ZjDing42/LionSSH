@@ -3,6 +3,16 @@ import type { UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import type { LionApi } from './types';
 
+type BinaryResponse = ArrayBuffer | ArrayBufferView | number[];
+
+export function imageBytes(response: BinaryResponse): Uint8Array<ArrayBuffer> {
+  if (Array.isArray(response)) return Uint8Array.from(response);
+  if (!ArrayBuffer.isView(response)) return new Uint8Array(response);
+  const { buffer, byteOffset, byteLength } = response;
+  if (buffer instanceof ArrayBuffer) return new Uint8Array(buffer, byteOffset, byteLength);
+  return new Uint8Array(new Uint8Array(buffer, byteOffset, byteLength));
+}
+
 /** The web preview may inject a mock; desktop requests always use Tauri IPC. */
 function createTauriApi(): LionApi {
   const subscriptions = new Set<() => Promise<void>>();
@@ -60,6 +70,16 @@ function createTauriApi(): LionApi {
     openWebLink: url => request('open-web-link', url),
     onUpdate: callback => subscribe('lion:update', callback),
     setTheme: preference => request('set-theme', preference),
+    setSkin: skin => request('set-skin', skin),
+    pickBackgroundImage: () => request('pick-background-image'),
+    getStagedBackgroundImage: token => invoke<BinaryResponse>('lion_background_image', { stagedToken: token }).then(imageBytes),
+    commitBackgroundImage: token => request('commit-background-image', token),
+    discardBackgroundImage: token => request('discard-background-image', token),
+    clearBackgroundImage: () => request('clear-background-image'),
+    setBackgroundOpacity: opacity => request('set-background-opacity', opacity),
+    setBackgroundBlur: blur => request('set-background-blur', blur),
+    getBackgroundImage: revision => invoke<BinaryResponse>('lion_background_image', { revision }).then(imageBytes),
+    onAppearance: callback => subscribe('lion:appearance', callback),
     setLanguage: preference => request('set-language', preference),
     onLanguage: callback => subscribe('lion:language', callback),
     saveProfile: (profile, secrets) => request('save-profile', profile, secrets),

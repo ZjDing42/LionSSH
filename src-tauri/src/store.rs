@@ -1,5 +1,5 @@
 //! Existing `data` files stay compatible, including native:v1 Windows DPAPI credentials.
-use crate::{crypto, locale, model};
+use crate::{background, crypto, locale, model};
 use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
     Engine,
@@ -13,6 +13,7 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 const FILES: [&str; 4] = [
@@ -22,11 +23,38 @@ const FILES: [&str; 4] = [
     "settings.json",
 ];
 const SECRET_PREFIX: &str = "native:v1:";
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SkinManifest {
+    default_skin: String,
+    skins: Vec<String>,
+}
+
+fn skin_manifest() -> &'static SkinManifest {
+    static MANIFEST: OnceLock<SkinManifest> = OnceLock::new();
+    MANIFEST.get_or_init(|| {
+        let manifest: SkinManifest =
+            serde_json::from_str(include_str!("../../src/themes/skins.json"))
+                .expect("invalid bundled skin manifest");
+        assert!(manifest.skins.contains(&manifest.default_skin));
+        manifest
+    })
+}
+
+struct StagedBackground {
+    token: uuid::Uuid,
+    file: String,
+    path: PathBuf,
+    digest: sha2::digest::Output<Sha256>,
+}
 
 pub struct Store {
     pub dir: PathBuf,
     pub profiles: Vec<Value>,
     pub settings: Value,
+    appearance_revision: u64,
+    background_revision: u64,
+    staged_background: Option<StagedBackground>,
     secrets: Map<String, Value>,
     trusted: Map<String, Value>,
     // Keep future/extension fields on disk without changing the public profile contract.
@@ -92,6 +120,29 @@ impl Store {
         if !locale::PREFERENCES.contains(&settings["language"].as_str().unwrap_or("")) {
             settings["language"] = json!("system");
         }
+        let manifest = skin_manifest();
+        if !manifest
+            .skins
+            .iter()
+            .any(|skin| settings["skin"].as_str() == Some(skin))
+        {
+            settings["skin"] = json!(manifest.default_skin);
+        }
+        if !settings["background"].is_object() {
+            settings["background"] = json!({});
+        }
+        let image = &mut settings["background"];
+        let valid_file = image["file"].as_str().is_some_and(|name| {
+            background::managed_extension(name).is_some()
+                && fs::symlink_metadata(dir.join(name)).is_ok_and(|info| {
+                    info.is_file() && info.len() > 0 && info.len() <= background::LIMIT
+                })
+        });
+        if !valid_file {
+            image["file"] = Value::Null;
+        }
+        image["opacity"] = json!(image["opacity"].as_i64().unwrap_or(30).clamp(0, 100));
+        image["blur"] = json!(image["blur"].as_i64().unwrap_or(45).clamp(0, 100));
         let mut profiles = Vec::new();
         let mut original_profiles = HashMap::new();
         if !saved.is_null() {
@@ -110,6 +161,9 @@ impl Store {
             dir,
             profiles,
             settings,
+            appearance_revision: 0,
+            background_revision: 0,
+            staged_background: None,
             secrets,
             trusted,
             original_profiles,
@@ -117,6 +171,7 @@ impl Store {
         if saved.is_null() {
             store.persist()?;
         }
+        store.clean_background_files();
         Ok(store)
     }
 
@@ -432,6 +487,169 @@ impl Store {
         Ok(())
     }
 
+    pub fn appearance(&self) -> Value {
+        json!({
+            "skin": self.settings["skin"],
+            "revision": self.appearance_revision,
+            "background": {
+                "file": self.settings["background"]["file"],
+                "opacity": self.settings["background"]["opacity"],
+                "blur": self.settings["background"]["blur"],
+                "revision": self.background_revision,
+            },
+        })
+    }
+
+    pub fn set_skin(&mut self, skin: &str) -> Result<(), String> {
+        if !skin_manifest().skins.iter().any(|id| id == skin) {
+            return Err("外观主题无效".into());
+        }
+        let mut settings = self.settings.clone();
+        settings["skin"] = json!(skin);
+        self.commit_appearance(settings)
+    }
+
+    pub fn set_background_opacity(&mut self, opacity: i64) -> Result<(), String> {
+        let mut settings = self.settings.clone();
+        settings["background"]["opacity"] = json!(opacity.clamp(0, 100));
+        self.commit_appearance(settings)
+    }
+
+    pub fn set_background_blur(&mut self, blur: i64) -> Result<(), String> {
+        let mut settings = self.settings.clone();
+        settings["background"]["blur"] = json!(blur.clamp(0, 100));
+        self.commit_appearance(settings)
+    }
+
+    pub fn stage_background(&mut self, extension: &str, bytes: &[u8]) -> Result<Value, String> {
+        background::validate(extension, bytes)?;
+        let token = uuid::Uuid::new_v4();
+        let file = format!("background-{}.{}", token.simple(), extension);
+        let path = stage_file(&self.dir.join(&file), bytes)?;
+        let response = json!({"token":token.simple().to_string(),"file":file});
+        let candidate = StagedBackground {
+            token,
+            file,
+            path,
+            digest: Sha256::digest(bytes),
+        };
+        if let Some(previous) = self.staged_background.replace(candidate) {
+            self.remove_background_file(&previous.path);
+        }
+        Ok(response)
+    }
+
+    fn staged(&self, token: uuid::Uuid) -> Result<&StagedBackground, String> {
+        self.staged_background
+            .as_ref()
+            .filter(|candidate| candidate.token == token)
+            .ok_or_else(|| "背景图片已更改或不可用".into())
+    }
+
+    pub fn staged_background_bytes(&self, token: uuid::Uuid) -> Result<Vec<u8>, String> {
+        let candidate = self.staged(token)?;
+        let bytes = read_background_file(&candidate.path)?;
+        if Sha256::digest(&bytes) != candidate.digest {
+            return Err("背景图片已更改或不可用".into());
+        }
+        Ok(bytes)
+    }
+
+    pub fn commit_background(&mut self, token: uuid::Uuid) -> Result<(), String> {
+        // The bytes committed must match the staged bytes the renderer decoded.
+        self.staged_background_bytes(token)?;
+        let candidate = self.staged(token)?;
+        let target = self.dir.join(&candidate.file);
+        fs::rename(&candidate.path, &target).map_err(|error| error.to_string())?;
+        let candidate = self.staged_background.take().unwrap();
+        let old = self.settings["background"]["file"]
+            .as_str()
+            .map(|name| self.dir.join(name));
+        let mut settings = self.settings.clone();
+        settings["background"]["file"] = json!(candidate.file);
+        if let Err(error) = self.commit_appearance(settings) {
+            self.remove_background_file(&target);
+            return Err(error);
+        }
+        self.background_revision += 1;
+        if let Some(old) = old {
+            self.remove_background_file(&old);
+        }
+        Ok(())
+    }
+
+    pub fn discard_background(&mut self, token: uuid::Uuid) {
+        if self.staged(token).is_ok() {
+            let candidate = self.staged_background.take().unwrap();
+            self.remove_background_file(&candidate.path);
+        }
+    }
+
+    pub fn clear_background(&mut self) -> Result<(), String> {
+        if let Some(old) = self.settings["background"]["file"]
+            .as_str()
+            .map(|name| self.dir.join(name))
+        {
+            let mut settings = self.settings.clone();
+            settings["background"]["file"] = Value::Null;
+            self.commit_appearance(settings)?;
+            self.background_revision += 1;
+            self.remove_background_file(&old);
+        }
+        if let Some(candidate) = self.staged_background.take() {
+            self.remove_background_file(&candidate.path);
+        }
+        Ok(())
+    }
+
+    pub fn background_bytes(&self, revision: u64) -> Result<Vec<u8>, String> {
+        let name = self.settings["background"]["file"]
+            .as_str()
+            .filter(|_| revision == self.background_revision)
+            .ok_or("背景图片已更改或不可用")?;
+        let extension = background::managed_extension(name).ok_or("背景图片已更改或不可用")?;
+        let bytes = read_background_file(&self.dir.join(name))?;
+        background::validate(extension, &bytes)?;
+        Ok(bytes)
+    }
+
+    fn commit_appearance(&mut self, settings: Value) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(&settings).map_err(|error| error.to_string())?;
+        atomic_write(&self.dir.join(FILES[3]), &bytes)?;
+        self.settings = settings;
+        self.appearance_revision += 1;
+        Ok(())
+    }
+
+    fn clean_background_files(&self) {
+        let current = self.settings["background"]["file"].as_str();
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if current != Some(name)
+                && (background::managed_extension(name).is_some()
+                    || background::managed_temporary_name(name))
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+            {
+                self.remove_background_file(&entry.path());
+            }
+        }
+    }
+
+    fn remove_background_file(&self, path: &Path) {
+        if let Err(error) = fs::remove_file(path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "Failed to remove managed background {}: {error}",
+                    path.display()
+                );
+            }
+        }
+    }
+
     pub fn read_secret(&self, id: &str) -> Result<Value, String> {
         let Some(value) = self.secrets.get(id).filter(|value| model::truthy(value)) else {
             return Ok(json!({}));
@@ -564,6 +782,22 @@ impl Store {
     }
 }
 
+fn read_background_file(path: &Path) -> Result<Vec<u8>, String> {
+    if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return Err("背景图片已更改或不可用".into());
+    }
+    background::read(path)
+}
+
+fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let temporary = stage_file(target, bytes)?;
+    fs::rename(&temporary, target).map_err(|error| {
+        let _ = fs::remove_file(temporary);
+        let name = target.file_name().unwrap_or_default().to_string_lossy();
+        format!("无法保存配置 {name}：{error}")
+    })
+}
+
 fn stage_file(target: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     let name = target.file_name().unwrap_or_default().to_string_lossy();
     let temporary = target.with_file_name(format!("{name}.{}.tmp", uuid::Uuid::new_v4()));
@@ -677,7 +911,7 @@ mod tests {
         }
         assert_eq!(
             fixture.open().settings,
-            json!({"theme":"system", "language":"system"})
+            json!({"theme":"system", "language":"system", "skin":"classic", "background":{"file":null,"opacity":30,"blur":45}})
         );
     }
 
@@ -698,6 +932,178 @@ mod tests {
         assert!(fixture.open().connected_profile_ids().is_empty());
         assert_eq!(fixture.open().settings["connectedProfileIds"], json!([]));
         assert!(store.set_connection_state("missing", true).is_err());
+    }
+
+    #[test]
+    fn appearance_migrates_without_losing_top_level_or_nested_extensions() {
+        let fixture = Fixture::new();
+        fixture.open();
+        fs::write(
+            fixture.0.join(FILES[3]),
+            r#"{"theme":"dark","skin":"unknown","future":true,"background":{"file":"../outside.png","opacity":"bad","future":{"value":42}}}"#,
+        ).unwrap();
+        let mut store = fixture.open();
+        assert_eq!(store.appearance()["skin"], "classic");
+        assert_eq!(
+            store.appearance()["background"],
+            json!({"file":null,"opacity":30,"blur":45,"revision":0})
+        );
+        assert!(store.set_skin("unknown").is_err());
+        store.set_skin("slate").unwrap();
+        store.set_background_opacity(125).unwrap();
+        store.set_background_blur(150).unwrap();
+        let reopened = fixture.open();
+        assert_eq!(
+            reopened.settings,
+            json!({
+                "theme":"dark", "language":"system", "skin":"slate", "future":true,
+                "background":{"file":null,"opacity":100,"blur":100,"future":{"value":42}}
+            })
+        );
+        store.set_background_opacity(-1).unwrap();
+        assert_eq!(fixture.open().settings["background"]["opacity"], 0);
+        store.set_background_blur(-5).unwrap();
+        assert_eq!(fixture.open().settings["background"]["blur"], 0);
+    }
+
+    fn stage_fixture(store: &mut Store, extension: &str, bytes: &[u8]) -> (uuid::Uuid, String) {
+        let staged = store.stage_background(extension, bytes).unwrap();
+        (
+            uuid::Uuid::parse_str(staged["token"].as_str().unwrap()).unwrap(),
+            staged["file"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    #[test]
+    fn background_replacement_and_clear_keep_the_managed_file_and_settings_consistent() {
+        let png = background::tests::png_fixture();
+        let gif = background::tests::gif_fixture();
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        store.set_background_opacity(43).unwrap();
+        let (first, first_file) = stage_fixture(&mut store, "png", &png);
+        assert!(store.appearance()["background"]["file"].is_null());
+        assert!(!fixture.0.join(&first_file).exists());
+        assert_eq!(store.staged_background_bytes(first).unwrap(), png);
+        store.commit_background(first).unwrap();
+        assert_eq!(fixture.open().background_bytes(0).unwrap(), png);
+
+        let (next, next_file) = stage_fixture(&mut store, "png", &png);
+        assert_ne!(first_file, next_file);
+        assert_eq!(store.background_bytes(1).unwrap(), png);
+        assert!(fixture.0.join(&first_file).is_file());
+        store.commit_background(next).unwrap();
+        assert!(!fixture.0.join(&first_file).exists());
+        assert!(store.background_bytes(1).is_err());
+        assert_eq!(store.background_bytes(2).unwrap(), png);
+
+        let (cross_format, gif_file) = stage_fixture(&mut store, "gif", &gif);
+        store.commit_background(cross_format).unwrap();
+        assert!(!fixture.0.join(&next_file).exists());
+        assert_eq!(fixture.open().background_bytes(0).unwrap(), gif);
+        assert_eq!(store.appearance()["background"]["opacity"], 43);
+
+        let (candidate, failed_file) = stage_fixture(&mut store, "png", &png);
+        let settings = fixture.0.join(FILES[3]);
+        let saved = fs::read(&settings).unwrap();
+        fs::remove_file(&settings).unwrap();
+        fs::create_dir(&settings).unwrap();
+        assert!(store.commit_background(candidate).is_err());
+        assert!(!fixture.0.join(&failed_file).exists());
+        assert!(store.clear_background().is_err());
+        assert_eq!(store.background_bytes(3).unwrap(), gif);
+        fs::remove_dir(&settings).unwrap();
+        fs::write(&settings, saved).unwrap();
+        store.clear_background().unwrap();
+        assert!(!fixture.0.join(&gif_file).exists());
+        assert_eq!(
+            fixture.open().appearance()["background"],
+            json!({"file":null,"opacity":43,"blur":45,"revision":0})
+        );
+    }
+
+    #[test]
+    fn damaged_same_and_cross_format_backgrounds_leave_current_image_intact() {
+        let png = background::tests::png_fixture();
+        let gif = background::tests::gif_fixture();
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let (active, file) = stage_fixture(&mut store, "png", &png);
+        store.commit_background(active).unwrap();
+        let path = fixture.0.join(file);
+        let settings = fs::read(fixture.0.join(FILES[3])).unwrap();
+        for (extension, bytes) in [("png", &png), ("gif", &gif)] {
+            assert!(store
+                .stage_background(extension, &bytes[..bytes.len() - 1])
+                .is_err());
+            assert_eq!(fs::read(&path).unwrap(), png);
+            assert_eq!(fs::read(fixture.0.join(FILES[3])).unwrap(), settings);
+        }
+        let (staged, unused) = stage_fixture(&mut store, "gif", &gif);
+        store.discard_background(staged);
+        assert!(store.commit_background(staged).is_err());
+        assert!(!fixture.0.join(unused).exists());
+        assert_eq!(fs::read(&path).unwrap(), png);
+        assert_eq!(fs::read(fixture.0.join(FILES[3])).unwrap(), settings);
+    }
+
+    #[test]
+    fn altered_staged_background_cannot_commit_after_renderer_read() {
+        let png = background::tests::png_fixture();
+        let gif = background::tests::gif_fixture();
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let (active, _) = stage_fixture(&mut store, "png", &png);
+        store.commit_background(active).unwrap();
+        let settings = fs::read(fixture.0.join(FILES[3])).unwrap();
+        let (pending, unused) = stage_fixture(&mut store, "gif", &gif);
+        assert_eq!(store.staged_background_bytes(pending).unwrap(), gif);
+        fs::write(&store.staged(pending).unwrap().path, &gif[..gif.len() - 1]).unwrap();
+        assert!(store.commit_background(pending).is_err());
+        store.discard_background(pending);
+        assert!(!fixture.0.join(unused).exists());
+        assert_eq!(store.background_bytes(1).unwrap(), png);
+        assert_eq!(fs::read(fixture.0.join(FILES[3])).unwrap(), settings);
+    }
+
+    #[test]
+    fn startup_prunes_only_unreferenced_managed_background_files() {
+        let png = background::tests::png_fixture();
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        fs::write(fixture.0.join("background.png"), &png).unwrap();
+        store.settings["background"]["file"] = json!("background.png");
+        store.persist().unwrap();
+        let (token, unreferenced) = stage_fixture(&mut store, "png", &png);
+        let stage_path = store.staged(token).unwrap().path.clone();
+        let files = [
+            "background.jpg".to_owned(),
+            unreferenced.clone(),
+            format!("{unreferenced}.tmp"),
+        ];
+        for name in &files {
+            fs::write(fixture.0.join(name), &png).unwrap();
+        }
+        for name in [
+            "background-holiday.png",
+            "background.png.backup",
+            "background-not-a-uuid.png.tmp",
+        ] {
+            fs::write(fixture.0.join(name), &png).unwrap();
+        }
+        let reopened = fixture.open();
+        assert_eq!(reopened.background_bytes(0).unwrap(), png);
+        for name in files {
+            assert!(!fixture.0.join(name).exists());
+        }
+        assert!(!stage_path.exists());
+        for name in [
+            "background-holiday.png",
+            "background.png.backup",
+            "background-not-a-uuid.png.tmp",
+        ] {
+            assert!(fixture.0.join(name).exists());
+        }
     }
 
     #[test]

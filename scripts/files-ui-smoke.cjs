@@ -164,6 +164,7 @@ const root = path.resolve(__dirname, '..');
     assert.equal(await fs.readFile(path.join(local, 'config.json'), 'utf8'), '{"epochs": 12}\n');
     await page.locator('[data-file-path="/home/tester/train.py"]').click();
     await page.getByTestId('open-settings').click();
+    await page.getByTestId('settings-tab-appearance').click();
     await page.getByTestId('theme-dark').click();
     await page.getByTestId('settings-close').click();
     await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');

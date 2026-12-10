@@ -1,7 +1,10 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import Icon from './Icon.vue';
+import SkinPreview from './SkinPreview.vue';
 import { t } from '../i18n';
+import { skins, type SkinId } from '../themes/registry';
+import { clampOpacity } from '../useAppearance';
 import type { LanguagePreference, LanguageState, ThemePreference, ThemeState } from '../types';
 
 const props = defineProps<{
@@ -10,16 +13,31 @@ const props = defineProps<{
   themeBusy: boolean;
   language: LanguageState;
   languageBusy: boolean;
+  skin: SkinId;
+  hasBackground: boolean;
+  backgroundUrl?: string;
+  backgroundOpacity: number;
+  backgroundBlur: number;
+  appearanceBusy: boolean;
+  nativePicker: boolean;
 }>();
 
 const emit = defineEmits<{
   close: [];
   changeTheme: [preference: ThemePreference];
   changeLanguage: [preference: LanguagePreference];
+  changeSkin: [skin: SkinId];
+  pickBackground: [file?: File];
+  clearBackground: [];
+  previewOpacity: [opacity: number];
+  commitOpacity: [opacity: number];
+  previewBlur: [blur: number];
+  commitBlur: [blur: number];
 }>();
 
 const categories = [
   { id: 'general', labelKey: '通用', icon: 'settings' },
+  { id: 'appearance', labelKey: '外观', icon: 'sun' },
 ] as const;
 
 type CategoryId = (typeof categories)[number]['id'];
@@ -27,6 +45,106 @@ const activeCategory = ref<CategoryId>('general');
 const activeCategoryItem = computed(
   () => categories.find(item => item.id === activeCategory.value) ?? categories[0],
 );
+const fileInput = ref<HTMLInputElement>();
+const navigation = ref<HTMLElement>();
+const narrowSettings = window.matchMedia('(max-width: 640px)');
+const horizontalTabs = ref(narrowSettings.matches);
+function syncOrientation(event: MediaQueryListEvent) { horizontalTabs.value = event.matches; }
+onMounted(() => narrowSettings.addEventListener('change', syncOrientation));
+onBeforeUnmount(() => narrowSettings.removeEventListener('change', syncOrientation));
+const opacityInput = ref(String(props.backgroundOpacity));
+const editingOpacity = ref(false);
+let lastValidOpacity = props.backgroundOpacity;
+const blurInput = ref(String(props.backgroundBlur));
+const editingBlur = ref(false);
+let lastValidBlur = props.backgroundBlur;
+
+watch(() => props.backgroundOpacity, opacity => {
+  if (!editingOpacity.value) opacityInput.value = String(opacity);
+});
+watch(() => props.backgroundBlur, blur => {
+  if (!editingBlur.value) blurInput.value = String(blur);
+});
+
+async function navigateTabs(event: KeyboardEvent) {
+  if (horizontalTabs.value ? ['ArrowUp', 'ArrowDown'].includes(event.key) : ['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+  const index = categories.findIndex(item => item.id === activeCategory.value);
+  let target: number;
+  switch (event.key) {
+    case 'ArrowRight': case 'ArrowDown': target = (index + 1) % categories.length; break;
+    case 'ArrowLeft': case 'ArrowUp': target = (index + categories.length - 1) % categories.length; break;
+    case 'Home': target = 0; break;
+    case 'End': target = categories.length - 1; break;
+    default: return;
+  }
+  event.preventDefault();
+  activeCategory.value = categories[target].id;
+  await nextTick();
+  navigation.value?.querySelector<HTMLElement>('[aria-selected="true"]')?.focus();
+}
+
+function pickBackground() {
+  if (props.nativePicker) emit('pickBackground');
+  else fileInput.value?.click();
+}
+
+function onFileSelected(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (file) emit('pickBackground', file);
+  input.value = '';
+}
+
+function rangeOpacity(event: Event, commit: boolean) {
+  const value = (event.target as HTMLInputElement).valueAsNumber;
+  opacityInput.value = String(value);
+  if (commit) emit('commitOpacity', value);
+  else emit('previewOpacity', value);
+}
+
+function editOpacity(event: Event) {
+  const input = event.target as HTMLInputElement;
+  opacityInput.value = input.value;
+  if (Number.isFinite(input.valueAsNumber)) {
+    lastValidOpacity = clampOpacity(input.valueAsNumber);
+    emit('previewOpacity', lastValidOpacity);
+  }
+}
+
+function finishOpacity() {
+  if (!editingOpacity.value) return;
+  editingOpacity.value = false;
+  opacityInput.value = String(lastValidOpacity);
+  emit('commitOpacity', lastValidOpacity);
+}
+
+function rangeBlur(event: Event, commit: boolean) {
+  const value = (event.target as HTMLInputElement).valueAsNumber;
+  blurInput.value = String(value);
+  if (commit) emit('commitBlur', value);
+  else emit('previewBlur', value);
+}
+
+function editBlur(event: Event) {
+  const input = event.target as HTMLInputElement;
+  blurInput.value = input.value;
+  if (Number.isFinite(input.valueAsNumber)) {
+    lastValidBlur = clampOpacity(input.valueAsNumber);
+    emit('previewBlur', lastValidBlur);
+  }
+}
+
+function finishBlur() {
+  if (!editingBlur.value) return;
+  editingBlur.value = false;
+  blurInput.value = String(lastValidBlur);
+  emit('commitBlur', lastValidBlur);
+}
+
+onBeforeUnmount(() => {
+  finishOpacity();
+  finishBlur();
+});
 
 function onLanguageChange(event: Event) {
   const preference = (event.target as HTMLSelectElement).value;
@@ -47,7 +165,10 @@ function onLanguageChange(event: Event) {
     >
       <aside class="settings-nav">
         <h2 id="settings-title">{{ t('设置') }}</h2>
-        <div class="settings-nav-list" role="tablist" aria-orientation="vertical" :aria-label="t('设置')">
+        <div
+          ref="navigation" class="settings-nav-list" role="tablist" :aria-label="t('设置')"
+          :aria-orientation="horizontalTabs ? 'horizontal' : 'vertical'" @keydown="navigateTabs"
+        >
           <button
             v-for="item in categories"
             :key="item.id"
@@ -56,7 +177,10 @@ function onLanguageChange(event: Event) {
             class="settings-nav-item"
             :class="{ active: activeCategory === item.id }"
             :data-testid="`settings-tab-${item.id}`"
+            :id="`settings-tab-${item.id}`"
             :aria-selected="activeCategory === item.id"
+            :aria-controls="`settings-panel-${item.id}`"
+            :tabindex="activeCategory === item.id ? 0 : -1"
             @click="activeCategory = item.id"
           >
             <Icon :name="item.icon" :size="15" />
@@ -80,14 +204,15 @@ function onLanguageChange(event: Event) {
         </header>
 
         <div
-          v-if="activeCategory === 'general'"
+          :hidden="activeCategory !== 'appearance'"
+          id="settings-panel-appearance"
           class="settings-content"
           role="tabpanel"
-          :aria-label="t('通用')"
+          aria-labelledby="settings-tab-appearance"
         >
           <div class="settings-row">
-            <span class="settings-row-label">{{ t('界面主题') }}</span>
-            <div class="theme-control settings-theme-control" data-testid="theme-select" role="group" :aria-label="t('界面主题')">
+            <span class="settings-row-label">{{ t('明暗模式') }}</span>
+            <div class="theme-control settings-theme-control" data-testid="theme-select" role="group" :aria-label="t('明暗模式')">
               <button
                 v-for="option in props.themeOptions"
                 :key="option.value"
@@ -105,6 +230,94 @@ function onLanguageChange(event: Event) {
             </div>
           </div>
 
+          <section class="settings-section" aria-labelledby="settings-skin-title">
+            <h4 id="settings-skin-title" class="settings-row-label">{{ t('外观主题') }}</h4>
+            <div class="skin-grid">
+              <button
+                v-for="preset in skins"
+                :key="preset.id"
+                class="skin-card"
+                type="button"
+                :data-testid="`skin-${preset.id}`"
+                :aria-pressed="props.skin === preset.id"
+                :disabled="props.appearanceBusy"
+                @click="emit('changeSkin', preset.id)"
+              >
+                <SkinPreview :skin="preset.id" :mode="props.theme.resolved" />
+                <span class="skin-card-details">
+                  <strong>{{ t(preset.nameKey) }}</strong>
+                  <span class="skin-card-description">{{ t(preset.descKey) }}</span>
+                  <span class="skin-card-badges">
+                    <span v-if="preset.isDefault">{{ t('默认') }}</span>
+                    <span v-if="props.skin === preset.id" class="skin-current"><Icon name="check" :size="12" />{{ t('当前使用') }}</span>
+                  </span>
+                </span>
+              </button>
+            </div>
+          </section>
+
+          <section class="settings-section" aria-labelledby="settings-background-title">
+            <h4 id="settings-background-title" class="settings-row-label">{{ t('自定义背景图') }}</h4>
+            <div class="background-controls">
+              <div v-if="props.backgroundUrl" class="background-thumbnail">
+                <img :src="props.backgroundUrl" :alt="t('背景图预览')" data-testid="background-thumbnail" />
+              </div>
+              <div class="background-actions">
+                <button type="button" class="button secondary" data-testid="background-pick" :disabled="props.appearanceBusy" @click="pickBackground">
+                  <Icon name="folder" :size="15" />{{ props.hasBackground ? t('更换图片') : t('上传图片') }}
+                </button>
+                <button v-if="props.hasBackground" type="button" class="button secondary" data-testid="background-clear" :disabled="props.appearanceBusy" @click="emit('clearBackground')">
+                  {{ t('移除背景图') }}
+                </button>
+                <input v-if="!props.nativePicker" ref="fileInput" hidden type="file" accept="image/*" data-testid="background-file" @change="onFileSelected" />
+              </div>
+            </div>
+            <div class="background-opacity">
+              <label for="background-opacity-range">{{ t('不透明度') }}</label>
+              <input
+                id="background-opacity-range" type="range" min="0" max="100" step="1"
+                data-testid="background-opacity-range"
+                :value="props.backgroundOpacity" :disabled="!props.backgroundUrl"
+                @input="rangeOpacity($event, false)" @change="rangeOpacity($event, true)"
+              />
+              <span class="background-opacity-value">
+                <input
+                  type="number" min="0" max="100" step="1"
+                  data-testid="background-opacity-value"
+                  :aria-label="t('不透明度（百分比）')"
+                  :value="opacityInput" :disabled="!props.backgroundUrl"
+                  @focus="editingOpacity = true; lastValidOpacity = props.backgroundOpacity"
+                  @input="editOpacity" @blur="finishOpacity"
+                  @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+                />
+                <span aria-hidden="true">%</span>
+              </span>
+            </div>
+            <div class="background-opacity">
+              <label for="background-blur-range">{{ t('模糊程度') }}</label>
+              <input
+                id="background-blur-range" type="range" min="0" max="100" step="1"
+                data-testid="background-blur-range"
+                :value="props.backgroundBlur" :disabled="!props.backgroundUrl"
+                @input="rangeBlur($event, false)" @change="rangeBlur($event, true)"
+              />
+              <span class="background-opacity-value">
+                <input
+                  type="number" min="0" max="100" step="1"
+                  data-testid="background-blur-value"
+                  :aria-label="t('模糊程度（百分比）')"
+                  :value="blurInput" :disabled="!props.backgroundUrl"
+                  @focus="editingBlur = true; lastValidBlur = props.backgroundBlur"
+                  @input="editBlur" @blur="finishBlur"
+                  @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+                />
+                <span aria-hidden="true">%</span>
+              </span>
+            </div>
+          </section>
+        </div>
+
+        <div :hidden="activeCategory !== 'general'" id="settings-panel-general" class="settings-content" role="tabpanel" aria-labelledby="settings-tab-general">
           <div class="settings-row">
             <label class="settings-row-label" for="settings-language-select">{{ t('界面语言') }}</label>
             <select

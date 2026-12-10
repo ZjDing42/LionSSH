@@ -19,6 +19,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 zip = { version = "4", default-features = false, features = ["deflate"] }
 tempfile = "3"
+crc32fast = "1"
 tar = "0.4"
 semver = "1"
 minisign-verify = "0.3"

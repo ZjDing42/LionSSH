@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import Icon from './components/Icon.vue';
+import AppBackground from './components/AppBackground.vue';
+import { cachedTheme, writeAppearanceCache } from './appearance-bootstrap';
+import { useAppearance } from './useAppearance';
 import { api as desktopApi } from './api';
 import { applyLanguage, language, message, resolveLanguage, t } from './i18n';
 import type { DetachedKind, DetachedSnapshotEnvelope, LanguageState, Profile, ServerState, ShutdownNotice, ThemeState } from './types';
@@ -11,7 +14,8 @@ const TerminalWorkspace = defineAsyncComponent(() => import('./components/Termin
 const FileWorkspace = defineAsyncComponent(() => import('./components/FileWorkspace.vue'));
 
 const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
-const theme = ref<ThemeState>({ preference: 'system', resolved: systemTheme.matches ? 'dark' : 'light' });
+const theme = ref<ThemeState>(api?.initialTheme || cachedTheme());
+const { imageUrl: backgroundUrl, receive: receiveAppearance } = useAppearance(api, theme);
 let themeRevision = 0;
 let languageRevision = 0;
 let disposed = false;
@@ -43,9 +47,8 @@ function cleanError(error: unknown) {
 }
 function applyTheme(next: ThemeState) {
   themeRevision += 1;
-  theme.value = { ...next };
-  const resolved = next.preference === 'system' ? (systemTheme.matches ? 'dark' : 'light') : next.resolved;
-  document.documentElement.dataset.theme = resolved;
+  theme.value = next;
+  writeAppearanceCache('lion-theme', next.preference);
 }
 function receiveLanguage(next: LanguageState) {
   languageRevision += 1;
@@ -57,8 +60,10 @@ function syncTitle() {
   const suffix = props.kind === 'terminal' ? t('终端') : t('文件管理器');
   document.title = name ? `${name} - ${suffix}` : 'Lion SSH';
 }
-function systemThemeChanged() {
-  if (theme.value.preference === 'system') applyTheme(theme.value);
+function systemThemeChanged(event: MediaQueryListEvent) {
+  if (theme.value.preference === 'system') {
+    applyTheme({ preference: 'system', resolved: event.matches ? 'dark' : 'light' });
+  }
 }
 function systemLanguageChanged() {
   if (language.value.preference === 'system') {
@@ -114,6 +119,7 @@ async function initialize() {
     for (const key of Object.keys(states)) delete states[key];
     for (const state of initial.states || []) states[state.profileId] = state;
     if (initial.theme && themeRevision === startingThemeRevision) applyTheme(initial.theme);
+    receiveAppearance(initial.appearance);
     if (initial.language && languageRevision === startingLanguageRevision) receiveLanguage(initial.language);
     if (initial.shutdown) shutdown.value = initial.shutdown;
     pendingEnvelope = envelope ?? null;
@@ -192,6 +198,7 @@ onUnmounted(() => {
 </script>
 
 <template>
+  <AppBackground :url="backgroundUrl" />
   <main v-if="loading" class="startup-screen" data-testid="detached-loading" :aria-busy="!startupError">
     <section class="startup-panel" :role="startupError ? 'alert' : 'status'" aria-live="polite">
       <div class="startup-mark"><Icon :name="kind === 'terminal' ? 'terminal' : 'folder'" :size="37" /></div>

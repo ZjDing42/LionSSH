@@ -29,6 +29,12 @@ pub const PUBLIC_METHODS: &[&str] = &[
     "files",
     "initial",
     "set-theme",
+    "set-skin",
+    "commit-background-image",
+    "discard-background-image",
+    "clear-background-image",
+    "set-background-opacity",
+    "set-background-blur",
     "set-language",
     "save-profile",
     "delete-profile",
@@ -958,6 +964,65 @@ impl Service {
         json!({"resolved":locale::resolve(&preference, self.system_language), "preference":preference})
     }
 
+    pub async fn stage_background(&self, path: PathBuf) -> Reply {
+        let (extension, bytes) =
+            tokio::task::spawn_blocking(move || crate::background::selected_image(&path))
+                .await
+                .map_err(|error| error.to_string())??;
+        if self.quitting.load(Ordering::SeqCst) {
+            return Err("应用正在关闭".into());
+        }
+        self.ensure_store().await?;
+        self.store
+            .lock()
+            .await
+            .as_mut()
+            .unwrap()
+            .stage_background(extension, &bytes)
+    }
+
+    pub async fn background_image(&self, revision: u64) -> Result<Vec<u8>, String> {
+        if self.quitting.load(Ordering::SeqCst) {
+            return Err("应用正在关闭".into());
+        }
+        self.ensure_store().await?;
+        self.store
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .background_bytes(revision)
+    }
+
+    pub async fn staged_background_image(&self, token: uuid::Uuid) -> Result<Vec<u8>, String> {
+        if self.quitting.load(Ordering::SeqCst) {
+            return Err("应用正在关闭".into());
+        }
+        self.ensure_store().await?;
+        self.store
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .staged_background_bytes(token)
+    }
+
+    async fn update_appearance(
+        &self,
+        update: impl FnOnce(&mut Store) -> Result<(), String>,
+    ) -> Reply {
+        if self.quitting.load(Ordering::SeqCst) {
+            return Err("应用正在关闭".into());
+        }
+        self.ensure_store().await?;
+        let mut store = self.store.lock().await;
+        let store = store.as_mut().unwrap();
+        update(store)?;
+        let appearance = store.appearance();
+        (self.sink)("lion:appearance", appearance.clone());
+        Ok(appearance)
+    }
+
     pub async fn request(self: &Arc<Self>, method: &str, args: Vec<Value>) -> Reply {
         if method == "files" {
             if self.quitting.load(Ordering::SeqCst) {
@@ -998,12 +1063,62 @@ impl Service {
         }
         if method == "initial" {
             self.restore_connections().await;
-            let profiles = self.store.lock().await.as_ref().unwrap().public_profiles();
+            let (profiles, appearance) = {
+                let store = self.store.lock().await;
+                let store = store.as_ref().unwrap();
+                (store.public_profiles(), store.appearance())
+            };
             let states: Vec<_> = self.states.lock().unwrap().values().cloned().collect();
             let keys: Vec<_> = self.host_keys.lock().unwrap().values().cloned().collect();
             return Ok(
-                json!({"profiles":profiles,"states":states,"version":env!("CARGO_PKG_VERSION"),"theme":self.theme_state().await,"language":self.language_state(),"shutdown":Value::Null,"pendingHostKeys":keys}),
+                json!({"profiles":profiles,"states":states,"version":env!("CARGO_PKG_VERSION"),"theme":self.theme_state().await,"appearance":appearance,"language":self.language_state(),"shutdown":Value::Null,"pendingHostKeys":keys}),
             );
+        }
+        match (method, args.as_slice()) {
+            ("set-skin", [Value::String(skin)]) => {
+                return self.update_appearance(|store| store.set_skin(skin)).await;
+            }
+            ("set-background-opacity", [value]) => {
+                let opacity = value
+                    .as_i64()
+                    .or_else(|| value.as_u64().map(|n| n.min(100) as i64))
+                    .ok_or("背景不透明度必须为整数")?;
+                return self
+                    .update_appearance(|store| store.set_background_opacity(opacity))
+                    .await;
+            }
+            ("set-background-blur", [value]) => {
+                let blur = value
+                    .as_i64()
+                    .or_else(|| value.as_u64().map(|n| n.min(100) as i64))
+                    .ok_or("背景模糊度必须为整数")?;
+                return self
+                    .update_appearance(|store| store.set_background_blur(blur))
+                    .await;
+            }
+            ("clear-background-image", []) => {
+                return self.update_appearance(Store::clear_background).await;
+            }
+            ("commit-background-image" | "discard-background-image", [Value::String(token)]) => {
+                let token = uuid::Uuid::parse_str(token).map_err(|_| "外观设置参数无效")?;
+                if method == "commit-background-image" {
+                    return self
+                        .update_appearance(|store| store.commit_background(token))
+                        .await;
+                }
+                self.store
+                    .lock()
+                    .await
+                    .as_mut()
+                    .unwrap()
+                    .discard_background(token);
+                return Ok(Value::Null);
+            }
+            ("set-skin" | "set-background-opacity" | "set-background-blur" | "clear-background-image"
+                | "commit-background-image" | "discard-background-image", _) => {
+                return Err("外观设置参数无效".into());
+            }
+            _ => {}
         }
         if method == "set-language" {
             let preference = if args.len() == 1 {
@@ -1497,6 +1612,96 @@ pub fn apply_theme(app: &AppHandle, theme: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn appearance_events_and_initial_snapshot_follow_committed_background_and_skin() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&events);
+        let service = Service::open(
+            dir.path().to_path_buf(),
+            "light",
+            Arc::new(move |event, value| {
+                if event == "lion:appearance" {
+                    recorded.lock().unwrap().push(value);
+                }
+            }),
+        );
+        let initial = service.request("initial", vec![]).await.unwrap();
+        assert_eq!(initial["appearance"]["skin"], "classic");
+        assert_eq!(initial["theme"]["preference"], "system");
+        assert_eq!(initial["appearance"]["background"]["opacity"], 30);
+        assert_eq!(initial["appearance"]["background"]["blur"], 45);
+        let first = service
+            .request("set-skin", vec![json!("slate")])
+            .await
+            .unwrap();
+        assert_eq!(first["skin"], "slate");
+        for args in [
+            vec![],
+            vec![json!("42")],
+            vec![json!(4.5)],
+            vec![json!(42), json!(43)],
+        ] {
+            assert!(service
+                .request("set-background-opacity", args.clone())
+                .await
+                .is_err());
+            assert!(service
+                .request("set-background-blur", args)
+                .await
+                .is_err());
+        }
+        assert!(service
+            .request("set-skin", vec![json!("dark")])
+            .await
+            .is_err());
+        assert!(service
+            .request("pick-background-image", vec![json!("caller.png")])
+            .await
+            .is_err());
+        let image = dir.path().join("source.png");
+        let bytes = crate::background::tests::png_fixture();
+        std::fs::write(&image, &bytes).unwrap();
+        let candidate = service.stage_background(image).await.unwrap();
+        let token = candidate["token"].clone();
+        assert_eq!(
+            service.staged_background_image(uuid::Uuid::parse_str(token.as_str().unwrap()).unwrap()).await.unwrap(),
+            bytes
+        );
+        assert_eq!(*events.lock().unwrap(), vec![first.clone()]);
+        assert_eq!(service.request("initial", vec![]).await.unwrap()["appearance"], first);
+        let imported = service.request("commit-background-image", vec![token]).await.unwrap();
+        assert_eq!(imported["background"]["file"], candidate["file"]);
+        let revision = imported["background"]["revision"].as_u64().unwrap();
+        assert_eq!(service.background_image(revision).await.unwrap(), bytes);
+        let opacity = service
+            .request("set-background-opacity", vec![json!(43)])
+            .await
+            .unwrap();
+        assert_eq!(opacity["background"]["revision"], revision);
+        let blur = service
+            .request("set-background-blur", vec![json!(72)])
+            .await
+            .unwrap();
+        assert_eq!(blur["background"]["blur"], 72);
+        assert_eq!(blur["background"]["revision"], revision);
+        let reread = service.request("initial", vec![]).await.unwrap();
+        assert_eq!(reread["appearance"], blur);
+        assert_eq!(reread["theme"], initial["theme"]);
+        let cleared = service
+            .request("clear-background-image", vec![])
+            .await
+            .unwrap();
+        assert!(service.background_image(revision).await.is_err());
+        assert_eq!(cleared["background"]["file"], Value::Null);
+        assert_eq!(cleared["background"]["opacity"], 43);
+        assert_eq!(cleared["background"]["blur"], 72);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![first, imported, opacity, blur, cleared]
+        );
+    }
 
     #[tokio::test]
     async fn language_changes_are_validated_persisted_and_emitted_after_commit() {

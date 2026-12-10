@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod background;
 mod codex;
 mod crypto;
 mod detached;
@@ -60,6 +61,30 @@ fn validate_request_size(method: &str, args: &[Value]) -> Result<(), String> {
         return Err("请求内容过长".into());
     }
     Ok(())
+}
+
+#[tauri::command]
+async fn lion_background_image(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Arc<Service>>,
+    revision: Option<u64>,
+    staged_token: Option<String>,
+) -> Result<tauri::ipc::Response, String> {
+    let detached = window.state::<Arc<detached::DetachedManager>>();
+    let key = detached.lookup(window.label());
+    let bytes = match (revision, staged_token) {
+        (Some(revision), None) => {
+            detached::authorize_request(window.label(), key.as_ref(), "background-image", &[])?;
+            state.background_image(revision).await?
+        }
+        (None, Some(token)) => {
+            detached::authorize_request(window.label(), key.as_ref(), "staged-background-image", &[])?;
+            let token = uuid::Uuid::parse_str(&token).map_err(|_| "外观设置参数无效")?;
+            state.staged_background_image(token).await?
+        }
+        _ => return Err("外观设置参数无效".into()),
+    };
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]
@@ -207,6 +232,27 @@ async fn lion_request(
                     .collect::<Vec<_>>())
             })
             .unwrap_or(Value::Null));
+    }
+    if method == "pick-background-image" {
+        if !args.is_empty() {
+            return Err("外观设置参数无效".into());
+        }
+        let selected = rfd::AsyncFileDialog::new()
+            .set_title(locale::text(
+                state.resolved_language(),
+                "选择背景图片",
+                "Choose background image",
+            ))
+            .add_filter(
+                locale::text(state.resolved_language(), "图片", "Images"),
+                background::EXTENSIONS,
+            )
+            .pick_file()
+            .await;
+        return match selected {
+            Some(file) => state.stage_background(file.path().to_path_buf()).await,
+            None => Ok(Value::Null),
+        };
     }
     if method == "pick-key" {
         if !args.is_empty() {
@@ -498,7 +544,7 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             show_window(app)
         }))
-        .invoke_handler(tauri::generate_handler![lion_request])
+        .invoke_handler(tauri::generate_handler![lion_request, lion_background_image])
         .setup(|app| {
             let handle = app.handle().clone();
             let data_dir = service::data_directory().map_err(std::io::Error::other)?;

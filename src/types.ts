@@ -219,6 +219,9 @@ export interface ConnectionTestResult { ok: boolean; elapsedMs: number; host: st
 
 export type ThemePreference = 'light' | 'dark' | 'system';
 export interface ThemeState { preference: ThemePreference; resolved: 'light' | 'dark' }
+export interface BackgroundState { file: string | null; opacity: number; blur?: number; revision: number }
+export interface StagedBackground { token: string; file: string }
+export interface AppearanceState { skin: import('./themes/registry').SkinId; background: BackgroundState; revision: number }
 export type LanguagePreference = 'system' | 'zh' | 'en';
 export interface LanguageState { preference: LanguagePreference; resolved: 'zh' | 'en' }
 export interface ShutdownNotice { phase: 'closing'; message: string }
@@ -253,7 +256,17 @@ export interface LionApi {
   setFileDropRegion?(region: import('./file-types').FileDropRegion | null): Promise<void>;
   readonly initialTheme?: ThemeState;
   readonly initialLanguage?: LanguageState;
-  getInitial(): Promise<{ profiles: Profile[]; states: ServerState[]; version: string; theme?: ThemeState; language?: LanguageState; shutdown?: ShutdownNotice | null; pendingHostKeys?: HostKeyRequest[]; update?: UpdateState; detachedWindows?: DetachedWindowEntry[] }>;
+  getInitial(): Promise<{ profiles: Profile[]; states: ServerState[]; version: string; theme?: ThemeState; appearance?: AppearanceState; language?: LanguageState; shutdown?: ShutdownNotice | null; pendingHostKeys?: HostKeyRequest[]; update?: UpdateState; detachedWindows?: DetachedWindowEntry[] }>;
+  setSkin(skin: AppearanceState['skin']): Promise<AppearanceState>;
+  pickBackgroundImage(): Promise<StagedBackground | null>;
+  getStagedBackgroundImage(token: string): Promise<Uint8Array<ArrayBuffer>>;
+  commitBackgroundImage(token: string): Promise<AppearanceState>;
+  discardBackgroundImage(token: string): Promise<void>;
+  clearBackgroundImage(): Promise<AppearanceState>;
+  setBackgroundOpacity(opacity: number): Promise<AppearanceState>;
+  setBackgroundBlur?(blur: number): Promise<AppearanceState>;
+  getBackgroundImage(revision: number): Promise<Uint8Array<ArrayBuffer>>;
+  onAppearance(callback: (appearance: AppearanceState) => void): () => void;
   listDetachedWindows?(): Promise<DetachedWindowEntry[]>;
   openDetachedWindow?(kind: DetachedKind, profileId: string, snapshot?: unknown): Promise<DetachedWindowEntry>;
   reclaimDetachedWindow?(kind: DetachedKind, profileId: string): Promise<DetachedSnapshotEnvelope | null>;

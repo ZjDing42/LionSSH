@@ -601,6 +601,7 @@ async function verifyPersistentRestart(errors) {
     await page.waitForTimeout(1100);
     assert.equal(await page.evaluate(() => window.__slurmUi.logReads.length), closedReads);
     await page.getByTestId('open-settings').click();
+    await page.getByTestId('settings-tab-appearance').click();
     await page.getByTestId('theme-dark').click();
     await page.getByTestId('settings-close').click();
     await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
@@ -649,15 +650,46 @@ async function verifyPersistentRestart(errors) {
     await page.setViewportSize({ width: 1366, height: 1000 });
     assert.equal(await card.getByText('colleague', { exact: true }).count(), 1);
     sparseBaselines.all = await measureJobRows(page);
-    for (const theme of ['light', 'dark']) {
+    for (const [skin, theme] of ['classic', 'slate'].flatMap(skin => ['light', 'dark'].map(theme => [skin, theme]))) {
       await page.getByTestId('open-settings').click();
+      await page.getByTestId('settings-tab-appearance').click();
+      await page.getByTestId(`skin-${skin}`).click();
       await page.getByTestId(`theme-${theme}`).click();
       await page.getByTestId('settings-close').click();
       await page.waitForFunction(theme => document.documentElement.dataset.theme === theme, theme);
       await page.waitForTimeout(220);
-      await card.screenshot({ path: path.join(output, `slurm-card-${theme}.png`) });
+      const sticky = await table.evaluate(element => {
+        const row = element.tBodies[0].rows[0];
+        const outer = [row.cells[0], row.cells[row.cells.length - 1]];
+        const before = outer.map(cell => getComputedStyle(cell).backgroundColor);
+        const wrap = element.parentElement;
+        wrap.scrollLeft = 0;
+        const positions = outer.map(cell => cell.getBoundingClientRect().x);
+        wrap.scrollLeft = 240;
+        const fixed = outer.every((cell, index) =>
+          getComputedStyle(cell).position === 'sticky' && Math.abs(cell.getBoundingClientRect().x - positions[index]) < 1);
+        const scrolled = wrap.scrollLeft;
+        wrap.scrollLeft = 0;
+        return { before, fixed, scrolled, columns: row.cells.length, minWidth: getComputedStyle(element).minWidth };
+      });
+      assert.equal(sticky.minWidth, '1220px');
+      assert.equal(sticky.columns, 11);
+      assert(sticky.fixed && sticky.scrolled > 0);
+      assert(sticky.before.every(color => /^rgb\(/.test(color)));
+      await logButton.click();
+      await logText.waitFor();
+      const logLayout = await logDialog.evaluate(dialog => {
+        const backdrop = dialog.parentElement;
+        const style = getComputedStyle(backdrop);
+        const available = backdrop.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+        return { fills: Math.abs(dialog.getBoundingClientRect().width - available) < 1, whiteSpace: getComputedStyle(dialog.querySelector('.slurm-log-text')).whiteSpace };
+      });
+      assert.deepEqual(logLayout, { fills: true, whiteSpace: 'pre' });
+      await page.keyboard.press('Escape');
+      await logDialog.waitFor({ state: 'hidden' });
+      await card.screenshot({ path: path.join(output, `slurm-card-${skin}-${theme}.png`) });
       await page.evaluate(() => window.scrollTo(0, 0));
-      await page.screenshot({ path: path.join(output, `slurm-ui-${theme}.png`), fullPage: true });
+      await page.screenshot({ path: path.join(output, `slurm-ui-${skin}-${theme}.png`), fullPage: true });
     }
     await page.setViewportSize({ width: 880, height: 1000 });
     const layout = await page.evaluate(() => ({ viewport: innerWidth, document: document.documentElement.scrollWidth, tableWidth: document.querySelector('.slurm-table-wrap').clientWidth, tableScrollWidth: document.querySelector('.slurm-table-wrap').scrollWidth }));

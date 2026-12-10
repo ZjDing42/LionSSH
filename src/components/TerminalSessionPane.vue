@@ -1,12 +1,15 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import '@xterm/xterm/css/xterm.css';
 import type { LionApi, TerminalSession } from '../types';
 import { message, t } from '../i18n';
+import { terminalThemeKey } from '../useAppearance';
+import { terminalTheme, getSkin } from '../themes/registry';
 
+const appearanceTheme = inject(terminalThemeKey);
 const props = defineProps<{
   api: LionApi | undefined;
   session: TerminalSession;
@@ -407,7 +410,8 @@ onMounted(() => {
     cols: props.session.cols || 100, rows: props.session.rows || 28,
     fontFamily: '"Cascadia Mono", "Cascadia Code", "JetBrains Mono", Consolas, "SFMono-Regular", Menlo, monospace',
     fontSize: 14, lineHeight: 1.25, cursorBlink: !reducedMotion.matches, cursorStyle: 'block', cursorInactiveStyle: 'outline', scrollback: 5000,
-    theme: { background: '#22252d', foreground: '#cfd6e0', cursor: '#b4d0ff', cursorAccent: '#22252d', selectionBackground: '#2f476399', black: '#1b2330', red: '#ed8796', green: '#8cd4ae', yellow: '#e9c58d', blue: '#85acf4', magenta: '#c7a0ed', cyan: '#8bd7df', white: '#d5dce8', brightBlack: '#7b879b', brightRed: '#f7a7b2', brightGreen: '#b0e7c9', brightYellow: '#f4dca9', brightBlue: '#b4ccff', brightMagenta: '#dbbdf5', brightCyan: '#b3e9ee', brightWhite: '#ffffff' },
+    allowTransparency: true,
+    theme: appearanceTheme?.value ?? terminalTheme(getSkin(undefined).id, 'light', false),
     disableStdin: !writable.value,
     rightClickSelectsWord: false,
     linkHandler: { activate: openWebLink, allowNonHttpProtocols: false },
@@ -510,6 +514,7 @@ onMounted(() => {
   void activate();
   schedulePoll(0);
 });
+watch(() => appearanceTheme?.value, palette => { if (terminal && palette) terminal.options.theme = palette; });
 watch(() => props.active, active => { if (active) void activate(); else schedulePoll(); });
 watch(writable, value => { if (terminal) terminal.options.disableStdin = !value; if (value) fit(); else clearReplayInput(); });
 watch(() => props.disabled, disabled => { if (disabled) { clearTimeout(pollTimer); clearReplayInput(); } else schedulePoll(0); });

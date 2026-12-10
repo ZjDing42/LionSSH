@@ -5,6 +5,7 @@
   "windows": ["detached-*"],
   "permissions": [
     "allow-lion-request",
+    "allow-lion-background-image",
     "core:event:allow-listen",
     "core:event:allow-unlisten"
   ]
