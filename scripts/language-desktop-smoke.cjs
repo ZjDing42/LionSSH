@@ -46,28 +46,43 @@ async function main() {
       }
       if (!page) throw Error('Native app did not create a page');
       page.on('pageerror', error => report.rendererErrors.push(error.message));
-      await page.getByTestId('language-select').waitFor({ timeout: 20000 });
+      await page.getByTestId('open-settings').waitFor({ timeout: 20000 });
       return { page, async stop() { if (!exited) child.kill(); await closed; await browser.close().catch(() => {}); } };
     } catch (error) { if (!exited) child.kill(); await closed; await browser?.close().catch(() => {}); throw error; }
   }
   let app;
   try {
     app = await launch();
-    const select = app.page.getByTestId('language-select');
-    await select.selectOption('en');
+    await app.page.getByTestId('open-settings').click();
+    await app.page.getByTestId('language-select').selectOption('en');
     await app.page.waitForFunction(() => document.documentElement.lang === 'en');
+    await app.page.getByTestId('settings-close').click();
     assert.equal((JSON.parse(await fs.readFile(path.join(dataDir, 'settings.json'), 'utf8'))).language, 'en');
     assert.match(await app.page.locator('body').innerText(), /workspace/i);
     await app.stop();
     app = await launch();
     await app.page.waitForFunction(() => document.documentElement.lang === 'en');
+    await app.page.getByTestId('open-settings').click();
     assert.equal(await app.page.getByTestId('language-select').inputValue(), 'en');
     await app.page.getByTestId('language-select').selectOption('zh');
     await app.page.waitForFunction(() => document.documentElement.lang === 'zh-CN');
+    await app.page.getByTestId('settings-close').click();
     assert((await app.page.locator('body').innerText()).includes('连接工作台'));
+    await app.page.getByTestId('open-settings').click();
     await app.page.getByTestId('language-select').selectOption('system');
-    await app.page.waitForFunction(() => document.querySelector('[data-testid="language-select"]').value === 'system');
-    assert.equal((JSON.parse(await fs.readFile(path.join(dataDir, 'settings.json'), 'utf8'))).language, 'system');
+    const persistDeadline = Date.now() + 5000;
+    let savedSystem = false;
+    while (Date.now() < persistDeadline) {
+      try {
+        if ((JSON.parse(await fs.readFile(path.join(dataDir, 'settings.json'), 'utf8'))).language === 'system') {
+          savedSystem = true;
+          break;
+        }
+      } catch {}
+      await delay(50);
+    }
+    assert.equal(savedSystem, true);
+    await app.page.getByTestId('settings-close').click();
     assert.deepEqual(report.rendererErrors, []);
     report.passed = true;
     report.nativePersistenceAcrossRestart = true;

@@ -405,6 +405,9 @@ async function localSshServer(options = {}) {
     setStorageResponse(value) { storageResponse = value; },
     setPassword(value) { password = value; },
     setSftpFailure(value) { options.sftpFailWrite = value; },
+    setFailWriteOnceAtOffset(value) { options.failWriteOnceAtOffset = value; },
+    setDropRenameReplyOnce(value) { options.dropRenameReplyOnce = value; },
+    setSftpMaxReadLen(value) { options.sftpMaxReadLen = value; },
     disconnectClients() { for (const client of clients) client.end(); },
     async close() {
       for (const timer of deliveryTimers) clearTimeout(timer);

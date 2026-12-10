@@ -26,7 +26,7 @@ pub fn install(window: &tauri::WebviewWindow, state: Arc<DropState>) -> Result<(
             view.connect_drag_motion(move |view, context, x, y, time| {
                 if let Some(sources) = remote_sources(&motion_state, context) {
                     context.drag_status(
-                        if motion_state.accepts_remote(x as f64, y as f64) {
+                        if motion_state.accepts_remote(motion_window.label(), x as f64, y as f64) {
                             gdk::DragAction::MOVE
                         } else {
                             gdk::DragAction::empty()
@@ -36,7 +36,7 @@ pub fn install(window: &tauri::WebviewWindow, state: Arc<DropState>) -> Result<(
                     emit_remote(&motion_window, "over", x as f64, y as f64, sources);
                     return true;
                 }
-                let accept = motion_state.accepts(x as f64, y as f64)
+                let accept = motion_state.accepts(motion_window.label(), x as f64, y as f64)
                     && view.drag_dest_find_target(context, None).is_some()
                     && context.actions().contains(gdk::DragAction::COPY);
                 context.drag_status(
@@ -54,14 +54,14 @@ pub fn install(window: &tauri::WebviewWindow, state: Arc<DropState>) -> Result<(
             let drop_window = owner.clone();
             view.connect_drag_drop(move |view, context, x, y, time| {
                 if let Some(sources) = remote_sources(&drop_state, context) {
-                    let accept = drop_state.accepts_remote(x as f64, y as f64);
+                    let accept = drop_state.accepts_remote(drop_window.label(), x as f64, y as f64);
                     if accept {
                         emit_remote(&drop_window, "drop", x as f64, y as f64, sources);
                     }
                     context.drag_finish(accept, false, time);
                     return true;
                 }
-                if drop_state.accepts(x as f64, y as f64) {
+                if drop_state.accepts(drop_window.label(), x as f64, y as f64) {
                     if let Some(target) = view.drag_dest_find_target(context, None) {
                         view.drag_get_data(context, &target, time);
                         return true;
@@ -83,7 +83,7 @@ pub fn install(window: &tauri::WebviewWindow, state: Arc<DropState>) -> Result<(
                     .map(|(path, _)| path)
                     .collect();
                 let accept =
-                    state.accepts(x as f64, y as f64) && !paths.is_empty() && paths.len() <= 256;
+                    state.accepts(data_window.label(), x as f64, y as f64) && !paths.is_empty() && paths.len() <= 256;
                 if accept {
                     emit(&data_window, "drop", x as f64, y as f64, paths);
                 }

@@ -8,7 +8,7 @@ export const fileTranslations: Record<string, string> = {
   '松开以上传到': 'Drop to upload to', '个项目': 'items', '调整文件树宽度': 'Resize file tree', '打开的文件': 'Open files', '未保存': 'Unsaved',
   '关闭文件': 'Close file', '缩小': 'Zoom out', '恢复缩放': 'Reset zoom', '放大': 'Zoom in', '保存（Ctrl+S）': 'Save (Ctrl+S)',
   '正在打开文件…': 'Opening file…', '选择文件开始浏览': 'Select a file to begin', '文本可编辑 · 图片可预览': 'Edit text · Preview images', '图片预览': 'Image preview',
-  '上传文件夹…': 'Upload folder…', '隐藏隐藏文件': 'Hide hidden files', '显示隐藏文件': 'Show hidden files', '保存文件修改？': 'Save file changes?', '不保存': 'Discard',
+  '上传文件夹…': 'Upload folder…', '隐藏隐藏文件': 'Hide hidden files', '显示隐藏文件': 'Show hidden files', '刷新': 'Refresh', '保存文件修改？': 'Save file changes?', '不保存': 'Discard',
   '上传文件…': 'Upload files…', '松开以移动到': 'Drop to move to', '确认移动': 'Confirm move', '确认删除': 'Confirm deletion', '目标目录': 'Destination folder',
   '将以下项目移动到目标目录：': 'Move these items to the destination folder:',
   '删除以下项目？文件夹中的内容也会删除，此操作无法撤销。': 'Delete these items and all folder contents? This cannot be undone.',
@@ -18,5 +18,5 @@ export const fileTranslations: Record<string, string> = {
   '等待重新连接': 'Waiting for connection', '同名文件：右键选择处理方式': 'Name conflict: right-click to resolve', '传输失败': 'Transfer failed', '已完成': 'Completed', '已取消': 'Cancelled',
   '进度': 'Progress', '已传 / 大小': 'Transferred / Size', '来源路径': 'Source', '目标路径': 'Destination', '拖放目标文件夹': 'Drop destination folder', '速度': 'Speed', '已耗时': 'Elapsed', '预计剩余': 'Remaining',
   '覆盖': 'Overwrite', '跳过': 'Skip', '保留两份': 'Keep both', '应用到本批次': 'Apply to this batch', '暂停': 'Pause', '继续': 'Resume', '失败重试': 'Retry', '取消传输': 'Cancel transfer', '清除记录': 'Clear record',
-  '正在删除…': 'Deleting…', '正在移动…': 'Moving…', '正在删除': 'Deleting', '正在移动': 'Moving',
+  '正在删除…': 'Deleting…', '正在移动…': 'Moving…', '正在删除': 'Deleting', '正在移动': 'Moving', '在独立窗口打开': 'Open in separate window',
 };

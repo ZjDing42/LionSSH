@@ -4,12 +4,12 @@ import Icon from './Icon.vue';
 import { t } from '../i18n';
 import type { LionApi, Profile } from '../types';
 import type { FileTransfer } from '../file-types';
-const props = defineProps<{ tasks: FileTransfer[]; profiles: Profile[]; api: LionApi | undefined }>();
-const emit = defineEmits<{ error: [value: string] }>();
-const visible = ref(false), all = ref(false);
+const props = defineProps<{ tasks: FileTransfer[]; profileId: string; profiles: Profile[]; api: LionApi | undefined }>();
+const emit = defineEmits<{ error: [value: string, profileId?: string] }>();
+const visible = computed(() => props.tasks.length > 0);
+const all = ref(false);
 const context = ref<{ x: number; y: number; ready: boolean; task: FileTransfer } | null>(null);
 const contextMenu = ref<HTMLElement>();
-let closeTimer: ReturnType<typeof setTimeout> | undefined;
 let metricsTimer: ReturnType<typeof setInterval> | undefined;
 const metrics = ref<Record<string, { speed: number; remaining: number | null }>>({});
 const emptyMetrics = { speed: 0, remaining: null };
@@ -34,9 +34,10 @@ function location(profileId: string | null, path: string) {
 }
 function targetLocation(task: FileTransfer) { return task.nativeDrop ? t('拖放目标文件夹') : location(task.target.profileId, task.target.path); }
 async function control(task: FileTransfer, action: string, decision?: string) {
+  const targetProfileId = props.profileId;
   context.value = null;
   try { await props.api?.fileRequest?.('control', { id: task.id, action, decision, all: all.value }); }
-  catch (error) { emit('error', String(error instanceof Error ? error.message : error)); }
+  catch (error) { emit('error', String(error instanceof Error ? error.message : error), targetProfileId); }
 }
 async function openContext(event: MouseEvent | KeyboardEvent, task: FileTransfer) {
   event.preventDefault(); event.stopPropagation(); all.value = false;
@@ -55,21 +56,21 @@ async function openContext(event: MouseEvent | KeyboardEvent, task: FileTransfer
   opened.ready = true;
 }
 watch(() => props.tasks.map(t => `${t.id}:${t.status}`).join('|'), () => {
-  clearTimeout(closeTimer);
   // Sample the rate fields once a second; byte/progress updates remain independent.
   const running = new Set(props.tasks.filter(task => task.status === 'running').map(task => task.id));
   if (running.size) {
+    const hasUnsampled = [...running].some(id => !(id in metrics.value));
     if (!metricsTimer) { refreshMetrics(); metricsTimer = setInterval(refreshMetrics, 1000); }
+    else if (hasUnsampled) refreshMetrics();
     for (const id of Object.keys(metrics.value)) if (!running.has(id)) delete metrics.value[id];
   } else { clearInterval(metricsTimer); metricsTimer = undefined; metrics.value = {}; }
-  if (!props.tasks.length) { visible.value = false; return; }
-  visible.value = true;
-  if (props.tasks.every(terminal)) closeTimer = setTimeout(() => {
-    visible.value = false; context.value = null;
-    for (const task of props.tasks.filter(terminal)) void control(task, 'dismiss');
-  }, 3000);
+  if (context.value && !props.tasks.some(task => task.id === context.value?.task.id)) context.value = null;
 }, { immediate: true });
-onBeforeUnmount(() => { clearTimeout(closeTimer); clearInterval(metricsTimer); });
+watch(() => props.profileId, () => {
+  context.value = null;
+  if (props.tasks.some(task => task.status === 'running')) refreshMetrics();
+});
+onBeforeUnmount(() => { clearInterval(metricsTimer); });
 </script>
 <template>
   <section v-if="visible" class="file-transfers" data-testid="file-transfers" :aria-label="t('文件传输')">

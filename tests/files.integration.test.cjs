@@ -137,15 +137,15 @@ test('pause, reconnect resume and cancellation retain partial bytes without corr
 });
 
 test('active disconnect resumes, failed writes retry, overwrite is atomic and skipped bytes are not transferred', { timeout: 120000 }, async t => {
-  const f = await fixture(t); const bytes = randomBytes(6 * 1024 * 1024);
-  await fs.writeFile(path.join(f.remote, 'home/tester/resume.bin'), bytes);
+  const f = await fixture(t); const resumeBytes = randomBytes(32 * 1024 * 1024), bytes = randomBytes(6 * 1024 * 1024);
+  await fs.writeFile(path.join(f.remote, 'home/tester/resume.bin'), resumeBytes);
   const id = await f.start('alpha', '/home/tester/resume.bin', null, f.local);
   await f.job(id, task => task.transferred > 262144);
   f.first.disconnectClients();
   await f.backend.state('alpha', state => state.status === 'reconnecting', 'active disconnect');
   await f.job(id, task => task.status === 'waiting');
   await f.done(id);
-  assert.equal(hash(await fs.readFile(path.join(f.local, 'resume.bin'))), hash(bytes));
+  assert.equal(hash(await fs.readFile(path.join(f.local, 'resume.bin'))), hash(resumeBytes));
 
   await fs.writeFile(path.join(f.local, 'retry.bin'), bytes);
   await fs.writeFile(path.join(f.remote, 'home/tester/retry.bin'), 'original');
@@ -178,4 +178,190 @@ test('paused transfers release queue slots and every new job is immediately obse
   assert.ok(f.backend.messages.slice(watermark).some(message => message.event === 'lion:files' && message.payload.id === next && message.payload.status === 'queued'));
   assert.equal(await fs.readFile(path.join(f.local, 'next.txt'), 'utf8'), 'next');
   for (const id of paused) { await f.call('control', { id, action: 'cancel' }); await f.job(id, task => task.status === 'cancelled'); }
+});
+
+test('paused and mid-upload transfers persist across app restarts as paused and resume or cancel cleanly', { timeout: 120000 }, async t => {
+  const root = path.resolve(__dirname, '../test-output'); await fs.mkdir(root, { recursive: true });
+  const directory = await fs.mkdtemp(path.join(root, 'files-restart-'));
+  const remote = path.join(directory, 'remote'), local = path.join(directory, 'local'), dataDir = path.join(directory, 'data');
+  await fs.mkdir(path.join(remote, 'home/tester'), { recursive: true }); await fs.mkdir(local);
+  const ssh = await localSshServer({ sftpRoot: remote, sftpWriteDelay: 60 });
+  let backend = new ServiceHarness(dataDir);
+  t.after(async () => { await backend.stop().catch(() => {}); await ssh.close(); assert.equal(path.dirname(directory), root); await fs.rm(directory, { recursive: true, force: true }); });
+
+  const bytesA = randomBytes(16 * 1024 * 1024), bytesB = randomBytes(24 * 1024 * 1024), bytesC = randomBytes(16 * 1024 * 1024);
+  await fs.writeFile(path.join(local, 'paused-upload.bin'), bytesA);
+  await fs.writeFile(path.join(local, 'running-upload.bin'), bytesB);
+  await fs.writeFile(path.join(local, 'cancelled-after-restart.bin'), bytesC);
+
+  await backend.invoke('initial');
+  await backend.invoke('save-profile', profile(ssh, { id: 'alpha' }));
+  const connectAll = async b => {
+    const watermark = b.messages.length;
+    await b.invoke('connect', 'alpha', { password: 'test-password' });
+    await b.trust('alpha', true, watermark).catch(() => {});
+    await b.state('alpha', state => state.status === 'connected', 'SFTP connection');
+  };
+  await connectAll(backend);
+
+  const waitJob = async (b, id, predicate, timeout = 30000) => {
+    const end = Date.now() + timeout;
+    while (Date.now() < end) {
+      const current = (await b.invoke('files', 'transfers', {})).find(item => item.id === id);
+      if (current && predicate(current)) return current;
+      await delay(10);
+    }
+    throw Error('Transfer did not reach state: ' + JSON.stringify(await b.invoke('files', 'transfers', {})));
+  };
+
+  const idPaused = (await backend.invoke('files', 'transfer', { sources: [{ profileId: null, path: path.join(local, 'paused-upload.bin') }], target: { profileId: 'alpha', path: '/home/tester' } }))[0];
+  await waitJob(backend, idPaused, task => task.transferred > 262144);
+  await backend.invoke('files', 'control', { id: idPaused, action: 'pause' });
+  const pausedBeforeStop = await waitJob(backend, idPaused, task => task.status === 'paused');
+
+  const idCancel = (await backend.invoke('files', 'transfer', { sources: [{ profileId: null, path: path.join(local, 'cancelled-after-restart.bin') }], target: { profileId: 'alpha', path: '/home/tester' } }))[0];
+  await waitJob(backend, idCancel, task => task.transferred > 262144);
+  await backend.invoke('files', 'control', { id: idCancel, action: 'pause' });
+  await waitJob(backend, idCancel, task => task.status === 'paused');
+
+  const idRunning = (await backend.invoke('files', 'transfer', { sources: [{ profileId: null, path: path.join(local, 'running-upload.bin') }], target: { profileId: 'alpha', path: '/home/tester' } }))[0];
+  await waitJob(backend, idRunning, task => task.transferred > 262144);
+
+  // Stop without resuming any job: every active/paused job stays paused and preserves its .part file.
+  await backend.stop();
+  const remoteParts = (await fs.readdir(path.join(remote, 'home/tester'))).filter(name => name.startsWith('.lion-') && name.endsWith('.part'));
+  assert.equal(remoteParts.length, 3);
+
+  // Restart on the same dataDir before connecting: restored jobs appear as paused immediately.
+  backend = new ServiceHarness(dataDir);
+  await backend.invoke('initial');
+  const restored = await backend.invoke('files', 'transfers', {});
+  assert.equal(restored.length, 3);
+  for (const id of [idPaused, idRunning, idCancel]) {
+    const job = restored.find(item => item.id === id);
+    assert.ok(job, `restored job ${id}`);
+    assert.equal(job.status, 'paused');
+    assert.ok(job.transferred >= 262144);
+  }
+  const restoredPaused = restored.find(item => item.id === idPaused);
+  assert.ok(restoredPaused.transferred >= pausedBeforeStop.transferred && restoredPaused.transferred < bytesA.length);
+
+  await connectAll(backend);
+  await backend.invoke('files', 'control', { id: idCancel, action: 'cancel' });
+  await waitJob(backend, idCancel, task => task.status === 'cancelled');
+  await backend.invoke('files', 'control', { id: idCancel, action: 'dismiss' });
+
+  for (const id of [idPaused, idRunning]) {
+    await backend.invoke('files', 'control', { id, action: 'resume' });
+    await waitJob(backend, id, task => { if (task.status === 'failed') throw Error(task.error); return task.status === 'completed'; });
+    await backend.invoke('files', 'control', { id, action: 'dismiss' });
+  }
+  assert.equal(hash(await fs.readFile(path.join(remote, 'home/tester/paused-upload.bin'))), hash(bytesA));
+  assert.equal(hash(await fs.readFile(path.join(remote, 'home/tester/running-upload.bin'))), hash(bytesB));
+  assert.equal((await fs.readdir(path.join(remote, 'home/tester'))).filter(name => name.endsWith('.part')).length, 0);
+  await assert.rejects(fs.stat(path.join(dataDir, 'transfers.json')), { code: 'ENOENT' });
+});
+
+test('faults: mid-pipeline write failure truncates cleanly, lost rename reply reconciles, offline cancel cleans on reconnect, and >16 MiB resume reads bounded bytes', { timeout: 180000 }, async t => {
+  const root = path.resolve(__dirname, '../test-output'); await fs.mkdir(root, { recursive: true });
+  const directory = await fs.mkdtemp(path.join(root, 'files-faults-'));
+  const remote = path.join(directory, 'remote'), local = path.join(directory, 'local'), dataDir = path.join(directory, 'data');
+  await fs.mkdir(path.join(remote, 'home/tester'), { recursive: true }); await fs.mkdir(local);
+  const ssh = await localSshServer({ sftpRoot: remote, sftpWriteDelay: 35 });
+  let backend = new ServiceHarness(dataDir);
+  t.after(async () => { await backend.stop().catch(() => {}); await ssh.close(); assert.equal(path.dirname(directory), root); await fs.rm(directory, { recursive: true, force: true }); });
+
+  const connect = async b => {
+    const watermark = b.messages.length;
+    await b.invoke('connect', 'alpha', { password: 'test-password' });
+    await b.trust('alpha', true, watermark).catch(() => {});
+    await b.state('alpha', state => state.status === 'connected', 'SFTP connection');
+  };
+  const waitJob = async (b, id, predicate, timeout = 40000) => {
+    const end = Date.now() + timeout;
+    while (Date.now() < end) {
+      const current = (await b.invoke('files', 'transfers', {})).find(item => item.id === id);
+      if (current && predicate(current)) return current;
+      await delay(10);
+    }
+    throw Error('Transfer did not reach state: ' + JSON.stringify(await b.invoke('files', 'transfers', {})));
+  };
+
+  await backend.invoke('initial');
+  await backend.invoke('save-profile', profile(ssh, { id: 'alpha' }));
+  await connect(backend);
+
+  // 1. Single mid-pipeline write failure truncates back to contiguous ACKed offset (zero holes) and retries cleanly.
+  const holeBytes = randomBytes(4 * 1024 * 1024);
+  await fs.writeFile(path.join(local, 'hole-check.bin'), holeBytes);
+  ssh.setFailWriteOnceAtOffset(1024 * 1024);
+  const holeId = (await backend.invoke('files', 'transfer', { sources: [{ profileId: null, path: path.join(local, 'hole-check.bin') }], target: { profileId: 'alpha', path: '/home/tester' } }))[0];
+  const failedHole = await waitJob(backend, holeId, task => task.status === 'failed');
+  assert.ok(failedHole.transferred <= 1024 * 1024);
+  const holeParts = (await fs.readdir(path.join(remote, 'home/tester'))).filter(n => n.endsWith('.part'));
+  assert.equal(holeParts.length, 1);
+  const partStat = await fs.stat(path.join(remote, 'home/tester', holeParts[0]));
+  assert.ok(partStat.size <= 1024 * 1024, `expected error path to truncate .part <= 1 MiB, got ${partStat.size}`);
+  await backend.invoke('files', 'control', { id: holeId, action: 'retry' });
+  await waitJob(backend, holeId, task => { if (task.status === 'failed') throw Error(task.error); return task.status === 'completed'; });
+  await backend.invoke('files', 'control', { id: holeId, action: 'dismiss' });
+  assert.equal(hash(await fs.readFile(path.join(remote, 'home/tester/hole-check.bin'))), hash(holeBytes));
+
+  // 2. Lost rename reply reconciles via finalizing flag on retry without failing for missing .part.
+  const renameBytes = randomBytes(512 * 1024);
+  await fs.writeFile(path.join(local, 'lost-rename.bin'), renameBytes);
+  ssh.setDropRenameReplyOnce(true);
+  const renameId = (await backend.invoke('files', 'transfer', { sources: [{ profileId: null, path: path.join(local, 'lost-rename.bin') }], target: { profileId: 'alpha', path: '/home/tester' } }))[0];
+  await waitJob(backend, renameId, task => task.status === 'failed');
+  await backend.invoke('files', 'control', { id: renameId, action: 'retry' });
+  await waitJob(backend, renameId, task => { if (task.status === 'failed') throw Error(task.error); return task.status === 'completed'; });
+  await backend.invoke('files', 'control', { id: renameId, action: 'dismiss' });
+  assert.equal(hash(await fs.readFile(path.join(remote, 'home/tester/lost-rename.bin'))), hash(renameBytes));
+
+  // 3. >16 MiB sampled verification reads <= 6 MiB over SSH (no 16 MiB/window read-ahead amplification).
+  const largeBytes = randomBytes(32 * 1024 * 1024);
+  await fs.writeFile(path.join(local, 'large-sampled.bin'), largeBytes);
+  const largeId = (await backend.invoke('files', 'transfer', { sources: [{ profileId: null, path: path.join(local, 'large-sampled.bin') }], target: { profileId: 'alpha', path: '/home/tester' } }))[0];
+  await waitJob(backend, largeId, task => task.transferred >= 17 * 1024 * 1024);
+  await backend.invoke('files', 'control', { id: largeId, action: 'pause' });
+  const pausedLarge = await waitJob(backend, largeId, task => task.status === 'paused');
+  assert.ok(pausedLarge.transferred > 16 * 1024 * 1024 && pausedLarge.transferred < largeBytes.length, `expected mid-stream pause after 16 MiB, got ${pausedLarge.transferred}`);
+  const readIdxBefore = ssh.stats.sftp.reads.length;
+  ssh.setSftpMaxReadLen(4096);
+  await backend.invoke('files', 'control', { id: largeId, action: 'resume' });
+  await waitJob(backend, largeId, task => { if (task.status === 'failed') throw Error(task.error); return task.status === 'completed'; });
+  ssh.setSftpMaxReadLen(null);
+  const verifyReadsBytes = ssh.stats.sftp.reads.slice(readIdxBefore).reduce((sum, entry) => sum + entry.count, 0);
+  assert.ok(verifyReadsBytes > 0 && verifyReadsBytes <= 6 * 1024 * 1024, `expected <= 6 MiB sampled reads, got ${verifyReadsBytes}`);
+  await backend.invoke('files', 'control', { id: largeId, action: 'dismiss' });
+  assert.equal(hash(await fs.readFile(path.join(remote, 'home/tester/large-sampled.bin'))), hash(largeBytes));
+
+  // 4. Offline cancellation of a restored paused job persists pending cleanup and deletes remote .part on reconnect.
+  const offlineBytes = randomBytes(12 * 1024 * 1024);
+  await fs.writeFile(path.join(local, 'offline-cancel.bin'), offlineBytes);
+  const offlineId = (await backend.invoke('files', 'transfer', { sources: [{ profileId: null, path: path.join(local, 'offline-cancel.bin') }], target: { profileId: 'alpha', path: '/home/tester' } }))[0];
+  await waitJob(backend, offlineId, task => task.transferred > 262144);
+  await backend.stop();
+  assert.equal((await fs.readdir(path.join(remote, 'home/tester'))).filter(n => n.endsWith('.part')).length, 1);
+
+  backend = new ServiceHarness(dataDir);
+  await backend.invoke('initial');
+  await backend.invoke('files', 'control', { id: offlineId, action: 'cancel' });
+  await waitJob(backend, offlineId, task => task.status === 'cancelled');
+  await backend.invoke('files', 'control', { id: offlineId, action: 'dismiss' });
+  // Still 1 .part on remote while offline; transfers.json stays until cleanup finishes after reconnect.
+  assert.equal((await fs.readdir(path.join(remote, 'home/tester'))).filter(n => n.endsWith('.part')).length, 1);
+  assert.ok((await fs.stat(path.join(dataDir, 'transfers.json'))).isFile());
+
+  await connect(backend);
+  const cleanDeadline = Date.now() + 10000;
+  while ((await fs.readdir(path.join(remote, 'home/tester'))).some(n => n.endsWith('.part'))) {
+    if (Date.now() > cleanDeadline) throw Error('Offline cancelled .part was not cleaned after reconnect');
+    await delay(50);
+  }
+  const fileDeadline = Date.now() + 5000;
+  while (await fs.stat(path.join(dataDir, 'transfers.json')).then(() => true, () => false)) {
+    if (Date.now() > fileDeadline) throw Error('transfers.json was not removed after pending cleanup');
+    await delay(50);
+  }
 });

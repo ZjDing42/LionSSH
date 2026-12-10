@@ -13,7 +13,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::Emitter;
+use tauri::{Emitter, EventTarget};
 use tauri_plugin_updater::{Update, UpdaterExt};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
@@ -130,7 +130,9 @@ impl UpdateManager {
         }
         let snapshot = state.clone();
         drop(state);
-        let _ = self.app.emit("lion:update", snapshot);
+        let _ = self
+            .app
+            .emit_to(EventTarget::webview_window("main"), "lion:update", snapshot);
     }
 
     pub fn start(self: &Arc<Self>) {

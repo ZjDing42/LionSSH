@@ -50,6 +50,7 @@ test('interpolation preserves user values and translates app-owned terminal erro
   const i18n = loadI18n('en-US');
   const name = '我的服务器 $1 {name}';
   assert.equal(i18n.t('编辑隧道 {0}', { 0: name }), `Edit tunnel ${name}`);
+  assert.equal(i18n.t('刷新'), 'Refresh');
   assert.equal(i18n.message(`复制失败：${name}`), `Copy failed: ${name}`);
   assert.equal(i18n.message(name), name);
   assert.equal(i18n.t('终端 {number}', { number: 3 }), 'Terminal 3');

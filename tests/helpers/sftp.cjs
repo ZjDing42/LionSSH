@@ -37,32 +37,86 @@ function serveSftp(sftp, root, options, stats) {
     const c = fs.constants; let mode = flags & M.WRITE ? flags & M.READ ? c.O_RDWR : c.O_WRONLY : c.O_RDONLY;
     if (flags & M.CREAT) mode |= c.O_CREAT; if (flags & M.TRUNC) mode |= c.O_TRUNC; if (flags & M.EXCL) mode |= c.O_EXCL;
     const fd = fs.openSync(local(name), mode, attributes.mode || 0o644); stats.sftp.opens++;
-    sftp.handle(id, handle({ fd, name }));
+    sftp.handle(id, handle({ fd, name, pendingWrites: 0, closing: false, afterWrites: [] }));
   });
   on('READ', (id, key, offset, length) => {
-    const h = get(key); const run = () => { if (closed) return; try {
-      const bytes = Buffer.alloc(Math.min(length, 32768)); const count = fs.readSync(h.fd, bytes, 0, bytes.length, offset);
+    const h = get(key); const run = () => { if (closed || h.closing || h.fd === undefined) return; try {
+      const cap = options.sftpMaxReadLen || 32768;
+      const bytes = Buffer.alloc(Math.min(length, cap)); const count = fs.readSync(h.fd, bytes, 0, bytes.length, offset);
       stats.sftp.reads.push({ name: h.name, offset, count }); if (count) sftp.data(id, bytes.subarray(0, count)); else sftp.status(id, S.EOF);
     } catch (error) { status(id, error); } };
     if (options.sftpReadDelay) setTimeout(run, options.sftpReadDelay); else run();
   });
-  on('WRITE', (id, key, offset, data) => { const h = get(key);
-    if (options.sftpFailWrite) return status(id, Object.assign(Error('Simulated write failure'), { code: 'EACCES' }));
-    fs.writeSync(h.fd, data, 0, data.length, offset); stats.sftp.writes.push({ name: h.name, offset, count: data.length }); status(id);
+  on('WRITE', (id, key, offset, data) => {
+    const h = get(key);
+    if (h.closing || h.fd === undefined) return status(id, Error('Handle closing'));
+    const bytes = Buffer.from(data);
+    h.pendingWrites += 1;
+    const run = () => {
+      try {
+        if (closed || h.fd === undefined) return;
+        if (options.sftpFailWrite) return status(id, Object.assign(Error('Simulated write failure'), { code: 'EACCES' }));
+        if (options.failWriteOnceAtOffset != null && offset <= options.failWriteOnceAtOffset && options.failWriteOnceAtOffset < offset + bytes.length) {
+          options.failWriteOnceAtOffset = null;
+          return status(id, Object.assign(Error('Simulated mid-stream write failure'), { code: 'EACCES' }));
+        }
+        fs.writeSync(h.fd, bytes, 0, bytes.length, offset);
+        stats.sftp.writes.push({ name: h.name, offset, count: bytes.length });
+        status(id);
+      } catch (error) {
+        status(id, error);
+      } finally {
+        h.pendingWrites -= 1;
+        if (h.pendingWrites === 0 && h.afterWrites.length) {
+          const ops = h.afterWrites.splice(0);
+          for (const finish of ops) finish();
+        }
+      }
+    };
+    if (options.sftpWriteDelay) setTimeout(run, options.sftpWriteDelay); else run();
   });
   on('FSTAT', (id, key) => sftp.attrs(id, attrs(fs.fstatSync(get(key).fd))));
-  on('FSETSTAT', (id, key, a) => { if (a.size !== undefined) fs.ftruncateSync(get(key).fd, a.size); status(id); });
+  on('FSETSTAT', (id, key, a) => {
+    const h = get(key);
+    if (h.closing || h.fd === undefined) return status(id, Error('Handle closing'));
+    const run = () => {
+      if (closed || h.fd === undefined) return status(id, Error('Invalid handle'));
+      try {
+        if (a.size !== undefined) fs.ftruncateSync(h.fd, a.size);
+        status(id);
+      } catch (error) {
+        status(id, error);
+      }
+    };
+    if (h.pendingWrites > 0) h.afterWrites.push(run); else run();
+  });
   on('SETSTAT', (id, name, a) => { if (a.mode !== undefined) fs.chmodSync(local(name), a.mode); status(id); });
-  on('CLOSE', (id, key) => { const h = get(key); if (h.fd !== undefined) fs.closeSync(h.fd); handles.delete(key.readUInt32BE()); status(id); });
+  on('CLOSE', (id, key) => {
+    const h = get(key);
+    const finish = () => {
+      if (h.fd !== undefined) { fs.closeSync(h.fd); h.fd = undefined; }
+      handles.delete(key.readUInt32BE());
+      status(id);
+    };
+    h.closing = true;
+    if (h.pendingWrites > 0) h.afterWrites.push(finish); else finish();
+  });
   on('MKDIR', (id, name) => { fs.mkdirSync(local(name)); status(id); });
   on('REMOVE', (id, name) => { fs.unlinkSync(local(name)); status(id); });
   on('RMDIR', (id, name) => { fs.rmdirSync(local(name)); status(id); });
-  on('RENAME', (id, from, to) => { if (fs.existsSync(local(to))) throw Error('Destination exists'); fs.renameSync(local(from), local(to)); status(id); });
+  on('RENAME', (id, from, to) => {
+    if (fs.existsSync(local(to))) throw Error('Destination exists');
+    fs.renameSync(local(from), local(to));
+    if (options.dropRenameReplyOnce) { options.dropRenameReplyOnce = false; return status(id, Error('Simulated lost rename reply')); }
+    status(id);
+  });
   on('READLINK', (id, name) => sftp.name(id, [{ filename: fs.readlinkSync(local(name)), longname: '', attrs: {} }]));
   on('EXTENDED', (id, name, data) => {
     if (name !== 'posix-rename@openssh.com') return sftp.status(id, S.OP_UNSUPPORTED);
     let cursor = 0; const next = () => { const length = data.readUInt32BE(cursor); cursor += 4; const value = data.toString('utf8', cursor, cursor + length); cursor += length; return value; };
-    const from = next(), to = next(); fs.renameSync(local(from), local(to)); status(id);
+    const from = next(), to = next(); fs.renameSync(local(from), local(to));
+    if (options.dropRenameReplyOnce) { options.dropRenameReplyOnce = false; return status(id, Error('Simulated lost rename reply')); }
+    status(id);
   });
   sftp.on('close', () => { closed = true; for (const h of handles.values()) if (h.fd !== undefined) { try { fs.closeSync(h.fd); } catch {} } handles.clear(); });
 }

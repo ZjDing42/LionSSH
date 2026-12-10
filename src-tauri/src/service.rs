@@ -18,7 +18,7 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, EventTarget, Manager};
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
@@ -254,7 +254,11 @@ impl Service {
             } else if event == "lion:language" {
                 crate::apply_language(&app, &payload);
             }
-            let _ = app.emit(event, payload);
+            if let Some(detached) = app.try_state::<Arc<crate::detached::DetachedManager>>() {
+                detached.emit_scoped(&app, event, payload);
+            } else {
+                let _ = app.emit_to(EventTarget::webview_window("main"), event, payload);
+            }
         });
         Ok(Self::open(directory.to_path_buf(), resolved, sink))
     }
@@ -281,6 +285,7 @@ impl Service {
                     .collect()
             })
             .unwrap_or_default();
+        let transfers_path = directory.join("transfers.json");
         Arc::new(Self {
             directory,
             store: AsyncMutex::new(store),
@@ -293,7 +298,7 @@ impl Service {
             connection_tests: Mutex::new(HashMap::new()),
             cancelled_connection_tests: Mutex::new(Vec::new()),
             terminals: TerminalManager::new(),
-            files: crate::files::FileManager::new(),
+            files: crate::files::FileManager::new(Some(transfers_path)),
             theme: Mutex::new(resolved.into()),
             theme_preference: Mutex::new(None),
             system_language: locale::system_language(),
@@ -632,6 +637,7 @@ impl Service {
                     ));
                     *device.trust.lock().unwrap() = None;
                     self.status(&device.id, "connected", None);
+                    self.files.transfers.cleanup_profile(&self, &device.id);
                     self.event(&device.id, "success", "SSH 连接已建立");
                     attempt = 0;
                     let current_profile = device.profile.lock().unwrap().clone();
@@ -914,6 +920,37 @@ impl Service {
             &self.language_preference.lock().unwrap(),
             self.system_language,
         )
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.directory
+    }
+
+    pub fn theme_preference_value(&self) -> Option<String> {
+        self.theme_preference.lock().unwrap().clone()
+    }
+
+    pub async fn profile_name(&self, id: &str) -> Result<String, String> {
+        let profile = self.profile(id).await?;
+        Ok(profile["name"].as_str().unwrap_or(id).to_owned())
+    }
+
+    pub async fn profile_names(&self) -> Result<HashMap<String, String>, String> {
+        self.ensure_store().await?;
+        let profiles = self
+            .store
+            .lock()
+            .await
+            .as_ref()
+            .ok_or("设备配置尚未加载")?
+            .public_profiles();
+        let mut names = HashMap::new();
+        for profile in profiles {
+            if let (Some(id), Some(name)) = (profile["id"].as_str(), profile["name"].as_str()) {
+                names.insert(id.to_owned(), name.to_owned());
+            }
+        }
+        Ok(names)
     }
 
     pub fn language_state(&self) -> Value {
@@ -1381,7 +1418,7 @@ impl Service {
         for test in self.connection_tests.lock().unwrap().values() {
             test.cancel.cancel();
         }
-        self.files.stop();
+        self.files.shutdown().await;
         self.terminals.shutdown().await;
         (self.sink)(
             "lion:shutdown",
@@ -1412,6 +1449,7 @@ impl Service {
         self.secrets.lock().unwrap().clear();
     }
     pub fn resume_after_failed_update(&self) {
+        self.files.resume_after_failed_update();
         self.terminals.resume();
         self.finished.store(false, Ordering::SeqCst);
         self.quitting.store(false, Ordering::SeqCst);
@@ -1426,6 +1464,9 @@ impl Service {
         let service = self.clone();
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
+            if let Some(detached) = app.try_state::<Arc<crate::detached::DetachedManager>>() {
+                detached.close_all(&app).await;
+            }
             let _ = tokio::time::timeout(Duration::from_secs(25), service.shutdown()).await;
             service.kill();
             service.finished.store(true, Ordering::SeqCst);
@@ -1435,20 +1476,20 @@ impl Service {
 }
 
 pub fn apply_theme(app: &AppHandle, theme: &Value) {
-    if let Some(window) = app.get_webview_window("main") {
-        let preference = theme["preference"].as_str().unwrap_or("system");
-        if let Some(service) = app.try_state::<Arc<Service>>() {
-            let mut previous = service.theme_preference.lock().unwrap();
-            if previous.as_deref() == Some(preference) {
-                return;
-            }
-            *previous = Some(preference.into());
+    let preference = theme["preference"].as_str().unwrap_or("system");
+    if let Some(service) = app.try_state::<Arc<Service>>() {
+        let mut previous = service.theme_preference.lock().unwrap();
+        if previous.as_deref() == Some(preference) {
+            return;
         }
-        let native = match preference {
-            "dark" => Some(tauri::Theme::Dark),
-            "light" => Some(tauri::Theme::Light),
-            _ => None,
-        };
+        *previous = Some(preference.into());
+    }
+    let native = match preference {
+        "dark" => Some(tauri::Theme::Dark),
+        "light" => Some(tauri::Theme::Light),
+        _ => None,
+    };
+    for window in app.webview_windows().values() {
         let _ = window.set_theme(native);
     }
 }

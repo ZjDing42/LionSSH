@@ -75,7 +75,7 @@ impl Target {
         if let Ok(hwnd) = self.window.hwnd() {
             let _ = unsafe { ScreenToClient(hwnd, &mut point) };
         }
-        let scale = self.state.scale();
+        let scale = self.state.scale(self.window.label());
         (point.x as f64 / scale, point.y as f64 / scale)
     }
     fn effect(&self, point: &POINTL, effect: *mut DROPEFFECT, kind: &str) -> bool {
@@ -86,11 +86,12 @@ impl Target {
         } else {
             DROPEFFECT_COPY
         };
+        let label = self.window.label();
         let accept = self.valid.load(Ordering::Relaxed)
             && if remote.is_some() {
-                self.state.accepts_remote(x, y)
+                self.state.accepts_remote(label, x, y)
             } else {
-                self.state.accepts(x, y)
+                self.state.accepts(label, x, y)
             }
             && unsafe { (*effect).0 & desired.0 != 0 };
         unsafe {
@@ -185,7 +186,7 @@ pub fn install(window: &tauri::WebviewWindow, state: Arc<DropState>) -> Result<(
             LPARAM(&mut handles as *mut _ as isize),
         );
     }
-    let mut registered = state.handles.lock().unwrap();
+    let mut registered = Vec::new();
     for handle in handles {
         let target: IDropTarget = Target {
             window: window.clone(),
@@ -204,11 +205,18 @@ pub fn install(window: &tauri::WebviewWindow, state: Arc<DropState>) -> Result<(
     if registered.is_empty() {
         Err("无法注册文件拖放区域".into())
     } else {
+        state
+            .handles
+            .lock()
+            .unwrap()
+            .insert(window.label().to_owned(), registered);
         Ok(())
     }
 }
-pub fn uninstall(state: &DropState) {
-    for handle in state.handles.lock().unwrap().drain(..) {
-        let _ = unsafe { RevokeDragDrop(HWND(handle as _)) };
+pub fn uninstall(state: &DropState, label: &str) {
+    if let Some(handles) = state.handles.lock().unwrap().remove(label) {
+        for handle in handles {
+            let _ = unsafe { RevokeDragDrop(HWND(handle as _)) };
+        }
     }
 }

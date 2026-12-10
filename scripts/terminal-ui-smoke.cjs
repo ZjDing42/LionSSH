@@ -200,7 +200,9 @@ async function verifyTerminalLinks(page, id) {
     await page.waitForFunction(id => window.terminalMock.calls.some(item => item[0] === 'rename' && item[2] === id && item[3] === '训练任务 🦁'), ids[1]);
     // Move focus out of an already active terminal, then click its active tab.
     // The user must be able to resume typing without clicking the terminal body.
+    await page.getByTestId('open-settings').click();
     await page.getByTestId('theme-dark').click();
+    await page.getByTestId('settings-close').click();
     await tab(ids[1]).click();
     await page.keyboard.type('echo hello');
     await page.keyboard.press('Enter');
@@ -251,7 +253,9 @@ async function verifyTerminalLinks(page, id) {
     await tab(firstId).click();
     await page.waitForFunction(id => window.terminalMock.calls.filter(item => item[0] === 'read' && item[2] === id).some(item => item[3] > 0), firstId);
     for (const theme of ['light', 'dark']) {
+      await page.getByTestId('open-settings').click();
       await page.getByTestId(`theme-${theme}`).click();
+      await page.getByTestId('settings-close').click();
       await verifyTerminalRendering(page, firstId);
       await page.screenshot({ path: path.join(output, `terminal-tool-${theme}.png`), animations: 'disabled' });
       assert.equal(await page.getByTestId('terminal-tab').count(), 3);

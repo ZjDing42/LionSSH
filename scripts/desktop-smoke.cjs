@@ -244,10 +244,12 @@ async function main() {
     assert.equal(ciphertext.includes(password), false);
     assert.match(JSON.parse(ciphertext)[id], /^native:v1:/);
     report.nativeCredentialEncryption = true;
+    await app.page.getByTestId('open-settings').click();
     await app.page.getByTestId('theme-dark').click();
     // The OS may already resolve system preference to dark; wait for the
     // selected preference after its persistence RPC, rather than its color.
     await app.page.waitForFunction(() => document.querySelector('[data-testid="theme-dark"]')?.getAttribute('aria-pressed') === 'true');
+    await app.page.getByTestId('settings-close').click();
     assert.equal((await app.invoke('initial')).theme.preference, 'dark');
     await app.stop();
     app = await launch(dataDir, errors, verification);

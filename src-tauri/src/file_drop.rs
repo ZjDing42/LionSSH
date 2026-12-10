@@ -2,8 +2,11 @@
 use crate::transfers::Location;
 use serde::Deserialize;
 use serde_json::json;
-use std::sync::{Arc, Mutex};
-use tauri::{Emitter, Manager};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+};
+use tauri::{Emitter, EventTarget, Manager};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -32,14 +35,27 @@ struct MoveRow {
     allowed: bool,
 }
 #[derive(Default)]
+struct DropRegions {
+    active: HashSet<String>,
+    regions: HashMap<String, Region>,
+}
+#[derive(Default)]
 pub struct DropState {
-    region: Mutex<Option<Region>>,
+    regions: Mutex<DropRegions>,
     remote: Mutex<Option<(usize, Vec<Location>)>>,
     #[cfg(windows)]
-    handles: Mutex<Vec<isize>>,
+    handles: Mutex<HashMap<String, Vec<isize>>>,
 }
 impl DropState {
-    pub fn update(&self, region: Option<Region>) -> Result<(), String> {
+    pub(crate) fn mark_active(&self, label: &str) {
+        self.regions.lock().unwrap().active.insert(label.to_owned());
+    }
+    pub(crate) fn mark_inactive(&self, label: &str) {
+        let mut guard = self.regions.lock().unwrap();
+        guard.active.remove(label);
+        guard.regions.remove(label);
+    }
+    pub fn update(&self, label: &str, region: Option<Region>) -> Result<(), String> {
         if region.as_ref().is_some_and(|r| {
             ![r.left, r.top, r.right, r.bottom, r.scale]
                 .iter()
@@ -57,18 +73,27 @@ impl DropState {
         }) {
             return Err("拖放区域无效".into());
         }
-        *self.region.lock().unwrap() = region;
+        let mut guard = self.regions.lock().unwrap();
+        if let Some(region) = region {
+            if !guard.active.contains(label) {
+                return Ok(());
+            }
+            guard.regions.insert(label.to_owned(), region);
+        } else {
+            guard.regions.remove(label);
+        }
         Ok(())
     }
-    fn accepts(&self, x: f64, y: f64) -> bool {
-        self.region
+    fn accepts(&self, label: &str, x: f64, y: f64) -> bool {
+        self.regions
             .lock()
             .unwrap()
-            .as_ref()
+            .regions
+            .get(label)
             .is_some_and(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
     }
-    fn accepts_remote(&self, x: f64, y: f64) -> bool {
-        self.region.lock().unwrap().as_ref().is_some_and(|r| {
+    fn accepts_remote(&self, label: &str, x: f64, y: f64) -> bool {
+        self.regions.lock().unwrap().regions.get(label).is_some_and(|r| {
             x >= r.left
                 && x < r.right
                 && y >= r.top
@@ -96,11 +121,12 @@ impl DropState {
             .map(|(_, sources)| sources.clone())
     }
     #[cfg(windows)]
-    fn scale(&self) -> f64 {
-        self.region
+    fn scale(&self, label: &str) -> f64 {
+        self.regions
             .lock()
             .unwrap()
-            .as_ref()
+            .regions
+            .get(label)
             .map(|r| r.scale)
             .unwrap_or(1.0)
     }
@@ -118,34 +144,96 @@ impl Drop for RemoteDrag {
     }
 }
 fn emit_remote(window: &tauri::WebviewWindow, kind: &str, x: f64, y: f64, sources: Vec<Location>) {
-    let _ = window.emit(
+    let label = window.label();
+    let _ = window.emit_to(
+        EventTarget::webview_window(label),
         "lion:file-drop",
-        json!({"type":kind,"x":x,"y":y,"paths":[],"sources":sources,"logical":true}),
+        json!({"type":kind,"x":x,"y":y,"paths":[],"sources":sources,"logical":true,"windowLabel":label}),
     );
 }
 fn emit(window: &tauri::WebviewWindow, kind: &str, x: f64, y: f64, paths: Vec<std::path::PathBuf>) {
-    let _ = window.emit(
+    let label = window.label();
+    let _ = window.emit_to(
+        EventTarget::webview_window(label),
         "lion:file-drop",
-        json!({"type":kind,"x":x,"y":y,"paths":paths,"logical":true}),
+        json!({"type":kind,"x":x,"y":y,"paths":paths,"logical":true,"windowLabel":label}),
     );
 }
-pub fn install(window: &tauri::WebviewWindow) -> Result<(), String> {
-    let state = Arc::new(DropState::default());
-    window.app_handle().manage(state.clone());
-    #[cfg(windows)]
-    return windows::install(window, state);
-    #[cfg(target_os = "linux")]
-    return linux::install(window, state);
-    #[cfg(target_os = "macos")]
-    return macos::install(window, state);
+fn ensure_drop_state(app: &tauri::AppHandle) -> Arc<DropState> {
+    if let Some(existing) = app.try_state::<Arc<DropState>>() {
+        existing.inner().clone()
+    } else {
+        let created = Arc::new(DropState::default());
+        app.manage(created.clone());
+        created
+    }
 }
-pub fn uninstall(window: &tauri::Window) {
+pub fn install(window: &tauri::WebviewWindow) -> Result<(), String> {
+    let state = ensure_drop_state(window.app_handle());
     #[cfg(windows)]
-    if let Some(state) = window.app_handle().try_state::<Arc<DropState>>() {
-        windows::uninstall(&state);
+    let result = windows::install(window, state.clone());
+    #[cfg(target_os = "linux")]
+    let result = linux::install(window, state.clone());
+    #[cfg(target_os = "macos")]
+    let result = macos::install(window, state.clone());
+    if result.is_ok() {
+        state.mark_active(window.label());
+    }
+    result
+}
+pub async fn install_on_ui_thread(window: &tauri::WebviewWindow) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let target = window.clone();
+        window
+            .run_on_main_thread(move || {
+                let _ = tx.send(install(&target));
+            })
+            .map_err(|error| error.to_string())?;
+        return rx
+            .await
+            .map_err(|_| "文件拖放初始化被中断".to_owned())?;
     }
     #[cfg(not(windows))]
-    let _ = window;
+    {
+        install(window)
+    }
+}
+pub async fn uninstall_on_ui_thread(window: &tauri::WebviewWindow) {
+    let app = window.app_handle();
+    let Some(state) = app.try_state::<Arc<DropState>>() else {
+        return;
+    };
+    let label = window.label().to_owned();
+    state.mark_inactive(&label);
+    #[cfg(windows)]
+    {
+        let state = state.inner().clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if window
+            .run_on_main_thread(move || {
+                windows::uninstall(&state, &label);
+                let _ = tx.send(());
+            })
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::uninstall_label(&label);
+    }
+}
+pub fn uninstall(window: &tauri::Window) {
+    if let Some(state) = window.app_handle().try_state::<Arc<DropState>>() {
+        state.mark_inactive(window.label());
+        #[cfg(windows)]
+        windows::uninstall(&state, window.label());
+        #[cfg(target_os = "macos")]
+        macos::uninstall(window);
+    }
 }
 
 #[cfg(test)]
@@ -154,29 +242,35 @@ mod tests {
     #[test]
     fn only_visible_tree_accepts_drops() {
         let state = DropState::default();
-        assert!(!state.accepts(20.0, 20.0));
+        state.mark_active("main");
+        assert!(!state.accepts("main", 20.0, 20.0));
         state
-            .update(Some(Region {
-                left: 10.0,
-                top: 20.0,
-                right: 310.0,
-                bottom: 800.0,
-                scale: 1.5,
-                move_allowed: false,
-                move_rows: Vec::new(),
-            }))
+            .update(
+                "main",
+                Some(Region {
+                    left: 10.0,
+                    top: 20.0,
+                    right: 310.0,
+                    bottom: 800.0,
+                    scale: 1.5,
+                    move_allowed: false,
+                    move_rows: Vec::new(),
+                }),
+            )
             .unwrap();
-        assert!(state.accepts(10.0, 20.0));
-        assert!(!state.accepts(310.0, 21.0));
-        assert!(!state.accepts(100.0, 19.0));
-        assert!(!state.accepts(100.0, 800.0));
-        state.update(None).unwrap();
-        assert!(!state.accepts(20.0, 30.0));
+        assert!(state.accepts("main", 10.0, 20.0));
+        assert!(!state.accepts("detached-files-1", 10.0, 20.0));
+        assert!(!state.accepts("main", 310.0, 21.0));
+        assert!(!state.accepts("main", 100.0, 19.0));
+        assert!(!state.accepts("main", 100.0, 800.0));
+        state.update("main", None).unwrap();
+        assert!(!state.accepts("main", 20.0, 30.0));
     }
     #[test]
     fn returning_remote_drag_keeps_identity_and_only_accepts_valid_move_rows() {
         let state = Arc::new(DropState::default());
-        state.update(Some(serde_json::from_value(json!({
+        state.mark_active("main");
+        state.update("main", Some(serde_json::from_value(json!({
             "left":10,"top":20,"right":310,"bottom":800,"scale":1,
             "moveAllowed":false,
             "moveRows":[{"top":40,"bottom":70,"allowed":true},{"top":70,"bottom":100,"allowed":false}]
@@ -188,15 +282,49 @@ mod tests {
         let drag = state.begin_remote(42, vec![source]);
         assert!(state.remote_sources(41).is_none());
         assert_eq!(state.remote_sources(42).unwrap()[0].path, "/home/tester/A");
-        assert!(!state.accepts_remote(400.0, 50.0)); // Outside: the OS can download.
-        assert!(state.accepts_remote(100.0, 50.0)); // Back over another folder: move.
-        assert!(!state.accepts_remote(100.0, 80.0)); // Source/self/descendants are rejected.
-        assert!(!state.accepts_remote(100.0, 110.0)); // Moving to the same parent is rejected.
-        assert!(state.accepts(100.0, 110.0)); // External uploads still accept tree whitespace.
+        assert!(!state.accepts_remote("main", 400.0, 50.0)); // Outside: the OS can download.
+        assert!(state.accepts_remote("main", 100.0, 50.0)); // Back over another folder: move.
+        assert!(!state.accepts_remote("main", 100.0, 80.0)); // Source/self/descendants are rejected.
+        assert!(!state.accepts_remote("main", 100.0, 110.0)); // Moving to the same parent is rejected.
+        assert!(state.accepts("main", 100.0, 110.0)); // External uploads still accept tree whitespace.
         assert_eq!(state.remote_sources(42).unwrap().len(), 1);
-        state.update(None).unwrap();
-        assert!(!state.accepts_remote(100.0, 50.0));
+        state.update("main", None).unwrap();
+        assert!(!state.accepts_remote("main", 100.0, 50.0));
         drop(drag);
         assert!(state.remote_sources(42).is_none());
+    }
+    #[test]
+    fn detached_windows_keep_isolated_drop_regions() {
+        let state = DropState::default();
+        state.mark_active("main");
+        state.mark_active("detached-files-1");
+        state
+            .update("main", Some(serde_json::from_value(json!({"left":10,"top":10,"right":100,"bottom":100,"scale":1})).unwrap()))
+            .unwrap();
+        state
+            .update("detached-files-1", Some(serde_json::from_value(json!({"left":200,"top":20,"right":400,"bottom":200,"scale":2})).unwrap()))
+            .unwrap();
+        assert!(state.accepts("main", 50.0, 50.0));
+        assert!(!state.accepts("detached-files-1", 50.0, 50.0));
+        assert!(state.accepts("detached-files-1", 250.0, 50.0));
+        assert!(!state.accepts("main", 250.0, 50.0));
+        state.update("detached-files-1", None).unwrap();
+        assert!(state.accepts("main", 50.0, 50.0));
+        assert!(!state.accepts("detached-files-1", 250.0, 50.0));
+    }
+    #[test]
+    fn inactive_window_updates_are_ignored_after_uninstall() {
+        let state = DropState::default();
+        state.mark_active("detached-files-9");
+        state
+            .update("detached-files-9", Some(serde_json::from_value(json!({"left":0,"top":0,"right":100,"bottom":100,"scale":1})).unwrap()))
+            .unwrap();
+        assert!(state.accepts("detached-files-9", 50.0, 50.0));
+        state.mark_inactive("detached-files-9");
+        assert!(!state.accepts("detached-files-9", 50.0, 50.0));
+        state
+            .update("detached-files-9", Some(serde_json::from_value(json!({"left":0,"top":0,"right":100,"bottom":100,"scale":1})).unwrap()))
+            .unwrap();
+        assert!(!state.accepts("detached-files-9", 50.0, 50.0));
     }
 }

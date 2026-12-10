@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "detached",
+  "description": "Allows detached terminal and file manager windows to call scoped Lion SSH APIs and receive events.",
+  "windows": ["detached-*"],
+  "permissions": [
+    "allow-lion-request",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

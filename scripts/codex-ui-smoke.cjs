@@ -123,7 +123,9 @@ const output = path.join(root, 'test-output');
     assert.equal(await page.getByTestId('codex-refresh').isDisabled(), true);
     assert.equal(await page.getByTestId('codex-install').isDisabled(), true);
     for (const theme of ['light', 'dark']) {
+      await page.getByTestId('open-settings').click();
       await page.getByTestId(`theme-${theme}`).click();
+      await page.getByTestId('settings-close').click();
       await page.screenshot({ path: path.join(output, `codex-tool-${theme}.png`), animations: 'disabled' });
     }
     await page.setViewportSize({ width: 900, height: 900 });

@@ -1,7 +1,7 @@
 //! SFTP operations reuse authenticated SSH transports. File bytes never enter the store.
 use crate::{
     service::Service,
-    ssh::{Connection, Executor},
+    ssh::{Connection, Executor, TransferSftp},
     transfers::Transfers,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -25,9 +25,12 @@ const DELETE_CONCURRENCY: usize = 24;
 const DELETE_SCAN_LIMIT: usize = 200_000;
 const DELETE_EXEC_TIMEOUT: Duration = Duration::from_secs(300);
 type CachedSession = Arc<AsyncMutex<Option<(Arc<Connection>, Arc<SftpSession>)>>>;
+type CachedTransferSession = Arc<AsyncMutex<Option<(Arc<Connection>, Arc<TransferSftp>)>>>;
 
 pub struct FileManager {
     sessions: Mutex<HashMap<String, CachedSession>>,
+    transfer_sessions: Mutex<HashMap<String, CachedTransferSession>>,
+    open_gates: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     pub download_directory: Mutex<Option<std::path::PathBuf>>,
     #[cfg(target_os = "linux")]
     pub drag_caches: Mutex<Vec<Arc<tempfile::TempDir>>>,
@@ -74,21 +77,28 @@ pub fn digest(bytes: &[u8]) -> String {
 }
 
 impl FileManager {
-    pub fn new() -> Arc<Self> {
+    pub fn new(transfers_path: Option<std::path::PathBuf>) -> Arc<Self> {
         Arc::new(Self {
             sessions: Mutex::new(HashMap::new()),
+            transfer_sessions: Mutex::new(HashMap::new()),
+            open_gates: Mutex::new(HashMap::new()),
             download_directory: Mutex::new(None),
             #[cfg(target_os = "linux")]
             drag_caches: Mutex::new(Vec::new()),
-            transfers: Transfers::new(),
+            transfers: Transfers::new(transfers_path),
         })
     }
-    pub fn stop(&self) {
-        self.transfers.stop();
+    pub async fn shutdown(&self) {
+        self.transfers.shutdown().await;
         self.sessions.lock().unwrap().clear();
+        self.transfer_sessions.lock().unwrap().clear();
+    }
+    pub fn resume_after_failed_update(&self) {
+        self.transfers.resume_after_failed_update();
     }
     pub fn invalidate(&self, profile: &str) {
         self.sessions.lock().unwrap().remove(profile);
+        self.transfer_sessions.lock().unwrap().remove(profile);
     }
 
     pub async fn session(
@@ -104,14 +114,121 @@ impl FileManager {
             .entry(profile.into())
             .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
             .clone();
-        let mut cached = cache.lock().await;
-        if let Some((owner, session)) = cached.as_ref() {
-            if Arc::ptr_eq(owner, &connection) {
-                return Ok(session.clone());
+        {
+            let cached = cache.lock().await;
+            if let Some((owner, session)) = cached.as_ref() {
+                if Arc::ptr_eq(owner, &connection) {
+                    return Ok(session.clone());
+                }
             }
         }
-        let session = Arc::new(connection.open_sftp().await?);
-        *cached = Some((connection, session.clone()));
+        let gate = self
+            .open_gates
+            .lock()
+            .unwrap()
+            .entry(profile.into())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone();
+        let _gate_guard = gate.lock().await;
+        {
+            let cached = cache.lock().await;
+            if let Some((owner, session)) = cached.as_ref() {
+                if Arc::ptr_eq(owner, &connection) {
+                    return Ok(session.clone());
+                }
+            }
+        }
+        let session = match connection.open_sftp().await {
+            Ok(session) => session,
+            Err(error) => {
+                let trans_cache = self.transfer_sessions.lock().unwrap().get(profile).cloned();
+                let mut evicted = false;
+                if let Some(trans_cache) = trans_cache {
+                    let mut trans = trans_cache.lock().await;
+                    if let Some((_, old)) = trans.as_ref() {
+                        if Arc::strong_count(old) == 1 {
+                            let (_, old) = trans.take().unwrap();
+                            let _ = old.raw.close_session();
+                            evicted = true;
+                        }
+                    }
+                }
+                if evicted {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    connection.open_sftp().await?
+                } else {
+                    return Err(error);
+                }
+            }
+        };
+        let session = Arc::new(session);
+        *cache.lock().await = Some((connection, session.clone()));
+        Ok(session)
+    }
+
+    pub async fn transfer_session(
+        &self,
+        service: &Arc<Service>,
+        profile: &str,
+    ) -> Result<Arc<TransferSftp>, String> {
+        self.transfers.cleanup_profile(service, profile);
+        let connection = service.file_connection(profile)?;
+        let cache = self
+            .transfer_sessions
+            .lock()
+            .unwrap()
+            .entry(profile.into())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
+            .clone();
+        {
+            let cached = cache.lock().await;
+            if let Some((owner, session)) = cached.as_ref() {
+                if Arc::ptr_eq(owner, &connection) {
+                    return Ok(session.clone());
+                }
+            }
+        }
+        let gate = self
+            .open_gates
+            .lock()
+            .unwrap()
+            .entry(profile.into())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone();
+        let _gate_guard = gate.lock().await;
+        {
+            let cached = cache.lock().await;
+            if let Some((owner, session)) = cached.as_ref() {
+                if Arc::ptr_eq(owner, &connection) {
+                    return Ok(session.clone());
+                }
+            }
+        }
+        let session = match connection.open_transfer_sftp().await {
+            Ok(session) => session,
+            Err(error) => {
+                let browse_cache = self.sessions.lock().unwrap().get(profile).cloned();
+                let mut evicted = false;
+                if let Some(browse_cache) = browse_cache {
+                    let mut browse = browse_cache.lock().await;
+                    if let Some((_, old)) = browse.as_ref() {
+                        if Arc::strong_count(old) == 1 {
+                            let (_, old) = browse.take().unwrap();
+                            let _ = old.close().await;
+                            evicted = true;
+                        }
+                    }
+                }
+                if evicted {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    connection.open_transfer_sftp().await?
+                } else {
+                    return Err(error);
+                }
+            }
+        };
+        let session = Arc::new(session);
+        *cache.lock().await = Some((connection, session.clone()));
         Ok(session)
     }
 

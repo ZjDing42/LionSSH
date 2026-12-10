@@ -40,6 +40,14 @@ pub struct CommandOutput {
     pub exit_code: Option<u32>,
 }
 
+pub struct TransferSftp {
+    pub raw: Arc<russh_sftp::client::RawSftpSession>,
+    pub write_len: usize,
+    pub read_len: usize,
+    pub fsync: bool,
+    pub posix_rename: bool,
+}
+
 #[async_trait]
 pub trait Executor: Send + Sync {
     async fn exec(
@@ -132,8 +140,10 @@ fn compatible_preferred() -> russh::Preferred {
         }
     }
     let cipher = preferred.cipher.to_mut();
-    if !cipher.contains(&russh::cipher::AES_128_GCM) {
-        cipher.push(russh::cipher::AES_128_GCM);
+    for name in [russh::cipher::AES_128_GCM, russh::cipher::AES_256_GCM] {
+        if !cipher.contains(&name) {
+            cipher.push(name);
+        }
     }
     preferred
 }
@@ -778,6 +788,8 @@ impl Connection {
             keepalive_interval: Some(Duration::from_secs(5)),
             keepalive_max: 3,
             nodelay: true,
+            window_size: 16 * 1024 * 1024,
+            channel_buffer_size: 512,
             ..Default::default()
         };
         let mut handle = client::connect_stream(
@@ -962,13 +974,77 @@ impl Connection {
 
     pub async fn open_sftp(&self) -> Result<russh_sftp::client::SftpSession, String> {
         let channel = self.sftp_channel().await?;
+        let cfg = russh_sftp::client::Config {
+            max_packet_len: 262_144,
+            max_concurrent_reads: 64,
+            max_concurrent_writes: 64,
+            max_write_packet_len: 32_768,
+            request_timeout_secs: 60,
+        };
         timeout(
             CHANNEL_TIMEOUT,
-            russh_sftp::client::SftpSession::new(channel.into_stream()),
+            russh_sftp::client::SftpSession::new_with_config(channel.into_stream(), cfg),
         )
         .await
         .map_err(|_| "SFTP 初始化超时")?
         .map_err(|e| e.to_string())
+    }
+
+    pub async fn open_transfer_sftp(&self) -> Result<TransferSftp, String> {
+        let channel = self.sftp_channel().await?;
+        let cfg = russh_sftp::client::Config {
+            max_packet_len: 262_144,
+            max_concurrent_reads: 64,
+            max_concurrent_writes: 64,
+            max_write_packet_len: 32_768,
+            request_timeout_secs: 60,
+        };
+        let mut raw = russh_sftp::client::RawSftpSession::new_with_config(channel.into_stream(), cfg);
+        let version = timeout(CHANNEL_TIMEOUT, raw.init())
+            .await
+            .map_err(|_| "SFTP 初始化超时")?
+            .map_err(|e| e.to_string())?;
+        let fsync = version
+            .extensions
+            .get("fsync@openssh.com")
+            .is_some_and(|v| v == "1");
+        let posix_rename = version.extensions.contains_key("posix-rename@openssh.com");
+        let mut write_len = 32_768usize;
+        let mut read_len = 32_768usize;
+        if version
+            .extensions
+            .get("limits@openssh.com")
+            .is_some_and(|v| v == "1")
+        {
+            if let Ok(Ok(ext)) = timeout(CHANNEL_TIMEOUT, raw.limits()).await {
+                let pkt_cap = if ext.max_packet_len > 0 {
+                    (ext.max_packet_len as usize).min(262_144)
+                } else {
+                    262_144
+                };
+                let write_cap = pkt_cap.saturating_sub(128).max(1);
+                write_len = if ext.max_write_len > 0 {
+                    (ext.max_write_len as usize).min(write_cap).max(1)
+                } else {
+                    32_768usize.min(write_cap).max(1)
+                };
+                let read_cap = pkt_cap.saturating_sub(64).max(1);
+                read_len = if ext.max_read_len > 0 {
+                    (ext.max_read_len as usize).min(read_cap).max(1)
+                } else {
+                    32_768usize.min(read_cap).max(1)
+                };
+                let limits = russh_sftp::client::rawsession::Limits::from(ext);
+                raw.set_limits(limits);
+            }
+        }
+        Ok(TransferSftp {
+            raw: Arc::new(raw),
+            write_len,
+            read_len,
+            fsync,
+            posix_rename,
+        })
     }
 
     pub async fn replace_sftp(&self, from: &str, to: &str) -> Result<(), String> {
@@ -1256,6 +1332,7 @@ impl Executor for Connection {
                             exit_code = Some(255);
                         }
                     }
+                    ChannelMsg::Failure => return Err("服务器拒绝执行远程指令".into()),
                     ChannelMsg::Close => break,
                     _ => {}
                 }

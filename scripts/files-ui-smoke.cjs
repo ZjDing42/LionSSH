@@ -163,7 +163,9 @@ const root = path.resolve(__dirname, '..');
     await page.waitForFunction(() => [...document.querySelectorAll('[data-transfer-id]')].some(row => row.textContent.includes('config.json') && row.textContent.includes('已完成')));
     assert.equal(await fs.readFile(path.join(local, 'config.json'), 'utf8'), '{"epochs": 12}\n');
     await page.locator('[data-file-path="/home/tester/train.py"]').click();
+    await page.getByTestId('open-settings').click();
     await page.getByTestId('theme-dark').click();
+    await page.getByTestId('settings-close').click();
     await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
     await page.screenshot({ path: path.join(output, 'files-workspace-dark.png'), fullPage: true });
     await page.evaluate(() => window.lion.setTheme('light'));
@@ -301,6 +303,97 @@ const root = path.resolve(__dirname, '..');
     assert.equal(await fs.readFile(logFile, 'utf8'), log);
     await logEditor.focus(); await page.keyboard.press('Control+Home');
     await page.screenshot({ path: path.join(output, 'file-newlines.png') });
+    // Transfer progress panel is scoped per server while background transfers continue and auto-dismiss.
+    await page.waitForFunction(() => !document.querySelector('[data-testid="file-transfers"]'));
+    await page.locator('.server-item').filter({ hasText: '研究服务器' }).click();
+    await page.waitForFunction(() => document.querySelector('.files-status-end')?.textContent.includes('研究服务器'));
+    await page.locator('[data-file-path="/home/tester/src"]').waitFor();
+    const alphaSrc = await page.locator('[data-file-path="/home/tester/src"]').boundingBox();
+    await page.evaluate(({ x, y }) => window.fileFixture.emit('drop', { type: 'drop', paths: [window.fileFixture.local + '/upload.txt'], x, y, logical: true }), { x: alphaSrc.x + 45, y: alphaSrc.y + 15 });
+    await page.waitForFunction(() => document.querySelector('[data-testid="file-transfers"]')?.textContent.includes('同名文件'));
+    assert.ok((await page.locator('[data-testid="file-transfers"]').innerText()).includes('研究服务器'));
+    await page.locator('.server-item').filter({ hasText: '计算服务器' }).click();
+    await page.waitForFunction(() => document.querySelector('.files-status-end')?.textContent.includes('计算服务器'));
+    assert.equal(await page.locator('[data-testid="file-transfers"]').count(), 0);
+    const betaSrc = await page.locator('[data-file-path="/home/tester/src"]').boundingBox();
+    await page.evaluate(({ x, y }) => window.fileFixture.emit('drop', { type: 'drop', paths: [window.fileFixture.local + '/upload.txt'], x, y, logical: true }), { x: betaSrc.x + 45, y: betaSrc.y + 15 });
+    await page.waitForFunction(() => document.querySelector('[data-testid="file-transfers"]')?.textContent.includes('计算服务器'));
+    assert.equal(await page.locator('[data-transfer-id]').count(), 1);
+    assert.ok(!(await page.locator('[data-testid="file-transfers"]').innerText()).includes('研究服务器'));
+    await page.locator('[data-transfer-id]').first().click({ button: 'right' });
+    await page.getByRole('menuitem', { name: '取消传输', exact: true }).click();
+    await page.locator('[data-testid="file-transfers"]').waitFor({ state: 'detached', timeout: 8000 });
+    await page.locator('.server-item').filter({ hasText: '研究服务器' }).click();
+    await page.waitForFunction(() => document.querySelector('.files-status-end')?.textContent.includes('研究服务器'));
+    await page.waitForFunction(() => document.querySelector('[data-testid="file-transfers"]')?.textContent.includes('研究服务器'));
+    assert.equal(await page.locator('[data-transfer-id]').count(), 1);
+    await page.locator('[data-transfer-id]').first().click({ button: 'right' });
+    await page.getByRole('menuitem', { name: '跳过', exact: true }).click();
+    await page.locator('.server-item').filter({ hasText: '计算服务器' }).click();
+    await page.waitForFunction(() => document.querySelector('.files-status-end')?.textContent.includes('计算服务器'));
+    const dismissDeadline = Date.now() + 10000;
+    while ((await backend.invoke('files', 'transfers', {})).length > 0) {
+      if (Date.now() > dismissDeadline) throw new Error('Background auto-dismiss did not clear alpha transfer');
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    await page.locator('.server-item').filter({ hasText: '研究服务器' }).click();
+    await page.waitForFunction(() => document.querySelector('.files-status-end')?.textContent.includes('研究服务器'));
+    await page.locator('[data-testid="file-transfers"]').waitFor({ state: 'detached', timeout: 2000 });
+    // Cross-server copy appears on both endpoints, and one endpoint expiring never resets the other's timer.
+    await fs.writeFile(path.join(remote, 'home/tester/cross-src.txt'), 'cross copy');
+    await fs.writeFile(path.join(local, 'alpha-only.txt'), 'alpha only');
+    await page.evaluate(async ({ localDir }) => {
+      await window.lion.fileRequest('transfer', {
+        sources: [{ profileId: 'alpha', path: '/home/tester/cross-src.txt' }],
+        target: { profileId: 'beta', path: '/home/tester/src' },
+      });
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      await window.lion.fileRequest('transfer', {
+        sources: [{ profileId: null, path: `${localDir}/alpha-only.txt` }],
+        target: { profileId: 'alpha', path: '/home/tester' },
+      });
+    }, { localDir: local });
+    await page.waitForFunction(() => document.querySelector('[data-testid="file-transfers"]')?.textContent.includes('alpha-only.txt'));
+    await new Promise(resolve => setTimeout(resolve, 1800));
+    await page.locator('.server-item').filter({ hasText: '计算服务器' }).click();
+    await page.waitForFunction(() => document.querySelector('.files-status-end')?.textContent.includes('计算服务器'));
+    await page.locator('[data-testid="file-transfers"]').waitFor({ state: 'detached', timeout: 2000 });
+    await page.locator('.server-item').filter({ hasText: '研究服务器' }).click();
+    await page.waitForFunction(() => document.querySelector('.files-status-end')?.textContent.includes('研究服务器'));
+    await page.waitForFunction(() => document.querySelector('[data-testid="file-transfers"]')?.textContent.includes('alpha-only.txt'));
+    const crossDeadline = Date.now() + 5000;
+    while ((await backend.invoke('files', 'transfers', {})).length > 0) {
+      if (Date.now() > crossDeadline) throw new Error('Cross-server copy or alpha-only upload was not dismissed on time');
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    await page.locator('[data-testid="file-transfers"]').waitFor({ state: 'detached', timeout: 2000 });
+    // Top toolbar refresh button sits immediately right of delete and reloads external changes.
+    assert.deepEqual(await page.locator('.files-actions button').evaluateAll(es => es.slice(-2).map(e => e.dataset.testid)), ['files-trash', 'files-refresh']);
+    await external('toolbar-refresh.txt');
+    await page.getByTestId('files-refresh').click();
+    await fileRow('toolbar-refresh.txt').waitFor({ timeout: 6000 });
+    // Clicking outside an active rename input commits it (like Enter) without getting stuck.
+    await fileRow('alpha-only.txt').click();
+    await page.getByTestId('files-edit').click();
+    await name.fill('alpha-blurred.txt');
+    await page.locator('.files-content').click();
+    await name.waitFor({ state: 'detached' });
+    await fileRow('alpha-blurred.txt').waitFor({ timeout: 6000 });
+    await fileRow('alpha-only.txt').waitFor({ state: 'detached' });
+    // Clicking another row with an unchanged rename closes editing cleanly and selects that row.
+    await page.getByTestId('files-edit').click();
+    await name.waitFor();
+    await fileRow('config.json').click();
+    await name.waitFor({ state: 'detached' });
+    assert.equal(await fileRow('config.json').getAttribute('aria-selected'), 'true');
+    // Refresh label is translated in both the top toolbar and the right-click context menu.
+    await page.evaluate(() => window.lion.setLanguage('en'));
+    await page.waitForFunction(() => document.querySelector('[data-testid="files-refresh"]')?.getAttribute('aria-label') === 'Refresh');
+    await fileRow('config.json').click({ button: 'right' });
+    await page.getByRole('menuitem', { name: /^Refresh/ }).waitFor();
+    await page.keyboard.press('Escape');
+    await page.evaluate(() => window.lion.setLanguage('zh'));
+    await page.waitForFunction(() => document.querySelector('[data-testid="files-refresh"]')?.getAttribute('aria-label') === '刷新');
     assert.deepEqual(errors, []);
     console.log('File manager UI passed: root/expanded tree refresh via button/menu/F5, external changes, collapsed branch reopening, unsaved edits and selection retained, editor/tabs, folder enter arrow, uploads, native drag cycles, moves and delete.');
   } finally {

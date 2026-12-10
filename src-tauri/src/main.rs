@@ -2,6 +2,7 @@
 
 mod codex;
 mod crypto;
+mod detached;
 mod file_drag;
 mod file_drop;
 mod files;
@@ -42,10 +43,16 @@ fn show_window(app: &tauri::AppHandle) {
 
 // JSON escaping can use six bytes per text byte, plus the file metadata.
 const FILE_SAVE_REQUEST_LIMIT: usize = files::TEXT_LIMIT * 6 + 64 * 1024;
+const DETACHED_SNAPSHOT_REQUEST_LIMIT: usize = 256 * 1024 * 1024;
 
 fn validate_request_size(method: &str, args: &[Value]) -> Result<(), String> {
     let limit = if method == "files" && args.first().and_then(Value::as_str) == Some("save") {
         FILE_SAVE_REQUEST_LIMIT
+    } else if matches!(
+        method,
+        "detached-open" | "detached-save-snapshot" | "detached-flush-done"
+    ) {
+        DETACHED_SNAPSHOT_REQUEST_LIMIT
     } else {
         2 * 1024 * 1024
     };
@@ -63,9 +70,13 @@ async fn lion_request(
     method: String,
     args: Vec<Value>,
 ) -> Result<Value, String> {
-    if window.label() != "main" {
-        return Err("不允许的调用来源".into());
-    }
+    let detached = app.state::<Arc<detached::DetachedManager>>().inner().clone();
+    let window_key = if window.label() == "main" {
+        None
+    } else {
+        detached.lookup(window.label())
+    };
+    detached::authorize_request(window.label(), window_key.as_ref(), &method, &args)?;
     if state.quitting.load(Ordering::SeqCst) {
         return Err("应用正在关闭".into());
     }
@@ -138,7 +149,8 @@ async fn lion_request(
             return Err("拖放区域参数无效".into());
         }
         let region = serde_json::from_value(args[0].clone()).map_err(|_| "拖放区域参数无效")?;
-        app.state::<Arc<file_drop::DropState>>().update(region)?;
+        app.state::<Arc<file_drop::DropState>>()
+            .update(window.label(), region)?;
         return Ok(Value::Null);
     }
     if method == "files-drag" {
@@ -212,8 +224,141 @@ async fn lion_request(
             .map(|file| Value::String(file.path().to_string_lossy().into_owned()))
             .unwrap_or(Value::Null));
     }
+    if method == "detached-list" {
+        return Ok(serde_json::json!(detached.list()));
+    }
+    if method == "detached-open" {
+        if args.len() < 2 || args.len() > 3 {
+            return Err("独立窗口参数无效".into());
+        }
+        let kind = detached::DetachedKind::parse(args[0].as_str().ok_or("独立窗口类型无效")?)?;
+        let profile_id = args[1].as_str().ok_or("设备标识无效")?.to_owned();
+        let snapshot = args.get(2).cloned().filter(|v| !v.is_null());
+        let entry = detached
+            .open(
+                &app,
+                state.data_dir(),
+                state.inner(),
+                detached::DetachedKey { profile_id, kind },
+                snapshot,
+            )
+            .await?;
+        return Ok(serde_json::to_value(entry).map_err(|e| e.to_string())?);
+    }
+    if method == "detached-reclaim" {
+        if args.len() != 2 {
+            return Err("独立窗口参数无效".into());
+        }
+        let kind = detached::DetachedKind::parse(args[0].as_str().ok_or("独立窗口类型无效")?)?;
+        let profile_id = args[1].as_str().ok_or("设备标识无效")?.to_owned();
+        let snapshot = detached
+            .reclaim(&app, detached::DetachedKey { profile_id, kind })
+            .await?;
+        return Ok(snapshot);
+    }
+    if method == "detached-peek-snapshot" {
+        let key = if let Some(key) = window_key.clone() {
+            key
+        } else {
+            if args.len() != 2 {
+                return Err("独立窗口参数无效".into());
+            }
+            let kind =
+                detached::DetachedKind::parse(args[0].as_str().ok_or("独立窗口类型无效")?)?;
+            let profile_id = args[1].as_str().ok_or("设备标识无效")?.to_owned();
+            detached::DetachedKey { profile_id, kind }
+        };
+        return Ok(detached
+            .peek_snapshot(&key)
+            .map(|record| serde_json::json!(record))
+            .unwrap_or(Value::Null));
+    }
+    if method == "detached-commit-snapshot" {
+        let (key, revision) = if let Some(key) = window_key.clone() {
+            let revision = if args.len() == 1 {
+                args[0].as_u64().ok_or("独立窗口状态版本无效")?
+            } else if args.len() == 3 {
+                let kind =
+                    detached::DetachedKind::parse(args[0].as_str().ok_or("独立窗口类型无效")?)?;
+                let profile_id = args[1].as_str().ok_or("设备标识无效")?;
+                if kind != key.kind || profile_id != key.profile_id {
+                    return Err("独立窗口无权提交其他窗口的状态".into());
+                }
+                args[2].as_u64().ok_or("独立窗口状态版本无效")?
+            } else {
+                return Err("独立窗口参数无效".into());
+            };
+            (key, revision)
+        } else {
+            if args.len() != 3 {
+                return Err("独立窗口参数无效".into());
+            }
+            let kind =
+                detached::DetachedKind::parse(args[0].as_str().ok_or("独立窗口类型无效")?)?;
+            let profile_id = args[1].as_str().ok_or("设备标识无效")?.to_owned();
+            let revision = args[2].as_u64().ok_or("独立窗口状态版本无效")?;
+            (detached::DetachedKey { profile_id, kind }, revision)
+        };
+        return Ok(serde_json::json!(detached.commit_snapshot(&key, revision)));
+    }
+    if method == "detached-focus-main" {
+        if !args.is_empty() {
+            return Err("独立窗口参数无效".into());
+        }
+        show_window(&app);
+        return Ok(Value::Null);
+    }
+    if method == "detached-save-snapshot" {
+        let key = window_key.ok_or("独立窗口状态保存来源无效")?;
+        if args.len() != 1 {
+            return Err("独立窗口状态参数无效".into());
+        }
+        detached.put_snapshot(&key, args[0].clone())?;
+        return Ok(Value::Null);
+    }
+    if method == "detached-flush-done" {
+        let key = window_key.ok_or("独立窗口回调来源无效")?;
+        if args.is_empty() || args.len() > 2 {
+            return Err("独立窗口回调参数无效".into());
+        }
+        let token = args[0].as_str().ok_or("独立窗口回调凭证无效")?;
+        detached.complete_flush(window.label(), token, &key, args.get(1).cloned())?;
+        return Ok(Value::Null);
+    }
     if !service::PUBLIC_METHODS.contains(&method.as_str()) {
         return Err("不支持的应用操作".into());
+    }
+    if method == "files" {
+        if let Some(ref key) = window_key {
+            if args.len() != 2 {
+                return Err("文件操作参数格式不正确".into());
+            }
+            let action = args[0].as_str().unwrap_or("");
+            if action == "transfers" {
+                return Ok(state.files.transfers.list_for_profile(&key.profile_id));
+            }
+            if action == "control" {
+                let id = args[1]
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or("传输任务标识无效")?;
+                let control_action = args[1].get("action").and_then(Value::as_str).unwrap_or("");
+                let allowed = if control_action == "decide" && args[1]["all"] == true {
+                    state
+                        .files
+                        .transfers
+                        .all_batch_jobs_belong_to_profile(id, &key.profile_id)
+                } else {
+                    state
+                        .files
+                        .transfers
+                        .job_belongs_to_profile(id, &key.profile_id)
+                };
+                if !allowed {
+                    return Err("独立文件窗口无权操作其他服务器的传输任务".into());
+                }
+            }
+        }
     }
     if method == "set-theme" && args.first().and_then(Value::as_str) == Some("system") {
         state
@@ -223,13 +368,40 @@ async fn lion_request(
             )
             .await?;
     }
+    let deleted_profile_id = if method == "delete-profile" {
+        args.first().and_then(Value::as_str).map(str::to_owned)
+    } else {
+        None
+    };
     let mut result = state.request(&method, args).await?;
     if method == "initial" {
-        result["update"] = app.state::<Arc<updater::UpdateManager>>().state();
-        service::apply_theme(&app, &result["theme"]);
-        apply_language(&app, &result["language"]);
+        if let Some(ref key) = window_key {
+            if let Some(profiles) = result.get_mut("profiles").and_then(Value::as_array_mut) {
+                profiles.retain(|p| p["id"].as_str() == Some(key.profile_id.as_str()));
+            }
+            if let Some(states) = result.get_mut("states").and_then(Value::as_array_mut) {
+                states.retain(|s| s["profileId"].as_str() == Some(key.profile_id.as_str()));
+            }
+            result["pendingHostKeys"] = serde_json::json!([]);
+        } else {
+            result["update"] = app.state::<Arc<updater::UpdateManager>>().state();
+            result["detachedWindows"] = serde_json::json!(detached.list());
+            service::apply_theme(&app, &result["theme"]);
+            apply_language(&app, &result["language"]);
+        }
     } else if method == "set-theme" {
         service::apply_theme(&app, &result);
+    } else if method == "delete-profile" {
+        if let Some(profile_id) = deleted_profile_id {
+            detached.clear_profile(&app, &profile_id).await;
+        }
+    } else if matches!(method.as_str(), "save-profile" | "set-language") {
+        if method == "save-profile" {
+            detached.emit_profile_updated(&app, &result);
+        }
+        if let Ok(names) = state.profile_names().await {
+            detached.refresh_titles(&app, &names, state.resolved_language());
+        }
     }
     Ok(result)
 }
@@ -346,6 +518,8 @@ fn main() {
                             && url.port() == Some(1420))
                 })
                 .build()?;
+            app.manage(std::sync::Arc::new(file_drop::DropState::default()));
+            app.manage(detached::DetachedManager::new());
             file_drop::install(&window).map_err(std::io::Error::other)?;
             #[cfg(windows)]
             window.with_webview(|webview| unsafe {
@@ -403,9 +577,30 @@ fn main() {
                 return;
             };
             match event {
-                tauri::WindowEvent::Destroyed => file_drop::uninstall(window),
+                tauri::WindowEvent::Destroyed => {
+                    file_drop::uninstall(window);
+                    if window.label() != "main" {
+                        if let Some(detached) =
+                            app.try_state::<Arc<detached::DetachedManager>>()
+                        {
+                            detached.unregister(app, window.label());
+                        }
+                    }
+                }
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     if service.finished.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if window.label() != "main" {
+                        if service.quitting.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        api.prevent_close();
+                        if let Some(detached) =
+                            app.try_state::<Arc<detached::DetachedManager>>()
+                        {
+                            detached.request_close_from_user(app, window);
+                        }
                         return;
                     }
                     api.prevent_close();

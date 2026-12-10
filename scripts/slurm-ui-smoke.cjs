@@ -600,7 +600,9 @@ async function verifyPersistentRestart(errors) {
     const closedReads = await page.evaluate(() => window.__slurmUi.logReads.length);
     await page.waitForTimeout(1100);
     assert.equal(await page.evaluate(() => window.__slurmUi.logReads.length), closedReads);
+    await page.getByTestId('open-settings').click();
     await page.getByTestId('theme-dark').click();
+    await page.getByTestId('settings-close').click();
     await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
     await page.setViewportSize({ width: 1920, height: 1080 });
     const wideColumns = await measureColumns(table);
@@ -648,7 +650,9 @@ async function verifyPersistentRestart(errors) {
     assert.equal(await card.getByText('colleague', { exact: true }).count(), 1);
     sparseBaselines.all = await measureJobRows(page);
     for (const theme of ['light', 'dark']) {
+      await page.getByTestId('open-settings').click();
       await page.getByTestId(`theme-${theme}`).click();
+      await page.getByTestId('settings-close').click();
       await page.waitForFunction(theme => document.documentElement.dataset.theme === theme, theme);
       await page.waitForTimeout(220);
       await card.screenshot({ path: path.join(output, `slurm-card-${theme}.png`) });

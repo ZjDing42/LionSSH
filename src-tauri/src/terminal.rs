@@ -55,6 +55,7 @@ pub struct TerminalRead {
     data: String,
     cursor: u64,
     start_cursor: u64,
+    end_cursor: u64,
     session: TerminalSession,
 }
 
@@ -298,11 +299,13 @@ impl TerminalManager {
     pub fn read(&self, profile_id: &str, id: &str, cursor: u64) -> Result<TerminalRead, String> {
         let terminal = self.get(profile_id, id)?;
         let state = terminal.state.lock().unwrap();
+        let end_cursor = state.output.end;
         let (data, cursor, start_cursor) = state.output.read(cursor)?;
         Ok(TerminalRead {
             data: STANDARD.encode(data),
             cursor,
             start_cursor,
+            end_cursor,
             session: state.session.clone(),
         })
     }
@@ -784,5 +787,31 @@ mod tests {
         assert!(manager.cancelled.lock().unwrap().is_cancelled());
         manager.resume();
         assert!(!manager.cancelled.lock().unwrap().is_cancelled());
+    }
+
+    #[test]
+    fn read_reports_end_cursor_across_chunked_history() {
+        let manager = TerminalManager::new();
+        let terminal = completed_terminal();
+        let total_len = READ_LIMIT + 1234;
+        terminal.output(&vec![b'x'; total_len]);
+        manager
+            .sessions
+            .lock()
+            .unwrap()
+            .entries
+            .insert(terminal.session().id, terminal);
+
+        let first = manager.read("server-a", "retained-terminal", 0).unwrap();
+        assert_eq!(first.start_cursor, 0);
+        assert_eq!(first.cursor, READ_LIMIT as u64);
+        assert_eq!(first.end_cursor, total_len as u64);
+
+        let second = manager
+            .read("server-a", "retained-terminal", first.cursor)
+            .unwrap();
+        assert_eq!(second.start_cursor, READ_LIMIT as u64);
+        assert_eq!(second.cursor, total_len as u64);
+        assert_eq!(second.end_cursor, total_len as u64);
     }
 }

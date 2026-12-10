@@ -69,9 +69,15 @@ async function fixture(page) {
   }, JSON.parse(await fs.readFile(path.join(root, 'package.json'), 'utf8')).version);
 }
 
+async function selectLanguageInSettings(page, preference) {
+  await page.getByTestId('open-settings').click();
+  await page.getByTestId('settings-dialog').waitFor();
+  await page.getByTestId('language-select').selectOption(preference);
+  await page.getByTestId('settings-close').click();
+}
+
 async function verifyTerminalLanguage(page) {
-  const select = page.getByTestId('language-select');
-  await select.selectOption('en');
+  await selectLanguageInSettings(page, 'en');
   await page.getByTestId('tool-terminal').click();
   await page.getByTestId('terminal-tab').waitFor();
   const firstTab = page.getByTestId('terminal-tab').first();
@@ -83,10 +89,10 @@ async function verifyTerminalLanguage(page) {
   await page.waitForFunction(id => document.querySelector(`[data-testid="terminal-surface"][data-terminal-id="${id}"] .xterm-rows`)?.textContent.includes('远程输出保持中文 🦁'), firstId);
   const originalOutput = await output.textContent();
 
-  await select.selectOption('zh');
+  await selectLanguageInSettings(page, 'zh');
   await page.waitForFunction(() => document.querySelector('.terminal-tab-title')?.textContent === '终端 1');
   assert.equal(await page.getByTestId('terminal-add').getAttribute('aria-label'), '新建终端');
-  await select.selectOption('en');
+  await selectLanguageInSettings(page, 'en');
   await page.waitForFunction(() => document.querySelector('.terminal-tab-title')?.textContent === 'Terminal 1');
   assert.equal(await firstTab.getAttribute('data-terminal-id'), firstId, 'switching language retains the terminal session');
   assert.equal(await output.textContent(), originalOutput, 'language switching preserves remote Chinese output');
@@ -101,10 +107,10 @@ async function verifyTerminalLanguage(page) {
   await page.getByTestId('terminal-add').click();
   await page.waitForFunction(() => document.querySelectorAll('[data-testid="terminal-tab"]').length === 2);
   assert.equal(await page.getByTestId('terminal-tab').last().locator('.terminal-tab-title').innerText(), 'Terminal 2');
-  await select.selectOption('zh');
+  await selectLanguageInSettings(page, 'zh');
   await page.waitForFunction(() => document.querySelectorAll('.terminal-tab-title')[1]?.textContent === '终端 2');
   assert.equal(await title.innerText(), '终端 1', 'custom Chinese title is preserved in Chinese');
-  await select.selectOption('en');
+  await selectLanguageInSettings(page, 'en');
   await page.waitForFunction(() => document.querySelectorAll('.terminal-tab-title')[1]?.textContent === 'Terminal 2');
   assert.equal(await title.innerText(), '终端 1', 'custom Chinese title is preserved in English');
   assert.equal(await output.textContent(), originalOutput, 'remote Chinese output is never translated');
@@ -112,9 +118,9 @@ async function verifyTerminalLanguage(page) {
 
   await page.evaluate(() => { const session = window.terminalLanguageMock.terminals[1]; session.status = 'exited'; session.exitCode = 9; });
   await page.waitForFunction(() => [...document.querySelectorAll('.terminal-session-notice')].some(item => item.textContent === 'The terminal session ended with exit code 9.'));
-  await select.selectOption('zh');
+  await selectLanguageInSettings(page, 'zh');
   await page.waitForFunction(() => [...document.querySelectorAll('.terminal-session-notice')].some(item => item.textContent === '终端会话已结束，退出码 9。'));
-  await select.selectOption('en');
+  await selectLanguageInSettings(page, 'en');
   await page.waitForFunction(() => [...document.querySelectorAll('.terminal-session-notice')].some(item => item.textContent === 'The terminal session ended with exit code 9.'));
   await page.getByTestId('terminal-back').click();
   return { translatedDefaults: true, preservedCustomTitle: true, preservedRemoteOutput: true, localizedSessionNotice: true };
@@ -135,11 +141,23 @@ async function main() {
       await fixture(page);
       await page.goto(pathToFileURL(path.join(root, 'dist', 'index.html')).href);
       await page.getByTestId('storage-card').waitFor();
-      const select = page.getByTestId('language-select');
-      await select.waitFor();
+      const gear = page.getByTestId('open-settings');
+      await gear.waitFor();
+      assert.equal(await gear.getAttribute('title'), null, 'gear button must have no hover tooltip');
+      const footerText = await page.locator('.sidebar-footer').innerText();
+      assert.equal(/台在线|online/i.test(footerText), false, 'sidebar footer must not show online device count');
       const expected = locale.startsWith('zh') ? 'zh-CN' : 'en';
       await page.waitForFunction(expected => document.documentElement.lang === expected, expected);
-      assert.equal(await select.inputValue(), 'system');
+
+      await gear.click();
+      await page.getByTestId('settings-dialog').waitFor();
+      assert.equal(await page.locator('.settings-nav').isVisible(), true);
+      assert.equal(await page.locator('.settings-body').isVisible(), true);
+      assert.equal(await page.locator('.settings-content p, .settings-content small').count(), 0, 'settings rows must not include descriptions');
+      assert.equal(await page.getByTestId('language-select').inputValue(), 'system');
+      await page.keyboard.press('Escape');
+      await page.getByTestId('settings-dialog').waitFor({ state: 'hidden' });
+
       const body = await page.locator('body').innerText();
       assert(locale.startsWith('zh') ? body.includes('我的设备') : body.includes('My devices'), `default language for ${locale}`);
       if (!locale.startsWith('zh')) {
@@ -151,16 +169,18 @@ async function main() {
         const filename = `workspace-${locale === 'en-US' ? 'en' : 'zh'}.png`;
         await page.screenshot({ path: path.join(process.argv.includes('--screenshots') ? screenshots : output, filename), fullPage: true, animations: 'disabled' });
       }
-      await select.selectOption('en');
+      await selectLanguageInSettings(page, 'en');
       await page.waitForFunction(() => document.documentElement.lang === 'en');
       assert((await page.locator('body').innerText()).includes('GPU Training Server'), 'language changes preserve user-provided names');
-      await select.selectOption('zh');
+      await selectLanguageInSettings(page, 'zh');
       await page.waitForFunction(() => document.documentElement.lang === 'zh-CN');
       await page.reload();
       await page.getByTestId('storage-card').waitFor();
       await page.waitForFunction(() => document.documentElement.lang === 'zh-CN');
+      await page.getByTestId('open-settings').click();
       assert.equal(await page.getByTestId('language-select').inputValue(), 'zh', 'saved language survives reload');
       await page.getByTestId('language-select').selectOption('system');
+      await page.getByTestId('settings-close').click();
       await page.waitForFunction(expected => document.documentElement.lang === expected, expected);
       const terminal = locale === 'en-US' ? await verifyTerminalLanguage(page) : undefined;
       const layout = await page.evaluate(() => ({ viewport: innerWidth, content: document.documentElement.scrollWidth }));

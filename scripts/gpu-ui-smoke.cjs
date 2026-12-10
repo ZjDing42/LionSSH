@@ -100,9 +100,11 @@ async function main() {
     await page.getByTestId('gpu-utilization-meter').first().waitFor();
     assert.equal(await page.locator('.gpu-detail > strong').first().textContent(), 'NVIDIA RTX PRO 5000 Blackwell');
     for (const language of ['zh', 'en']) {
-      await page.getByTestId('language-select').selectOption(language);
       for (const theme of ['light', 'dark']) {
+        await page.getByTestId('open-settings').click();
+        await page.getByTestId('language-select').selectOption(language);
         await page.getByTestId(`theme-${theme}`).click();
+        await page.getByTestId('settings-close').click();
         await page.waitForFunction(theme => document.documentElement.dataset.theme === theme, theme);
         for (const width of [1500, 800]) {
           await page.setViewportSize({ width, height: 1400 });

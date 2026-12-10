@@ -4,6 +4,7 @@ import Icon from './components/Icon.vue';
 import GpuProcessPanel from './components/GpuProcessPanel.vue';
 import GpuUserBadge from './components/GpuUserBadge.vue';
 import JumpHostsEditor from './components/JumpHostsEditor.vue';
+import SettingsDialog from './components/SettingsDialog.vue';
 import SlurmLogDialog from './components/SlurmLogDialog.vue';
 import { gpuUsers } from './gpu-process';
 import { api as desktopApi } from './api';
@@ -11,12 +12,25 @@ import { applyLanguage, language, message, resolveLanguage, t } from './i18n';
 import { useCardHeight } from './useCardHeight';
 import { useServerReorder } from './useServerReorder';
 import type { LanguagePreference, LanguageState } from './types';
-import type { CodexState, GpuCard, GpuSettings, HostKeyRequest, JobCancelPreview, Profile, JumpHost, LoginSecret, Secrets, ServerState, ShutdownNotice, SlurmJob, SlurmScope, ThemePreference, ThemeState, TmpCleanupPreview, Tunnel, UpdateState } from './types';
+import type { CodexState, DetachedKind, DetachedSnapshotEnvelope, DetachedWindowEntry, GpuCard, GpuSettings, HostKeyRequest, JobCancelPreview, Profile, JumpHost, LoginSecret, Secrets, ServerState, ShutdownNotice, SlurmJob, SlurmScope, ThemePreference, ThemeState, TmpCleanupPreview, Tunnel, UpdateState } from './types';
 const api = window.lion ?? desktopApi;
 const TerminalWorkspace = defineAsyncComponent(() => import('./components/TerminalWorkspace.vue'));
 const FileWorkspace = defineAsyncComponent(() => import('./components/FileWorkspace.vue'));
 const filesVisited = ref(false);
 const terminalVisited = ref(false);
+const handoffBusy = ref(false);
+const detachedWindows = ref<DetachedWindowEntry[]>([]);
+const detachedTerminalIds = computed(() =>
+    detachedWindows.value.filter(entry => entry.kind === 'terminal').map(entry => entry.profileId),
+);
+const detachedFileIds = computed(() =>
+    detachedWindows.value.filter(entry => entry.kind === 'files').map(entry => entry.profileId),
+);
+const terminalWorkspaceRef = ref<{ exportSnapshot?: (id?: string) => unknown; restoreSnapshot?: (id: string, snap: unknown) => Promise<void>; refreshGroup?: (id?: string) => Promise<void> } | null>(null);
+const fileWorkspaceRef = ref<{ exportSnapshot?: (id?: string) => unknown; restoreSnapshot?: (id: string, snap: unknown) => void; clearGroupTabs?: (id?: string) => void; settleSaves?: (id?: string) => Promise<void> } | null>(null);
+const pendingReclaimSnapshots = reactive<Record<string, DetachedSnapshotEnvelope>>({});
+const pendingTerminalRefresh = reactive<Record<string, boolean>>({});
+let reclaimGeneration = 0;
 const preview = !api;
 const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
 const theme = ref<ThemeState>({ preference: cachedTheme(), resolved: 'light' });
@@ -113,6 +127,8 @@ const jobCancellation = ref<{
 } | null>(null);
 const jobLog = ref<{ profileId: string; jobId: string } | null>(null);
 let jobLogTrigger: HTMLButtonElement | null = null;
+const settingsOpen = ref(false);
+let settingsTrigger: HTMLButtonElement | null = null;
 const tmpCleanup = ref<{
     profileId: string;
     profileName: string;
@@ -127,6 +143,7 @@ let removeHost: (() => void) | undefined;
 let removeTheme: (() => void) | undefined;
 let removeLanguage: (() => void) | undefined;
 let removeShutdown: (() => void) | undefined;
+let removeDetachedWindows: (() => void) | undefined;
 let removeBackendError: (() => void) | undefined;
 let removeUpdate: (() => void) | undefined;
 let initializingStates: Set<string> | undefined;
@@ -143,10 +160,6 @@ async function changeLanguage(preference: LanguagePreference) {
         receiveLanguage(api?.setLanguage ? await api.setLanguage(preference) : { preference, resolved: resolveLanguage(preference) });
     } catch (error) { notify(() => t('无法保存语言：{0}', { 0: message(cleanError(error)) }), true); }
     finally { busy.language = false; }
-}
-function languageChanged(event: Event) {
-    const preference = (event.target as HTMLSelectElement).value;
-    if (preference === 'system' || preference === 'zh' || preference === 'en') void changeLanguage(preference);
 }
 function systemLanguageChanged() {
     if (!api && language.value.preference === 'system') receiveLanguage({ preference: 'system', resolved: resolveLanguage('system') });
@@ -192,6 +205,7 @@ function systemThemeChanged() {
 function beginShutdown(notice: ShutdownNotice) {
     shutdown.value = notice;
     drawer.value = null;
+    closeSettings(false);
     deleting.value = null;
     jobCancellation.value = null;
     tmpCleanup.value = null;
@@ -270,7 +284,6 @@ const codexStatusLabel = computed(() => {
     return t("等待检测");
 });
 const connectionActive = computed(() => currentState.value && !['disconnected', 'error', 'failed', 'idle'].includes(currentState.value.status));
-const onlineCount = computed(() => profiles.value.filter(p => getState(p).status === 'connected').length);
 const gpu = computed(() => currentState.value?.gpu);
 const gpuUserNames = computed(() => new Map((gpu.value?.cards || []).map(card => [card.uuid, gpuUsers(card)])));
 function gpuOwners(card: GpuCard): string[] { return gpuUserNames.value.get(card.uuid) || []; }
@@ -397,7 +410,7 @@ const confirmationExpired = computed(() => {
 const recentEvents = computed(() => [...(currentState.value?.events || [])]
     .sort((a, b) => timestamp(b.time) - timestamp(a.time)).slice(0, 40));
 const hostRequest = computed(() => hostRequests.value[0]);
-const anyModal = computed(() => Boolean(drawer.value || credentialProfile.value || deleting.value || jobCancellation.value || jobLog.value || tmpCleanup.value || hostRequest.value));
+const anyModal = computed(() => Boolean(drawer.value || settingsOpen.value || credentialProfile.value || deleting.value || jobCancellation.value || jobLog.value || tmpCleanup.value || hostRequest.value));
 watch(anyModal, open => { if (open) gpuProcessTarget.value = null; });
 function getState(profile: Profile): ServerState {
     return states[profile.id] || {
@@ -432,25 +445,152 @@ function newerVersion(latest?: string | null, current?: string | null): boolean 
     }
     return false;
 }
+function markDetachedOptimistically(entry: DetachedWindowEntry) {
+    if (!detachedWindows.value.some(item => item.profileId === entry.profileId && item.kind === entry.kind)) {
+        detachedWindows.value = [...detachedWindows.value, entry];
+    }
+}
+function clearDetachedOptimistically(kind: DetachedKind, profileId: string) {
+    detachedWindows.value = detachedWindows.value.filter(item => !(item.profileId === profileId && item.kind === kind));
+}
+function reclaimKey(kind: DetachedKind, profileId: string) {
+    return `${kind}:${profileId}`;
+}
+async function applyPendingReclaim(kind: DetachedKind, profileId: string) {
+    if (disposed || page.value !== kind || selectedId.value !== profileId) return;
+    const key = reclaimKey(kind, profileId);
+    const envelope = pendingReclaimSnapshots[key];
+    if (kind === 'files') {
+        const ws = fileWorkspaceRef.value;
+        if (!ws?.restoreSnapshot || !envelope) return;
+        delete pendingReclaimSnapshots[key];
+        ws.restoreSnapshot(profileId, envelope.snapshot);
+        void api?.commitDetachedSnapshot?.(kind, profileId, envelope.revision).catch(() => {});
+        return;
+    }
+    const ws = terminalWorkspaceRef.value;
+    if (!ws) return;
+    if (envelope && ws.restoreSnapshot) {
+        delete pendingReclaimSnapshots[key];
+        await ws.restoreSnapshot(profileId, envelope.snapshot);
+        void api?.commitDetachedSnapshot?.(kind, profileId, envelope.revision).catch(() => {});
+    } else if (pendingTerminalRefresh[profileId] && ws.refreshGroup) {
+        delete pendingTerminalRefresh[profileId];
+        await ws.refreshGroup(profileId);
+    }
+}
+watch([fileWorkspaceRef, page, selectedId], () => {
+    if (page.value === 'files' && selectedId.value) void applyPendingReclaim('files', selectedId.value);
+}, { flush: 'post' });
+watch([terminalWorkspaceRef, page, selectedId], () => {
+    if (page.value === 'terminal' && selectedId.value) void applyPendingReclaim('terminal', selectedId.value);
+}, { flush: 'post' });
+async function reclaimAndShowView(kind: DetachedKind, profileId: string) {
+    const generation = ++reclaimGeneration;
+    handoffBusy.value = true;
+    const wasDetached = (kind === 'terminal' ? detachedTerminalIds.value : detachedFileIds.value).includes(profileId);
+    try {
+        let envelope: DetachedSnapshotEnvelope | null = null;
+        if (api?.reclaimDetachedWindow) {
+            try {
+                envelope = await api.reclaimDetachedWindow(kind, profileId);
+                clearDetachedOptimistically(kind, profileId);
+            } catch {
+                envelope = null;
+            }
+        }
+        if (envelope) {
+            pendingReclaimSnapshots[reclaimKey(kind, profileId)] = envelope;
+        } else if (kind === 'terminal' && wasDetached) {
+            pendingTerminalRefresh[profileId] = true;
+        }
+        if (disposed || generation !== reclaimGeneration) return;
+        if (kind === 'terminal') {
+            terminalVisited.value = true;
+            page.value = 'terminal';
+        } else {
+            filesVisited.value = true;
+            page.value = 'files';
+        }
+        window.scrollTo({ top: 0 });
+        await nextTick();
+        if (disposed || generation !== reclaimGeneration) return;
+        await applyPendingReclaim(kind, profileId);
+        if (kind === 'terminal' && !disposed && generation === reclaimGeneration) {
+            void nextTick(() => document.querySelector<HTMLButtonElement>('[data-testid="terminal-back"]')?.focus());
+        }
+    } finally {
+        if (generation === reclaimGeneration) {
+            handoffBusy.value = false;
+        }
+    }
+}
 function openCodex() {
+    reclaimGeneration += 1;
+    handoffBusy.value = false;
     page.value = 'codex';
     window.scrollTo({ top: 0 });
     void nextTick(() => document.querySelector<HTMLButtonElement>('[data-testid="codex-back"]')?.focus());
 }
 function backFromCodex() {
+    reclaimGeneration += 1;
+    handoffBusy.value = false;
     page.value = 'workspace';
     void nextTick(() => document.querySelector<HTMLButtonElement>('[data-testid="tool-codex"]')?.focus());
 }
 function openTerminal() {
-    terminalVisited.value = true;
-    page.value = 'terminal';
-    window.scrollTo({ top: 0 });
-    void nextTick(() => document.querySelector<HTMLButtonElement>('[data-testid="terminal-back"]')?.focus());
+    if (!selectedId.value) return;
+    void reclaimAndShowView('terminal', selectedId.value);
 }
-function openFiles() { filesVisited.value = true; page.value = 'files'; window.scrollTo({ top: 0 }); }
+function openFiles() {
+    if (!selectedId.value) return;
+    void reclaimAndShowView('files', selectedId.value);
+}
 function backFromTerminal() {
+    reclaimGeneration += 1;
+    handoffBusy.value = false;
     page.value = 'workspace';
     void nextTick(() => document.querySelector<HTMLButtonElement>('[data-testid="tool-terminal"]')?.focus());
+}
+function backFromFiles() {
+    reclaimGeneration += 1;
+    handoffBusy.value = false;
+    page.value = 'workspace';
+}
+async function detachTerminal() {
+    const profile = selected.value;
+    if (!profile || !api?.openDetachedWindow || handoffBusy.value) return;
+    handoffBusy.value = true;
+    try {
+        delete pendingReclaimSnapshots[reclaimKey('terminal', profile.id)];
+        delete pendingTerminalRefresh[profile.id];
+        const snapshot = terminalWorkspaceRef.value?.exportSnapshot?.(profile.id);
+        const entry = await api.openDetachedWindow('terminal', profile.id, snapshot);
+        markDetachedOptimistically(entry);
+        backFromTerminal();
+    } catch (error) {
+        notify(() => cleanError(error), true);
+    } finally {
+        handoffBusy.value = false;
+    }
+}
+async function detachFiles() {
+    const profile = selected.value;
+    if (!profile || !api?.openDetachedWindow || handoffBusy.value) return;
+    handoffBusy.value = true;
+    try {
+        delete pendingReclaimSnapshots[reclaimKey('files', profile.id)];
+        await fileWorkspaceRef.value?.settleSaves?.(profile.id);
+        const snapshot = fileWorkspaceRef.value?.exportSnapshot?.(profile.id);
+        const entry = await api.openDetachedWindow('files', profile.id, snapshot);
+        markDetachedOptimistically(entry);
+        fileWorkspaceRef.value?.clearGroupTabs?.(profile.id);
+        backFromFiles();
+    } catch (error) {
+        notify(() => cleanError(error), true);
+    } finally {
+        handoffBusy.value = false;
+    }
 }
 async function runCodexOperation(install: boolean) {
     const profile = selected.value;
@@ -647,6 +787,20 @@ function closeJobLog(restoreFocus = true) {
         if (trigger?.isConnected) trigger.focus({ preventScroll: true });
     });
 }
+function openSettings(event?: MouseEvent) {
+    if (shutdown.value) return;
+    settingsTrigger = event?.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null;
+    settingsOpen.value = true;
+    void focusFirst();
+}
+function closeSettings(restoreFocus = true) {
+    settingsOpen.value = false;
+    const trigger = settingsTrigger;
+    settingsTrigger = null;
+    if (restoreFocus) void nextTick(() => {
+        if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+    });
+}
 function cancellationKey(job: SlurmJob, profileId = selected.value?.id || ''): string { return `prepareCancel:${profileId}:${job.cluster || ''}:${job.id}`; }
 async function requestJobCancellation(job: SlurmJob) {
     const profile = selected.value;
@@ -715,6 +869,8 @@ function clickProfile(profile: Profile) {
 }
 function selectProfile(profile: Profile) {
     if (selectedId.value !== profile.id) {
+        reclaimGeneration += 1;
+        handoffBusy.value = false;
         jobCancellation.value = null;
         tmpCleanup.value = null;
     }
@@ -722,13 +878,16 @@ function selectProfile(profile: Profile) {
     pollInterval.value = profile.gpu.intervalSec;
     Object.assign(gpuRules, { idleUtil: profile.gpu.idleUtil, idleMemoryMiB: profile.gpu.idleMemoryMiB, stableSamples: profile.gpu.stableSamples });
     showGpuRules.value = false;
+    if (page.value === 'terminal' || page.value === 'files') {
+        void reclaimAndShowView(page.value, profile.id);
+    }
 }
 async function focusFirst() {
     await nextTick();
     const panel = activePanel();
     panel?.querySelector<HTMLInputElement>('input, button')?.focus();
 }
-function activePanel(): HTMLElement | null { return document.querySelector('.host-modal') || document.querySelector('.slurm-log-modal') || document.querySelector('.confirm-modal') || document.querySelector('.credential-modal') || document.querySelector('.drawer'); }
+function activePanel(): HTMLElement | null { return document.querySelector('.host-modal') || document.querySelector('.slurm-log-modal') || document.querySelector('.confirm-modal') || document.querySelector('.credential-modal') || document.querySelector('.settings-modal') || document.querySelector('.drawer'); }
 function openDevice(profile?: Profile) {
     cancelConnectionTest();
     Object.assign(deviceDraft, clone(profile || freshProfile()), { jumpHosts: clone(profile?.jumpHosts || []) });
@@ -959,6 +1118,8 @@ async function trustHost(accepted: boolean) {
         return;
     if (await action('trust', () => api!.trustHost(request.profileId, accepted, request.fingerprint))) {
         hostRequests.value = hostRequests.value.filter(pending => pending !== request);
+        if (!hostRequests.value.length && anyModal.value)
+            void focusFirst();
     }
 }
 function keyHandler(event: KeyboardEvent) {
@@ -973,14 +1134,22 @@ function keyHandler(event: KeyboardEvent) {
             return;
         if (jobLog.value)
             closeJobLog();
-        else if (jobCancellation.value && !busy.cancelJob)
-            jobCancellation.value = null;
-        else if (tmpCleanup.value && !busy.cleanupTmp)
-            tmpCleanup.value = null;
-        else if (deleting.value && !busy.delete)
-            deleting.value = null;
+        else if (jobCancellation.value) {
+            if (!busy.cancelJob)
+                jobCancellation.value = null;
+        }
+        else if (tmpCleanup.value) {
+            if (!busy.cleanupTmp)
+                tmpCleanup.value = null;
+        }
+        else if (deleting.value) {
+            if (!busy.delete)
+                deleting.value = null;
+        }
         else if (credentialProfile.value)
             credentialProfile.value = null;
+        else if (settingsOpen.value)
+            closeSettings();
         else
             closeDrawer();
     }
@@ -1024,6 +1193,8 @@ async function initialize() {
                 applyTheme(initial.theme);
             if (initial.language && languageRevision === startingLanguageRevision)
                 receiveLanguage(initial.language);
+            if (initial.detachedWindows)
+                detachedWindows.value = initial.detachedWindows;
             if (initial.shutdown)
                 beginShutdown(initial.shutdown);
             if (!shutdown.value)
@@ -1064,6 +1235,9 @@ onMounted(() => {
         removeLanguage = api.onLanguage?.(receiveLanguage);
         removeUpdate = api.onUpdate?.(receiveUpdate);
         removeShutdown = api.onShutdown?.(beginShutdown);
+        removeDetachedWindows = api.onDetachedWindows?.(entries => {
+            detachedWindows.value = entries;
+        });
         removeBackendError = api.onBackendError?.(error => {
             startupError.value = error.message;
             loading.value = true;
@@ -1099,7 +1273,7 @@ onMounted(() => {
     }
     void initialize();
 });
-onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clockId); removeState?.(); removeHost?.(); removeTheme?.(); removeLanguage?.(); removeShutdown?.(); removeBackendError?.(); removeUpdate?.(); systemTheme.removeEventListener('change', systemThemeChanged); window.removeEventListener('languagechange', systemLanguageChanged); document.removeEventListener('keydown', keyHandler); });
+onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clockId); removeState?.(); removeHost?.(); removeTheme?.(); removeLanguage?.(); removeShutdown?.(); removeDetachedWindows?.(); removeBackendError?.(); removeUpdate?.(); systemTheme.removeEventListener('change', systemThemeChanged); window.removeEventListener('languagechange', systemLanguageChanged); document.removeEventListener('keydown', keyHandler); });
 </script>
 
 <template>
@@ -1132,10 +1306,8 @@ onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clock
       </div>
       <button class="add-device-sidebar" data-testid="add-device" @click="openDevice()"><Icon name="plus" :size="17" />{{ t('添加设备') }}</button>
       <div class="sidebar-bottom">
-        <label class="language-control"><span>{{ t('界面语言') }}</span><select data-testid="language-select" :value="language.preference" :aria-label="t('界面语言')" :disabled="busy.language" @change="languageChanged"><option value="system">{{ t('跟随系统') }}</option><option value="zh">中文</option><option value="en">English</option></select></label>
-        <div class="theme-control" data-testid="theme-select" role="group" :aria-label="t('界面主题')"><button v-for="option in themeOptions" :key="option.value" :data-testid="`theme-${option.value}`" :class="{ active: theme.preference === option.value }" :aria-pressed="theme.preference === option.value" :title="option.title" :aria-label="option.title" :disabled="busy.theme" @click="changeTheme(option.value)"><Icon :name="option.icon" :size="13" /><span>{{ option.label }}</span></button></div>
         <div class="sidebar-footer">
-          <span><i class="status-dot positive" />{{ onlineCount }} {{ t('台在线') }}</span>
+          <button type="button" class="icon-button settings-trigger" data-testid="open-settings" :aria-label="t('设置')" aria-haspopup="dialog" :aria-expanded="settingsOpen" @click="openSettings($event)"><Icon name="settings" :size="17" /></button>
           <div class="version-control">
             <span>v{{ version }}</span>
             <button v-if="updatePending" class="update-button" data-testid="install-update" :disabled="updating || update?.status === 'checking'" :aria-label="t('{0} v{1}', { '0': update?.manualOnly ? t('下载') : t('更新到'), '1': update?.version })" :title="message(update?.error) || (update?.manualOnly ? t('打开 GitHub Releases 下载新版本') : t('下载并更新到 v{0}，安装前会安全断开连接', { '0': update?.version }))" @click="installUpdate">
@@ -1149,8 +1321,8 @@ onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clock
     <main class="workspace" :inert="Boolean(gpuProcessTarget && openedGpu)">
       <div v-if="preview" class="preview-banner"><Icon name="info" :size="17" /><span>{{ t('浏览器界面预览 · 此处未连接服务器，连接操作请使用桌面应用。') }}</span></div>
 
-      <FileWorkspace v-if="filesVisited" v-show="page === 'files'" :visible="page === 'files'" :api="api" :profile-id="selectedId" :profiles="profiles" :states="states" :disabled="Boolean(shutdown)" @back="page = 'workspace'" @connect="selected && requestConnection(selected)" />
-      <TerminalWorkspace v-if="terminalVisited" v-show="page === 'terminal'" :visible="page === 'terminal'" :api="api" :profile-id="selectedId" :profiles="profiles" :states="states" :disabled="Boolean(shutdown)" @back="backFromTerminal" @connect="selected && requestConnection(selected)" />
+      <FileWorkspace v-if="filesVisited" ref="fileWorkspaceRef" v-show="page === 'files'" :visible="page === 'files'" :api="api" :profile-id="selectedId" :profiles="profiles" :states="states" :disabled="Boolean(shutdown) || handoffBusy" :detached-profile-ids="detachedFileIds" @back="backFromFiles" @detach="detachFiles" @connect="selected && requestConnection(selected)" />
+      <TerminalWorkspace v-if="terminalVisited" ref="terminalWorkspaceRef" v-show="page === 'terminal'" :visible="page === 'terminal'" :api="api" :profile-id="selectedId" :profiles="profiles" :states="states" :disabled="Boolean(shutdown) || handoffBusy" :detached-profile-ids="detachedTerminalIds" @back="backFromTerminal" @detach="detachTerminal" @connect="selected && requestConnection(selected)" />
 
       <section v-if="page === 'codex'" class="codex-page" data-testid="codex-page">
         <div class="tool-page-toolbar"><button class="button secondary small" data-testid="codex-back" @click="backFromCodex"><Icon name="back" :size="16" />{{ t('返回工作台') }}</button></div>
@@ -1291,6 +1463,7 @@ onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clock
     </section></div></Transition>
 
   <SlurmLogDialog v-if="jobLog && api" :api="api" :profile-id="jobLog.profileId" :initial-job-id="jobLog.jobId" :jobs="slurmLogJobs" @close="closeJobLog()" />
+  <SettingsDialog v-if="settingsOpen" :inert="Boolean(hostRequest || deleting || jobCancellation || jobLog || tmpCleanup || credentialProfile)" :theme="theme" :theme-options="themeOptions" :theme-busy="Boolean(busy.theme)" :language="language" :language-busy="Boolean(busy.language)" @close="closeSettings()" @change-theme="changeTheme" @change-language="changeLanguage" />
 
   <div v-if="credentialProfile" class="modal-backdrop" @click.self="credentialProfile = null"><form class="modal credential-modal" role="dialog" aria-modal="true" aria-labelledby="credential-title" @submit.prevent="submitCredentials"><div class="modal-top"><span class="modal-icon blue"><Icon name="key" :size="25" /></span><button class="icon-button" type="button" :aria-label="t('关闭认证')" @click="credentialProfile = null"><Icon name="close" :size="19" /></button></div><h2 id="credential-title">{{ t('连接') }} {{ credentialProfile.name }}</h2><p>{{ credentialProfile.username }}@{{ credentialProfile.host }}:{{ credentialProfile.port }}</p><label v-if="credentialProfile.authType === 'password'" class="field">{{ t('连接密码') }}<input v-model="credentialPassword" type="password" :placeholder="t('输入密码，或留空使用已记住的密码')" autocomplete="current-password" /></label><label v-else class="field">{{ t('密钥口令') }}<input v-model="credentialPassphrase" type="password" :placeholder="t('未加密私钥可留空')" autocomplete="current-password" /></label><label class="checkbox-row"><input v-model="credentialRemember" type="checkbox" /><span>{{ t('使用系统加密记住凭据') }}</span></label><div v-for="(hop, index) in credentialProfile.jumpHosts || []" :key="hop.id" class="credential-hop"><strong>{{ t('跳板机 {n}', { n: index + 1 }) }} · {{ hop.username }}@{{ hop.host }}</strong><label class="field">{{ t(hop.authType === 'password' ? '连接密码' : '密钥口令') }}<input v-if="hop.authType === 'password'" v-model="credentialJumpSecrets[hop.id]!.password" type="password" :placeholder="t('输入密码，或留空使用已记住的密码')" autocomplete="current-password" /><input v-else v-model="credentialJumpSecrets[hop.id]!.passphrase" type="password" :placeholder="t('未加密私钥可留空')" autocomplete="current-password" /></label><label class="checkbox-row"><input v-model="credentialJumpSecrets[hop.id]!.remember" type="checkbox" /><span>{{ t('使用系统加密记住凭据') }}</span></label></div><div class="modal-actions"><button type="button" class="button secondary" @click="credentialProfile = null">{{ t('取消') }}</button><button type="submit" class="button primary"><Icon name="link" :size="16" />{{ t('连接') }}</button></div></form></div>
   <div v-if="deleting" class="modal-backdrop" @click.self="!busy.delete && (deleting = null)"><section class="modal confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="delete-title"><span class="modal-icon red"><Icon name="trash" :size="25" /></span><h2 id="delete-title">{{ t(deleting.kind === 'device' ? '移除设备？' : '移除隧道？') }}</h2><p>{{ t(deleting.kind === 'device' ? '「{name}」的连接会先关闭，然后移除设备配置。' : '「{name}」的转发会先停止，然后移除隧道配置。', { name: deleting.name }) }}</p><div class="modal-actions"><button class="button secondary" :disabled="busy.delete" @click="deleting = null">{{ t('取消') }}</button><button class="button danger" :disabled="busy.delete" @click="deleteConfirmed()">{{ busy.delete ? t("正在移除") : t("确认移除") }}</button></div></section></div>
@@ -1310,9 +1483,4 @@ onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clock
 .credential-hop { padding-top: 16px; margin-top: 16px; border-top: 1px solid var(--line); display: grid; gap: 12px; }
 .credential-hop > strong { color: var(--text-secondary); font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
 .credential-modal { max-height: 85vh; overflow-y: auto; }
-
-.language-control { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; color: var(--text-subtle); font-size: 12px; font-weight: 500; }
-.language-control select { min-width: 106px; max-width: 136px; height: 30px; padding: 0 8px; color: var(--text); background: var(--surface); border: 1px solid var(--surface-border); border-radius: var(--radius-sm); font: inherit; font-size: 12px; cursor: pointer; transition: border-color .16s, box-shadow .16s; }
-.language-control select:hover:not(:disabled) { border-color: var(--accent-border); }
-.language-control select:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 </style>

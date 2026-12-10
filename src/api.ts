@@ -1,10 +1,12 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import type { UnlistenFn } from '@tauri-apps/api/event';
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import type { LionApi } from './types';
 
 /** The web preview may inject a mock; desktop requests always use Tauri IPC. */
 function createTauriApi(): LionApi {
   const subscriptions = new Set<() => Promise<void>>();
+  const currentWindow = getCurrentWebviewWindow();
 
   function subscribe<T>(channel: string, callback: (payload: T) => void): () => void {
     let disposed = false;
@@ -12,7 +14,7 @@ function createTauriApi(): LionApi {
     let registration: Promise<void> | undefined;
     const ensureListening = () => {
       if (!registration) {
-        registration = listen<T>(channel, event => { if (!disposed) callback(event.payload); })
+        registration = currentWindow.listen<T>(channel, event => { if (!disposed) callback(event.payload); })
           .then(remove => { if (disposed) remove(); else unlisten = remove; })
           .catch(error => { registration = undefined; throw error; });
       }
@@ -38,7 +40,12 @@ function createTauriApi(): LionApi {
     fileRequest: (action, args) => request('files', action, args),
     fileDialog: kind => request('files-dialog', kind),
     onFiles: callback => subscribe('lion:files', callback),
-    onFileDrop: callback => subscribe('lion:file-drop', callback),
+    onFileDrop: callback => subscribe<import('./file-types').FileDrop>('lion:file-drop', payload => {
+      if (payload && typeof payload === 'object' && 'windowLabel' in payload && payload.windowLabel && payload.windowLabel !== currentWindow.label) {
+        return;
+      }
+      callback(payload);
+    }),
     dragFiles: sources => request('files-drag', sources),
     setFileDropRegion: region => request('files-drop-region', region),
     getInitial: async () => {
@@ -92,6 +99,18 @@ function createTauriApi(): LionApi {
     onTheme: callback => subscribe('lion:theme', callback),
     onShutdown: callback => subscribe('lion:shutdown', callback),
     onBackendError: callback => subscribe('lion:backend-error', callback),
+    listDetachedWindows: () => request('detached-list'),
+    openDetachedWindow: (kind, profileId, snapshot) => request('detached-open', kind, profileId, snapshot),
+    reclaimDetachedWindow: (kind, profileId) => request('detached-reclaim', kind, profileId),
+    peekDetachedSnapshot: (kind, profileId) => request('detached-peek-snapshot', kind, profileId),
+    commitDetachedSnapshot: (kind, profileId, revision) => request('detached-commit-snapshot', kind, profileId, revision),
+    focusMainWindow: () => request('detached-focus-main'),
+    saveDetachedSnapshot: snapshot => request('detached-save-snapshot', snapshot),
+    ackDetachedFlush: (token, snapshot) => request('detached-flush-done', token, snapshot),
+    onDetachedWindows: callback => subscribe('lion:detached-windows', callback),
+    onDetachedFlush: callback => subscribe('lion:detached-flush', callback),
+    onDetachedCloseRequest: callback => subscribe('lion:detached-close-request', callback),
+    onProfileUpdated: callback => subscribe('lion:profile-updated', callback),
   };
 }
 

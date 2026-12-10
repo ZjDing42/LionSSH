@@ -8,14 +8,22 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSArray, NSURL};
 use std::{
+    collections::HashMap,
     path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
-// The app has one webview; only its NSDraggingDestination callbacks change.
-// Preserve its runtime class: changing isa after NSView initialization breaks
-// AppKit's computed-property registrations and aborts on Apple Silicon.
-static OWNER: OnceLock<(tauri::WebviewWindow, Arc<DropState>)> = OnceLock::new();
+// Keep the Wry NSView concrete class intact; replace its NSDraggingDestination callbacks
+// once and route each NSView pointer through OWNERS for multi-window isolation.
+static OWNERS: OnceLock<Mutex<HashMap<usize, (tauri::WebviewWindow, Arc<DropState>)>>> =
+    OnceLock::new();
+fn owners() -> &'static Mutex<HashMap<usize, (tauri::WebviewWindow, Arc<DropState>)>> {
+    OWNERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn lookup(this: &AnyObject) -> Option<(tauri::WebviewWindow, Arc<DropState>)> {
+    let key = this as *const AnyObject as usize;
+    owners().lock().unwrap().get(&key).cloned()
+}
 fn remote_sources(
     state: &DropState,
     info: &ProtocolObject<dyn NSDraggingInfo>,
@@ -56,20 +64,20 @@ extern "C-unwind" fn motion(
     _: Sel,
     info: &ProtocolObject<dyn NSDraggingInfo>,
 ) -> NSDragOperation {
-    let Some((window, state)) = OWNER.get() else {
+    let Some((window, state)) = lookup(this) else {
         return NSDragOperation::None;
     };
     let (x, y) = position(this, info);
-    if let Some(sources) = remote_sources(state, info) {
-        emit_remote(window, "over", x, y, sources);
-        return if state.accepts_remote(x, y) {
+    if let Some(sources) = remote_sources(&state, info) {
+        emit_remote(&window, "over", x, y, sources);
+        return if state.accepts_remote(window.label(), x, y) {
             NSDragOperation::Copy
         } else {
             NSDragOperation::None
         };
     }
-    emit(window, "over", x, y, Vec::new());
-    if state.accepts(x, y)
+    emit(&window, "over", x, y, Vec::new());
+    if state.accepts(window.label(), x, y)
         && unsafe { info.draggingSourceOperationMask() }.contains(NSDragOperation::Copy)
         && !paths(info).is_empty()
     {
@@ -83,13 +91,13 @@ extern "C-unwind" fn drop(
     _: Sel,
     info: &ProtocolObject<dyn NSDraggingInfo>,
 ) -> Bool {
-    let Some((window, state)) = OWNER.get() else {
+    let Some((window, state)) = lookup(this) else {
         return Bool::NO;
     };
     let (x, y) = position(this, info);
-    if let Some(sources) = remote_sources(state, info) {
-        if state.accepts_remote(x, y) {
-            emit_remote(window, "drop", x, y, sources);
+    if let Some(sources) = remote_sources(&state, info) {
+        if state.accepts_remote(window.label(), x, y) {
+            emit_remote(&window, "drop", x, y, sources);
             // The remote move awaits confirmation. Cancel the native promises
             // so the source releases them without creating local downloads.
             return Bool::NO;
@@ -97,24 +105,27 @@ extern "C-unwind" fn drop(
         return Bool::NO;
     }
     let paths = paths(info);
-    if state.accepts(x, y) && !paths.is_empty() && paths.len() <= 256 {
-        emit(window, "drop", x, y, paths);
+    if state.accepts(window.label(), x, y) && !paths.is_empty() && paths.len() <= 256 {
+        emit(&window, "drop", x, y, paths);
         Bool::YES
     } else {
         Bool::NO
     }
 }
-extern "C-unwind" fn leave(_: &AnyObject, _: Sel, _: &ProtocolObject<dyn NSDraggingInfo>) {
-    if let Some((window, _)) = OWNER.get() {
-        emit(window, "leave", 0.0, 0.0, Vec::new());
+extern "C-unwind" fn leave(this: &AnyObject, _: Sel, _: &ProtocolObject<dyn NSDraggingInfo>) {
+    if let Some((window, _)) = lookup(this) {
+        emit(&window, "leave", 0.0, 0.0, Vec::new());
     }
 }
 pub fn install(window: &tauri::WebviewWindow, state: Arc<DropState>) -> Result<(), String> {
-    OWNER
-        .set((window.clone(), state))
-        .map_err(|_| "文件拖放已经初始化")?;
+    let owner_window = window.clone();
     window
         .with_webview(move |native| unsafe {
+            let key = native.inner() as usize;
+            owners()
+                .lock()
+                .unwrap()
+                .insert(key, (owner_window, state));
             let object = &*(native.inner() as *const AnyObject);
             let class = object.class();
             type Motion = extern "C-unwind" fn(
@@ -163,4 +174,13 @@ pub fn install(window: &tauri::WebviewWindow, state: Arc<DropState>) -> Result<(
             view.registerForDraggedTypes(&NSArray::from_slice(&references));
         })
         .map_err(|e| e.to_string())
+}
+pub fn uninstall_label(label: &str) {
+    owners()
+        .lock()
+        .unwrap()
+        .retain(|_, (w, _)| w.label() != label);
+}
+pub fn uninstall(window: &tauri::Window) {
+    uninstall_label(window.label());
 }

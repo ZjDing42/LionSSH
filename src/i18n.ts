@@ -20,7 +20,9 @@ export function applyLanguage(state: LanguageState) {
   language.value = { ...state };
   if (typeof document !== 'undefined') {
     document.documentElement.lang = state.resolved === 'zh' ? 'zh-CN' : 'en';
-    document.title = 'Lion SSH';
+    if (typeof window === 'undefined' || !new URLSearchParams(window.location?.search || '').has('detached')) {
+      document.title = 'Lion SSH';
+    }
     const shellCaption = document.querySelector('#startup-shell > span');
     if (shellCaption) shellCaption.textContent = t('正在打开工作台');
   }
@@ -478,6 +480,10 @@ const translations: Record<string, string> = {
   "跳板机凭据格式不正确": "Invalid jump host credentials",
   '拖动以调整顺序': 'Drag to reorder',
   '无法保存设备顺序：{0}': 'Could not save device order: {0}',
+  '前往主窗口处理': 'Open main window',
+  '需要输入凭据或确认服务器指纹，请前往主窗口完成连接。': 'Credentials or host key verification required. Complete connection in the main window.',
+  '设置': 'Settings',
+  '通用': 'General',
   ...terminalTranslations,
   ...fileTranslations,
 };

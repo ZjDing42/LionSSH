@@ -12,8 +12,10 @@ const props = defineProps<{
   profiles: Profile[];
   states: Record<string, ServerState>;
   disabled: boolean;
+  detached?: boolean;
+  detachedProfileIds?: string[];
 }>();
-defineEmits<{ back: []; connect: [] }>();
+const emit = defineEmits<{ back: []; connect: []; detach: []; snapshotChange: [snapshot: { activeId: string }] }>();
 
 interface TerminalGroup {
   sessions: TerminalSession[];
@@ -29,16 +31,24 @@ const groups = reactive<Record<string, TerminalGroup>>({});
 const closing = reactive<Record<string, boolean>>({});
 const renaming = reactive<Record<string, boolean>>({});
 const titleOverrides: Record<string, string> = {};
+const pendingActiveIds: Record<string, string> = {};
+const freshSessionIds = reactive<Record<string, boolean>>({});
 const editing = ref<{ id: string; profileId: string; title: string } | null>(null);
 const titleInput = ref<HTMLInputElement[] | HTMLInputElement | null>(null);
 const workspaceRoot = ref<HTMLElement | null>(null);
+const detachedSet = computed(() => new Set(props.detachedProfileIds || []));
+const isDetachedProfile = (id: string) => !props.detached && detachedSet.value.has(id);
 const profile = computed(() => props.profiles.find(item => item.id === props.profileId));
 const group = computed(() => groups[props.profileId]);
 const connected = computed(() => props.states[props.profileId]?.status === 'connected');
 const connectionActive = computed(() => ['connecting', 'connected', 'reconnecting', 'disconnecting'].includes(props.states[props.profileId]?.status || ''));
 const available = computed(() => Boolean(props.api?.listTerminals && props.api.openTerminal));
 const canOpen = computed(() => Boolean(profile.value && connected.value && available.value && !props.disabled && !group.value?.opening && !group.value?.loading));
-const allSessions = computed(() => Object.values(groups).flatMap(item => item.sessions));
+const allSessions = computed(() =>
+  Object.entries(groups)
+    .filter(([pid]) => props.detached || !detachedSet.value.has(pid))
+    .flatMap(([, item]) => item.sessions),
+);
 
 function cleanError(error: unknown) {
   return (error instanceof Error ? error.message : String(error)).replace(/^Error:\s*/, '');
@@ -75,8 +85,15 @@ async function loadGroup(profileId: string) {
   try {
     const sessions = await props.api.listTerminals(profileId);
     if (!groupExists(profileId, target)) return;
+    for (const item of sessions) delete freshSessionIds[item.id];
     target.sessions = sessions;
-    target.activeId = target.sessions[0]?.id || '';
+    const preferred = pendingActiveIds[profileId];
+    delete pendingActiveIds[profileId];
+    target.activeId = preferred && sessions.some(item => item.id === preferred)
+      ? preferred
+      : sessions.some(item => item.id === target.activeId)
+        ? target.activeId
+        : (sessions[0]?.id || '');
     target.loaded = true;
     if (target.sessions.length) target.defaultAttempted = true;
   } catch (error) {
@@ -85,7 +102,7 @@ async function loadGroup(profileId: string) {
   } finally { target.loading = false; }
 }
 async function visitGroup(profileId: string) {
-  if (!props.profiles.some(item => item.id === profileId)) return;
+  if (!props.profiles.some(item => item.id === profileId) || isDetachedProfile(profileId)) return;
   const target = getGroup(profileId);
   if (target.loadFailed) return;
   await loadGroup(profileId);
@@ -108,6 +125,7 @@ async function createTerminal(profileId = props.profileId) {
   try {
     const session = await props.api.openTerminal(profileId, 100, 28);
     if (!groupExists(profileId, target)) return;
+    freshSessionIds[session.id] = true;
     target.sessions.push(session);
     target.activeId = session.id;
   } catch (error) { target.error = cleanError(error); }
@@ -137,6 +155,7 @@ async function closeTerminal(session: TerminalSession) {
     await props.api.closeTerminal(session.profileId, session.id);
     const index = target.sessions.findIndex(item => item.id === session.id);
     target.sessions = target.sessions.filter(item => item.id !== session.id);
+    delete freshSessionIds[session.id];
     if (target.activeId === session.id) target.activeId = target.sessions[Math.min(index, target.sessions.length - 1)]?.id || '';
     delete titleOverrides[session.id];
   } catch (error) { target.error = cleanError(error); }
@@ -181,17 +200,59 @@ function reportError(profileId: string, error: string) {
   if (groups[profileId]) groups[profileId].error = error;
 }
 watch(() => [props.visible, props.profileId, props.states[props.profileId]?.status, props.disabled] as const, ([visible, profileId]) => {
-  if (visible && profileId && !props.disabled) void visitGroup(profileId);
+  if (visible && profileId && !props.disabled && !isDetachedProfile(profileId)) void visitGroup(profileId);
   if (editing.value && editing.value.profileId !== profileId) void saveTitle();
 }, { immediate: true });
-watch(() => props.profiles.map(item => item.id), ids => {
-  for (const id of Object.keys(groups)) if (!ids.includes(id)) delete groups[id];
+watch(() => props.detachedProfileIds ? [...props.detachedProfileIds] : [], (next, prev) => {
+  const prevSet = new Set(prev || []);
+  const nextSet = new Set(next);
+  for (const id of prevSet) {
+    if (!nextSet.has(id) && groups[id]) {
+      groups[id].loaded = false;
+      groups[id].loadFailed = false;
+      if (props.visible && props.profileId === id && !props.disabled) void visitGroup(id);
+    }
+  }
+  for (const id of nextSet) {
+    if (groups[id]) {
+      groups[id].loaded = false;
+      for (const s of groups[id].sessions) delete freshSessionIds[s.id];
+    }
+  }
 });
+watch(() => group.value?.activeId, activeId => {
+  if (props.detached) emit('snapshotChange', { activeId: activeId || '' });
+});
+watch(() => props.profiles.map(item => item.id), ids => {
+  for (const id of Object.keys(groups)) {
+    if (!ids.includes(id)) {
+      for (const s of groups[id].sessions) delete freshSessionIds[s.id];
+      delete groups[id];
+    }
+  }
+});
+function exportSnapshot(profileId = props.profileId) {
+  return { activeId: groups[profileId]?.activeId || '' };
+}
+async function refreshGroup(profileId = props.profileId) {
+  const target = getGroup(profileId);
+  target.loaded = false;
+  target.loadFailed = false;
+  await visitGroup(profileId);
+}
+async function restoreSnapshot(profileId: string, snapshot: unknown) {
+  const activeId = snapshot && typeof snapshot === 'object' && 'activeId' in snapshot && typeof (snapshot as { activeId?: unknown }).activeId === 'string'
+    ? (snapshot as { activeId: string }).activeId
+    : '';
+  if (activeId) pendingActiveIds[profileId] = activeId;
+  await refreshGroup(profileId);
+}
+defineExpose({ exportSnapshot, restoreSnapshot, refreshGroup });
 </script>
 
 <template>
-  <section ref="workspaceRoot" class="terminal-page" data-testid="terminal-page">
-    <div class="tool-page-toolbar"><button class="button secondary small" data-testid="terminal-back" @click="$emit('back')"><Icon name="back" :size="16" />{{ t('返回工作台') }}</button></div>
+  <section ref="workspaceRoot" class="terminal-page" :class="{ 'detached-mode': detached }" data-testid="terminal-page">
+    <div v-if="!detached" class="tool-page-toolbar"><button class="button secondary small" data-testid="terminal-back" @click="$emit('back')"><Icon name="back" :size="16" />{{ t('返回工作台') }}</button><button v-if="profile && api?.openDetachedWindow" class="button secondary small tool-detach-button" data-testid="terminal-detach" :disabled="disabled" @click="$emit('detach')"><Icon :name="'popout'" :size="15" />{{ t('在独立窗口打开') }}</button></div>
     <div v-if="profile && !connected" class="terminal-connection-note" data-testid="terminal-connection-note" role="status"><Icon name="info" :size="16" /><span>{{ t('服务器尚未连接，已有终端会保留。') }}</span><button v-if="!connectionActive" class="button secondary small" :disabled="disabled" @click="$emit('connect')"><Icon name="link" :size="14" />{{ t('连接设备') }}</button><span v-else>{{ t(props.states[profileId]?.status === 'disconnecting' ? '正在断开连接' : '正在连接') }}</span></div>
     <div v-if="group?.error" class="terminal-error" data-testid="terminal-error" role="alert"><Icon name="alert" :size="16" /><span>{{ message(group.error) }}</span><button v-if="group.loadFailed && available" class="text-button" data-testid="terminal-retry" @click="retryLoad">{{ t('重试') }}</button><button v-else class="icon-button" :aria-label="t('关闭终端提示')" @click="group.error = ''"><Icon name="close" :size="15" /></button></div>
     <div class="terminal-workspace card">
@@ -205,7 +266,7 @@ watch(() => props.profiles.map(item => item.id), ids => {
         <button class="terminal-add" data-testid="terminal-add" :disabled="!canOpen" :aria-label="t(group?.opening ? '正在新建终端' : '新建终端')" :title="t(connected ? '在当前服务器新建终端' : '连接服务器后可新建终端')" @click="createTerminal()"><Icon :name="group?.opening || group?.loading ? 'refresh' : 'plus'" :size="18" :class="{ spinning: group?.opening || group?.loading }" /></button>
       </div>
       <div class="terminal-panels">
-        <TerminalSessionPane v-for="session in allSessions" :id="`terminal-pane-${session.id}`" :key="session.id" v-show="session.profileId === profileId && groups[session.profileId]?.activeId === session.id" :api="api" :session="session" :active="visible && session.profileId === profileId && groups[session.profileId]?.activeId === session.id" :connected="isConnected(session.profileId)" :disabled="disabled || Boolean(closing[session.id])" @session="updateSession" @error="reportError(session.profileId, $event)" />
+        <TerminalSessionPane v-for="session in allSessions" :id="`terminal-pane-${session.id}`" :key="session.id" v-show="session.profileId === profileId && groups[session.profileId]?.activeId === session.id" :api="api" :session="session" :active="visible && session.profileId === profileId && groups[session.profileId]?.activeId === session.id" :connected="isConnected(session.profileId)" :disabled="disabled || Boolean(closing[session.id])" :replay-history="!freshSessionIds[session.id]" @session="updateSession" @error="reportError(session.profileId, $event)" />
         <div v-if="!group?.sessions.length" class="terminal-empty" data-testid="terminal-empty"><Icon name="terminal" :size="37" /><h2>{{ t(!profile ? '先选择一台服务器' : group?.loading || group?.opening ? '正在打开终端' : '还没有打开的终端') }}</h2><button v-if="profile" class="button secondary" :disabled="!canOpen" @click="createTerminal()"><Icon name="plus" :size="16" />{{ t('新建终端') }}</button></div>
       </div>
     </div>

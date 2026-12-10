@@ -43,4 +43,8 @@ export const terminalTranslations: Record<string, string> = {
   '仅支持打开 HTTP/HTTPS 网页链接。': 'Only HTTP/HTTPS web links can be opened.',
   '当前界面无法打开外部链接。': 'This window cannot open external links.',
   '打开链接失败：{error}': 'Could not open link: {error}',
+  '在独立窗口打开': 'Open in separate window',
+  '未找到该服务器配置。': 'Server profile not found.',
+  '正在恢复独立窗口…': 'Restoring separate window…',
+  '独立窗口连接异常': 'Separate window connection error',
 };

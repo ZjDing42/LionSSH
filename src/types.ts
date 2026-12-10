@@ -170,6 +170,7 @@ export interface TerminalRead {
   data: string;
   cursor: number;
   startCursor: number;
+  endCursor?: number;
   session: TerminalSession;
 }
 
@@ -221,6 +222,10 @@ export interface ThemeState { preference: ThemePreference; resolved: 'light' | '
 export type LanguagePreference = 'system' | 'zh' | 'en';
 export interface LanguageState { preference: LanguagePreference; resolved: 'zh' | 'en' }
 export interface ShutdownNotice { phase: 'closing'; message: string }
+export type DetachedKind = 'terminal' | 'files';
+export interface DetachedWindowEntry { profileId: string; kind: DetachedKind; label: string }
+export interface DetachedFlushRequest { token: string }
+export interface DetachedSnapshotEnvelope { revision: number; snapshot: unknown }
 
 export interface UpdateState {
   status: string;
@@ -248,7 +253,19 @@ export interface LionApi {
   setFileDropRegion?(region: import('./file-types').FileDropRegion | null): Promise<void>;
   readonly initialTheme?: ThemeState;
   readonly initialLanguage?: LanguageState;
-  getInitial(): Promise<{ profiles: Profile[]; states: ServerState[]; version: string; theme?: ThemeState; language?: LanguageState; shutdown?: ShutdownNotice | null; pendingHostKeys?: HostKeyRequest[]; update?: UpdateState }>;
+  getInitial(): Promise<{ profiles: Profile[]; states: ServerState[]; version: string; theme?: ThemeState; language?: LanguageState; shutdown?: ShutdownNotice | null; pendingHostKeys?: HostKeyRequest[]; update?: UpdateState; detachedWindows?: DetachedWindowEntry[] }>;
+  listDetachedWindows?(): Promise<DetachedWindowEntry[]>;
+  openDetachedWindow?(kind: DetachedKind, profileId: string, snapshot?: unknown): Promise<DetachedWindowEntry>;
+  reclaimDetachedWindow?(kind: DetachedKind, profileId: string): Promise<DetachedSnapshotEnvelope | null>;
+  peekDetachedSnapshot?(kind: DetachedKind, profileId: string): Promise<DetachedSnapshotEnvelope | null>;
+  commitDetachedSnapshot?(kind: DetachedKind, profileId: string, revision: number): Promise<boolean>;
+  focusMainWindow?(): Promise<void>;
+  saveDetachedSnapshot?(snapshot: unknown): Promise<void>;
+  ackDetachedFlush?(token: string, snapshot?: unknown): Promise<void>;
+  onDetachedWindows?(callback: (entries: DetachedWindowEntry[]) => void): () => void;
+  onDetachedFlush?(callback: (request: DetachedFlushRequest) => void): () => void;
+  onDetachedCloseRequest?(callback: (request: DetachedFlushRequest) => void): () => void;
+  onProfileUpdated?(callback: (profile: Profile) => void): () => void;
   getUpdateState?(): Promise<UpdateState>;
   checkUpdate?(): Promise<UpdateState>;
   installUpdate?(): Promise<void>;

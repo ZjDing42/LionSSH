@@ -131,7 +131,9 @@ async function contrast(page) {
     await page.mouse.move(singleBadge.x + singleBadge.width / 2, singleBadge.y + singleBadge.height / 2);
     assert.equal(await page.locator('.gpu-user-popover').count(), 0, 'single user has no popover');
     for (const theme of ['light', 'dark']) {
+      await page.getByTestId('open-settings').click();
       await page.getByTestId(`theme-${theme}`).click();
+      await page.getByTestId('settings-close').click();
       for (const fallback of [false, true]) {
         await page.evaluate(fallback => { document.documentElement.style.scrollbarGutter = fallback ? 'auto' : ''; window.scrollTo(0, 80); }, fallback);
         const before = await geometry(page);
@@ -183,7 +185,9 @@ async function contrast(page) {
       await waitClosed(page); assert.equal(await page.locator('.gpu-process-particles, .gpu-process-morph').count(), 0);
     }
     await page.setViewportSize({ width: 1000, height: 850 });
+    await page.getByTestId('open-settings').click();
     await page.getByTestId('language-select').selectOption('en');
+    await page.getByTestId('settings-close').click();
     await firstCard.locator('.gpu-user-badge').focus();
     assert.equal(await page.locator('.gpu-user-popover p').textContent(), 'Other users');
     assert(await page.locator('.gpu-user-popover').evaluate(el => { const r = el.getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth; }));

@@ -32,7 +32,7 @@ const output = path.join(root, 'test-output');
       window.mock = { calls, state, hostTrust: [], expire: false, update, setUpdate: patch => { Object.assign(update, patch); onUpdate(clone(update)); }, emit: () => onState(clone(state)), requestHostKey: () => { state.status = 'awaiting-trust'; onState(clone(state)); onHostKey(clone(hostKey)); }, failBackend: () => onBackendError({ message: '本地连接服务已退出，请重新启动应用。' }) };
       const backend = {
         getInitial: async () => {
-          if (window.mock.eventRegistrations.length !== 7) throw Error('Initial snapshot requested before all native listeners were installed');
+          if (window.mock.eventRegistrations.length !== 8) throw Error('Initial snapshot requested before all native listeners were installed');
           const staleSnapshot = clone(state);
           staleSnapshot.storage.homeBytes = 1;
           // A live state received while initial is in flight must beat its snapshot.
@@ -63,12 +63,16 @@ const output = path.join(root, 'test-output');
       // Exercise the production Tauri bridge without starting SSH or a native process.
       const callbacks = new Map();
       const unlisteners = new Map();
-      const eventMethods = { 'lion:state': 'onState', 'lion:theme': 'onTheme', 'lion:language': 'onLanguage', 'lion:host-key': 'onHostKey', 'lion:shutdown': 'onShutdown', 'lion:backend-error': 'onBackendError', 'lion:update': 'onUpdate' };
+      const eventMethods = { 'lion:state': 'onState', 'lion:theme': 'onTheme', 'lion:language': 'onLanguage', 'lion:host-key': 'onHostKey', 'lion:shutdown': 'onShutdown', 'lion:backend-error': 'onBackendError', 'lion:update': 'onUpdate', 'lion:detached-windows': 'onDetachedWindows' };
       let nextId = 1;
       window.mock.eventRegistrations = [];
       window.isTauri = true;
       window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: (_event, id) => { unlisteners.get(id)?.(); unlisteners.delete(id); } };
       window.__TAURI_INTERNALS__ = {
+        metadata: {
+          currentWindow: { label: 'main' },
+          currentWebview: { label: 'main', windowLabel: 'main' },
+        },
         transformCallback: callback => { const id = nextId++; callbacks.set(id, callback); return id; },
         unregisterCallback: id => callbacks.delete(id),
         invoke: async (command, args) => {
@@ -183,7 +187,9 @@ const output = path.join(root, 'test-output');
     await page.evaluate(() => { window.mock.state.status = 'connected'; window.mock.state.slurm.jobs.unshift({ id: '4101', partition: 'gpu', name: '我的训练', user: 'tester', stateCode: 'R', stateLabel: '运行中', stateTone: 'positive', elapsed: '1:20:30', nodes: 1, nodeList: 'gpu01', reasonCode: '', reasonLabel: '' }); window.mock.state.storage.homeBytes = 2 * 1024 ** 3; window.mock.state.storage.tmpBytes = 32 * 1024 ** 2; window.mock.state.storage.totalBytes = 2 * 1024 ** 3 + 32 * 1024 ** 2; window.mock.state.storage.partial = false; window.mock.emit(); });
     assert.equal(await page.getByTestId('job-priority-4101').innerText(), '—', 'unknown priority displays a dash');
     for (const theme of ['light', 'dark']) {
+      await page.getByTestId('open-settings').click();
       await page.getByTestId(`theme-${theme}`).click();
+      await page.getByTestId('settings-close').click();
       await page.waitForFunction(theme => document.documentElement.dataset.theme === theme, theme);
       await page.evaluate(() => window.scrollTo(0, 0));
       await page.screenshot({ path: path.join(output, `desktop-actions-${theme}.png`), animations: 'disabled', fullPage: true });
