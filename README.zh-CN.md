@@ -4,6 +4,8 @@
 
 <p align="center">把 SSH 连接、服务器监测和日常操作，放在一个简洁的桌面工作台里。</p>
 
+<p align="center"><a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0" /></a></p>
+
 ![Lion SSH 工作台](assets/screenshots/workspace-zh.png)
 
 <p align="center">工作台预览 · 演示数据</p>
@@ -113,6 +115,6 @@ npm run dist:win
 
 Windows 编译产物位于 `release/`，包含便携 ZIP 和安装包 EXE；正式编译需配置 [Tauri 更新签名](https://v2.tauri.app/plugin/updater/)。
 
-## 开源许可
+## 许可证
 
-[Apache License 2.0](LICENSE)。第三方依赖保留各自的许可证与版权声明。
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`LicenseRef-MITNC-1.0`）。第三方依赖保留各自的许可证与版权声明。

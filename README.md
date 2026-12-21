@@ -4,6 +4,8 @@
 
 <p align="center">SSH connections, server monitoring, and everyday tasks in one simple desktop workspace.</p>
 
+<p align="center"><a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0" /></a></p>
+
 ![Lion SSH workspace](assets/screenshots/workspace-en.png)
 
 <p align="center">Workspace preview · demo data</p>
@@ -115,4 +117,4 @@ Windows build artifacts are written to `release/` and include a portable ZIP and
 
 ## License
 
-[Apache License 2.0](LICENSE). Third-party dependencies retain their respective licenses and copyright notices.
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`). Third-party dependencies retain their respective licenses and copyright notices.
