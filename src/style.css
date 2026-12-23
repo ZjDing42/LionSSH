@@ -103,6 +103,18 @@ body { margin: 0; min-width: 800px; background: var(--bg-canvas); color: var(--t
   backdrop-filter: blur(22px) saturate(1.18);
   -webkit-backdrop-filter: blur(22px) saturate(1.18);
 }
+:root[data-has-bg='true'] .tasks-sidebar {
+  background: color-mix(in srgb, var(--surface-soft) 72%, transparent);
+}
+:root[data-has-bg='true'] .tm-context {
+  background: var(--glass-modal);
+  border-color: var(--glass-border);
+  backdrop-filter: blur(22px) saturate(1.18);
+  -webkit-backdrop-filter: blur(22px) saturate(1.18);
+}
+:root[data-has-bg='true'] .slurm-res-tile {
+  background: color-mix(in srgb, var(--surface-soft) 68%, transparent);
+}
 :root[data-has-bg='true'] :is(.files-suggestions, .files-context, .gpu-user-popover, .toast:not(.error)) {
   background: var(--glass-popover);
   border-color: var(--glass-border);
@@ -840,6 +852,12 @@ html.reordering-servers * {
 /* Tool Subpages */
 .files-page { display: flex; flex-direction: column; height: calc(100vh - var(--workspace-top) - var(--workspace-bottom)); min-height: 520px; }
 .files-page > :not(.files-workspace) { flex-shrink: 0; }
+.tasks-page { display: flex; flex-direction: column; height: calc(100vh - var(--workspace-top) - var(--workspace-bottom)); min-height: 520px; }
+.tasks-page > :not(.tasks-workspace) { flex-shrink: 0; }
+.tasks-page.detached-mode { height: 100vh; min-height: 0; }
+.tasks-page.detached-mode .tasks-workspace { border-radius: 0; border: 0; box-shadow: none; }
+.tasks-page.detached-mode .terminal-connection-note,
+.tasks-page.detached-mode .terminal-error { margin: 8px 10px 0; }
 .tool-page-toolbar { display: flex; align-items: center; margin-bottom: 12px; gap: 10px; }
 .tool-page-toolbar > span { font-size: 11.5px; color: var(--text-subtle); }
 .tool-detach-button { margin-left: auto; }
@@ -1418,7 +1436,7 @@ html.reordering-servers * {
 .slurm-table-wrap { container-type: inline-size; width: 100%; max-height: 340px; overflow: auto; overscroll-behavior: contain; }
 .slurm-table-wrap:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
 .slurm-table {
-  --slurm-table-min-width: 1220px;
+  --slurm-table-min-width: 1264px;
   --slurm-table-extra-width: max(0px, 100cqw - var(--slurm-table-min-width));
   width: 100%;
   min-width: var(--slurm-table-min-width);
@@ -1440,8 +1458,7 @@ html.reordering-servers * {
 .slurm-col-nodes { width: calc(116px + var(--slurm-table-extra-width) * .16); }
 .slurm-col-reason { width: calc(152px + var(--slurm-table-extra-width) * .22); }
 .slurm-col-priority { width: 80px; }
-.slurm-col-actions { width: 112px; }
-.slurm-card-sized .slurm-table { height: 100%; }
+.slurm-col-actions { width: 156px; }
 .slurm-table th {
   position: sticky;
   top: 0;
@@ -1468,7 +1485,7 @@ html.reordering-servers * {
 .slurm-table tbody tr:last-child td { border-bottom: 0; }
 .slurm-table tbody tr:hover { background: var(--accent-soft); }
 /* Only the decorative blank area grows; real job rows keep their natural size. */
-.slurm-grid-fill { height: 100%; pointer-events: none; }
+.slurm-grid-fill { pointer-events: none; }
 .slurm-table .slurm-grid-fill td { padding: 0; border-bottom: 0; background-color: var(--slurm-sticky-surface); background-image: repeating-linear-gradient(to bottom, var(--line) 0 1px, transparent 1px 61px); }
 .slurm-job-id { font-family: var(--font-mono); color: var(--blue); font-weight: 600; font-variant-numeric: tabular-nums; }
 .slurm-job-id > span, .slurm-job-id > small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1483,9 +1500,11 @@ html.reordering-servers * {
 .slurm-job-reason { font-size: 11.5px; overflow-wrap: anywhere; color: var(--text-subtle); }
 .slurm-priority { text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .slurm-no-action { grid-column: 1 / -1; color: var(--text-subtle); }
-.slurm-row-actions { display: grid; grid-template-columns: repeat(2, 1fr); align-items: center; justify-items: center; gap: 6px; }
-.slurm-log-button { grid-column: 1; }
-.slurm-delete-button { grid-column: 2; }
+.slurm-row-actions { display: grid; grid-template-columns: repeat(3, 1fr); align-items: center; justify-items: center; gap: 4px; }
+.slurm-log-button, .slurm-log-slot { grid-column: 1; }
+.slurm-resource-button, .slurm-resource-slot { grid-column: 2; }
+.slurm-delete-button, .slurm-delete-slot { grid-column: 3; }
+.slurm-action-placeholder { color: var(--text-subtle); }
 .slurm-empty {
   display: flex;
   flex: 1;

@@ -14,7 +14,7 @@ const params = new URLSearchParams(window.location.search);
 const detachedKind = params.get('detached');
 const detachedProfileId = params.get('profileId') || '';
 
-if ((detachedKind === 'terminal' || detachedKind === 'files') && detachedProfileId) {
+if ((detachedKind === 'terminal' || detachedKind === 'files' || detachedKind === 'tasks') && detachedProfileId) {
   createApp(DetachedApp, { kind: detachedKind as DetachedKind, profileId: detachedProfileId }).mount('#app');
 } else {
   createApp(App).mount('#app');

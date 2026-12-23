@@ -34,6 +34,31 @@ SSH 未连接|SSH is not connected
 不支持的应用操作|Unsupported application operation
 不支持的终端操作|Unsupported terminal operation
 不支持的远程操作|Unsupported remote operation
+不支持的任务管理器操作|Unsupported task manager operation
+不支持的独立窗口类型|Unsupported detached window type
+保存独立窗口内容失败，已保留当前窗口|Could not save the detached workspace. The window has been kept open.
+目标文件已变化，请重新确认|The destination file changed. Please confirm again.
+任务管理器尚未就绪，请稍后重试|Task manager is not ready; retry shortly
+任务管理器操作参数格式不正确|Invalid task manager request arguments
+独立任务管理器窗口只能访问所属服务器|A detached task manager window can access only its own server
+不允许在独立任务管理器窗口调用该操作|This operation is not allowed in a detached task manager window
+任务管理器返回了无法识别的数据|Task manager returned unrecognized data
+任务管理器返回的数据不完整|Task manager returned incomplete data
+无法读取当前用户 UID|Cannot read the current user UID
+无法读取进程归属|Cannot read process ownership
+进程信息不完整|Incomplete process information
+进程已经退出，请刷新列表|The process has exited. Refresh the list.
+进程已变化，请重新确认|The process has changed. Please confirm again.
+结束进程确认已过期，请重新确认|Process confirmation expired. Please confirm again.
+结束结果暂时无法确认，请刷新进程列表|Cannot confirm the result. Refresh the process list.
+结束进程方式无效|Invalid process termination mode.
+请关闭已有确认框后重试|Close the existing confirmation dialog and try again.
+无法关闭其他用户的进程|Cannot end another user's process
+不能结束当前 SSH 连接进程|Cannot end the active SSH session process
+进程列表已过期，请先刷新|The process list is stale; refresh it first
+进程编号无效|Invalid process ID
+结束确认凭证|Stop confirmation token
+结束进程方式|Stop mode
 应用正在关闭|The application is closing
 Lion SSH 启动失败|Lion SSH could not start
 主窗口配置缺失|The main window configuration is missing
@@ -269,6 +294,9 @@ nvidia-smi 进程表不完整，无法确认显卡是否空闲|The nvidia-smi pr
 等待许可证|Waiting for licenses
 超过单处理器或单节点内存上限|Memory limit per CPU or node exceeded
 所需节点已停机|Required nodes are down
+所需节点已停机、排空或已被高优先级分区预留|Required nodes are down, drained, or reserved by higher-priority partitions
+违反账户或服务质量策略（提交数、规模或时长受限）|Violates accounting or QoS policy (submit, size, or time limits)
+作业请求的预约无效|The requested reservation is invalid
 作业以非零状态退出|Job exited with a nonzero status
 等待本轮调度评估|Waiting for scheduling evaluation
 作业内存不足|Job ran out of memory
@@ -520,6 +548,7 @@ const templates: [string, string, number[]?][] = [
   ['已清理自己的 /tmp 文件及空目录，共 {0} 项（部分内容未清理）', 'Cleaned {0} of your /tmp files and empty directories (some content remains)'],
   ['已清理自己的 /tmp 文件及空目录，共 {0} 项', 'Cleaned {0} of your /tmp files and empty directories'],
   ['查询失败（退出码 {0}）', 'Query failed (exit code {0})'],
+  ['任务管理器查询失败：{0}', 'Task manager query failed: {0}', [0]],
   ['监听端口 {0} 在当前设备中重复', 'Duplicate bind port {0} on this server'],
   ['{0} 端口必须在 1 到 65535 之间', '{0} port must be between 1 and 65535'],
   ['无法创建数据目录 {0}：{1}', 'Cannot create the data directory {0}: {1}'],
@@ -572,7 +601,7 @@ const quotaResource = '(突发缓存|计费资源|处理器|能耗|通用资源|
 const quotaMaximum = new RegExp(`^${quotaOwner}的(单作业|单节点|单用户)?${quotaResource}(总量|运行中作业累计时长|累计使用时长|请求)(已达上限|超过上限)$`);
 const quotaMinimum = new RegExp(`^${quotaResource}请求未达到${quotaOwner}下限$`);
 const quotaAccount = new RegExp(`^超过服务质量配额的单账户${quotaResource}上限$`);
-const reasonLabels = new Set('受计费策略限制|账户无权使用该分区|关联配额的作业数已达上限|关联配额的资源已达上限|关联配额的时长已达上限|关联配额的单用户运行作业数已达上限|关联配额的单用户提交作业数已达上限|作业资源条件无法满足|尚未到最早启动时间|突发缓存操作失败|突发缓存资源不足|正在准备突发缓存数据|正在清理上次运行|当前无法满足资源条件|无法按截止期限完成|等待依赖作业满足条件|依赖条件无法满足|等待联邦集群同步锁|超过作业无活动时长限制|作业账户无效|服务质量配置无效|作业数组并发任务数已达上限|管理员挂起作业|用户或账户协调员挂起作业|重新排队次数已达上限|作业启动失败|等待许可证|超过单处理器或单节点内存上限|所需节点已停机|作业以非零状态退出|等待本轮调度评估|作业内存不足|违反分区配置限制|分区已停机|分区未启用|不满足分区节点数限制或所需节点不可用|超过分区运行时长上限|等待更高优先级作业|等待可用资源|等待预约资源|指定节点当前不可用|调度器延后即时资源分配|调度系统或基础设施故障|无权使用所选服务质量配置|未满足服务质量使用量阈值|服务质量配额的作业数已达上限|服务质量配额的资源已达上限|服务质量配额的时长已达上限|所选预约已被删除|已用尽运行时长|等待调度器确定原因|正在运行作业启动前脚本|未知原因'.split('|'));
+const reasonLabels = new Set('节点启动失败|受计费策略限制|账户无权使用该分区|关联配额的作业数已达上限|关联配额的资源已达上限|关联配额的时长已达上限|关联配额的单用户运行作业数已达上限|关联配额的单用户提交作业数已达上限|作业资源条件无法满足|尚未到最早启动时间|突发缓存操作失败|突发缓存资源不足|正在准备突发缓存数据|正在清理上次运行|当前无法满足资源条件|无法按截止期限完成|等待依赖作业满足条件|依赖条件无法满足|等待联邦集群同步锁|超过作业无活动时长限制|作业账户无效|服务质量配置无效|作业数组并发任务数已达上限|管理员挂起作业|用户或账户协调员挂起作业|重新排队次数已达上限|作业启动失败|等待许可证|超过单处理器或单节点内存上限|所需节点已停机|所需节点已停机、排空或已被高优先级分区预留|违反账户或服务质量策略（提交数、规模或时长受限）|作业请求的预约无效|作业以非零状态退出|等待本轮调度评估|作业内存不足|违反分区配置限制|分区已停机|分区未启用|不满足分区节点数限制或所需节点不可用|超过分区运行时长上限|等待更高优先级作业|等待可用资源|等待预约资源|指定节点当前不可用|调度器延后即时资源分配|调度系统或基础设施故障|无权使用所选服务质量配置|未满足服务质量使用量阈值|服务质量配额的作业数已达上限|服务质量配额的资源已达上限|服务质量配额的时长已达上限|所选预约已被删除|已用尽运行时长|等待调度器确定原因|正在运行作业启动前脚本|未知原因'.split('|'));
 
 function translateQuota(source: string): string | undefined {
   const maximum = quotaMaximum.exec(source);

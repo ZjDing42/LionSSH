@@ -1691,6 +1691,19 @@ impl Transfers {
             }
         }
     }
+    async fn check_step_paths(source: &Disk, target: &Disk, step: &Step) -> Result<(), String> {
+        if source.stat(&step.source.path).await?.as_ref() != Some(&step.stamp) {
+            return Err("来源文件已变化，无法安全续传；请取消任务并重新传输".into());
+        }
+        let parent = step.target.parent();
+        if target.stat(&parent.path).await?.is_none_or(|s| s.kind != 1) {
+            return Err("目标父目录不存在或被符号链接替换".into());
+        }
+        if target.canonical(&parent.path).await? != parent.path {
+            return Err("目标父目录已被符号链接替换".into());
+        }
+        Ok(())
+    }
     async fn copy_step(
         self: &Arc<Self>,
         service: &Arc<Service>,
@@ -1698,7 +1711,7 @@ impl Transfers {
         step_index: usize,
         plan: &mut Plan,
     ) -> Result<(), String> {
-        let _slot = self.slot(job).await?;
+        let mut _slot = self.slot(job).await?;
         let completed = plan.completed;
         let skipped = plan.skipped;
         let remaining_steps = plan.steps.len().saturating_sub(step_index);
@@ -1706,28 +1719,20 @@ impl Transfers {
         let step = &mut plan.steps[step_index];
         let source = Disk::connect(service, &step.source).await?;
         let target = Disk::connect(service, &step.target).await?;
-        if source.stat(&step.source.path).await?.as_ref() != Some(&step.stamp) {
-            return Err("来源文件已变化，无法安全续传；请取消任务并重新传输".into());
-        }
-        if target
-            .stat(&step.target.parent().path)
-            .await?
-            .is_none_or(|s| s.kind != 1)
-        {
-            return Err("目标父目录不存在或被符号链接替换".into());
-        }
-        if target.canonical(&step.target.parent().path).await? != step.target.parent().path {
-            return Err("目标父目录已被符号链接替换".into());
-        }
+        Self::check_step_paths(&source, &target, step).await?;
         if !step.approved {
             let existing = target.stat(&step.target.path).await?;
             if let Some(existing) = existing.as_ref() {
                 job.runtime.lock().unwrap().state["currentPath"] = json!(step.target.path);
+                // Waiting for a human must not occupy one of the global transfer slots.
+                drop(_slot);
                 let decision = self.conflict(service, job).await?;
                 if decision == "skip" {
                     step.skipped = true;
                     return Ok(());
                 }
+                _slot = self.slot(job).await?;
+                Self::check_step_paths(&source, &target, step).await?;
                 if decision == "keep" {
                     let original = step.target.clone();
                     for index in 1..10000 {
@@ -1767,6 +1772,9 @@ impl Transfers {
                         }
                     }
                 } else {
+                    if target.stat(&step.target.path).await?.as_ref() != Some(existing) {
+                        return Err("目标文件已变化，请重新确认".into());
+                    }
                     if (existing.kind == 1) != (step.stamp.kind == 1) {
                         return Err("不能用文件覆盖文件夹，请选择保留两份".into());
                     }

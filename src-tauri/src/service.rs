@@ -6,6 +6,7 @@ use crate::{
     monitor::Monitor,
     ssh::{self, Connection, HostDecision},
     store::Store,
+    task_manager::TaskManager,
     terminal::TerminalManager,
 };
 use serde_json::{json, Value};
@@ -50,6 +51,9 @@ pub const PUBLIC_METHODS: &[&str] = &[
     "refresh-storage",
     "refresh-codex",
     "install-codex",
+    "task-manager-sample",
+    "task-manager-prepare-stop",
+    "task-manager-stop",
     "terminal-list",
     "terminal-open",
     "terminal-read",
@@ -60,6 +64,7 @@ pub const PUBLIC_METHODS: &[&str] = &[
     "prepare-job-cancel",
     "cancel-job",
     "read-job-log",
+    "read-job-resources",
     "prepare-tmp-cleanup",
     "cleanup-tmp",
     "set-slurm-scope",
@@ -166,6 +171,7 @@ struct Device {
     monitor: Mutex<Option<Arc<Monitor>>>,
     codex: Mutex<Option<Arc<CodexTool>>>,
     codex_generation: Mutex<u64>,
+    task_manager: Mutex<Option<Arc<TaskManager>>>,
     task: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -455,6 +461,7 @@ impl Service {
             monitor: Mutex::new(None),
             codex: Mutex::new(None),
             codex_generation: Mutex::new(0),
+            task_manager: Mutex::new(None),
             task: Mutex::new(None),
         });
         self.devices
@@ -641,6 +648,8 @@ impl Service {
                         self.codex_sink_for(&device, generation),
                         previous,
                     ));
+                    *device.task_manager.lock().unwrap() =
+                        Some(TaskManager::new(connection.clone()));
                     *device.trust.lock().unwrap() = None;
                     self.status(&device.id, "connected", None);
                     self.files.transfers.cleanup_profile(&self, &device.id);
@@ -674,6 +683,9 @@ impl Service {
                     *device.codex_generation.lock().unwrap() += 1;
                     if let Some(codex) = device.codex.lock().unwrap().take() {
                         codex.stop();
+                    }
+                    if let Some(tm) = device.task_manager.lock().unwrap().take() {
+                        tm.stop();
                     }
                     monitor.stop().await;
                     connection.close().await;
@@ -728,6 +740,9 @@ impl Service {
             *device.codex_generation.lock().unwrap() += 1;
             if let Some(codex) = device.codex.lock().unwrap().take() {
                 codex.stop();
+            }
+            if let Some(tm) = device.task_manager.lock().unwrap().take() {
+                tm.stop();
             }
             device.trust.lock().unwrap().take();
             let task = device.task.lock().unwrap().take();
@@ -1374,6 +1389,36 @@ impl Service {
                     codex.install().await
                 };
             }
+            "task-manager-sample" | "task-manager-prepare-stop" | "task-manager-stop" => {
+                let expected = match method {
+                    "task-manager-sample" => 1,
+                    "task-manager-prepare-stop" | "task-manager-stop" => 3,
+                    _ => return Err("不支持的任务管理器操作".into()),
+                };
+                if args.len() != expected {
+                    return Err("任务管理器操作参数格式不正确".into());
+                }
+                let device = self.connected(&id)?;
+                let tm = device
+                    .task_manager
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .ok_or("任务管理器尚未就绪，请稍后重试")?;
+                return match method {
+                    "task-manager-sample" => tm.sample().await,
+                    "task-manager-prepare-stop" => tm.prepare_stop(
+                        argument(&args, 1, "进程编号")?,
+                        string_argument(&args, 2, "进程启动时间")?,
+                    ).await,
+                    "task-manager-stop" => {
+                        let token = string_argument(&args, 1, "结束确认凭证")?;
+                        let mode = string_argument(&args, 2, "结束进程方式")?;
+                        tm.stop_process(token, mode).await
+                    }
+                    _ => Err("不支持的任务管理器操作".into()),
+                };
+            }
             "refresh-gpu"
             | "prepare-gpu-process-stop"
             | "stop-gpu-process"
@@ -1383,6 +1428,7 @@ impl Service {
             | "prepare-job-cancel"
             | "cancel-job"
             | "read-job-log"
+            | "read-job-resources"
             | "prepare-tmp-cleanup"
             | "cleanup-tmp" => {
                 let device = self.connected(&id)?;
@@ -1556,6 +1602,9 @@ impl Service {
             *device.codex_generation.lock().unwrap() += 1;
             if let Some(codex) = device.codex.lock().unwrap().take() {
                 codex.stop();
+            }
+            if let Some(tm) = device.task_manager.lock().unwrap().take() {
+                tm.stop();
             }
             if let Some(task) = device.task.lock().unwrap().take() {
                 task.abort();
@@ -1781,6 +1830,7 @@ mod tests {
             monitor: Mutex::new(None),
             codex: Mutex::new(None),
             codex_generation: Mutex::new(1),
+            task_manager: Mutex::new(None),
             task: Mutex::new(None),
         });
         service

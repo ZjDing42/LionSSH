@@ -15,13 +15,19 @@ use tauri::{AppHandle, Emitter, EventTarget, Manager, WebviewUrl, WebviewWindowB
 use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 
 const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
-const FLUSH_TIMEOUT: Duration = Duration::from_millis(350);
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+const FLUSH_ERROR: &str = "保存独立窗口内容失败，已保留当前窗口";
+
+async fn flush_confirmed(emitted: bool, rx: oneshot::Receiver<bool>, timeout: Duration) -> bool {
+    emitted && matches!(tokio::time::timeout(timeout, rx).await, Ok(Ok(true)))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DetachedKind {
     Terminal,
     Files,
+    Tasks,
 }
 
 impl DetachedKind {
@@ -29,12 +35,14 @@ impl DetachedKind {
         match self {
             Self::Terminal => "terminal",
             Self::Files => "files",
+            Self::Tasks => "tasks",
         }
     }
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
             "terminal" => Ok(Self::Terminal),
             "files" => Ok(Self::Files),
+            "tasks" => Ok(Self::Tasks),
             _ => Err("不支持的独立窗口类型".into()),
         }
     }
@@ -143,6 +151,16 @@ impl DetachedManager {
         Ok(Some(revision))
     }
 
+    pub fn autosave(&self, label: &str, key: &DetachedKey, snapshot: Value) -> Result<(), String> {
+        // Serialize background writes with closing so a late autosave cannot replace the final snapshot.
+        let registrations = self.by_label.lock().unwrap();
+        let closing = self.closing_labels.lock().unwrap();
+        if registrations.get(label) == Some(key) && !closing.contains(label) {
+            self.put_snapshot(key, snapshot)?;
+        }
+        Ok(())
+    }
+
     pub fn peek_snapshot(&self, key: &DetachedKey) -> Option<SnapshotRecord> {
         self.snapshots.lock().unwrap().get(key).cloned()
     }
@@ -181,6 +199,12 @@ impl DetachedManager {
         let Some(entry) = pending else {
             return Err("独立窗口回调凭证无效".into());
         };
+        if key.kind == DetachedKind::Files
+            && !snapshot.as_ref().is_some_and(|s| s["tabs"].is_array())
+        {
+            let _ = entry.tx.send(false);
+            return Err(FLUSH_ERROR.into());
+        }
         if let Some(snapshot) = snapshot {
             match self.put_snapshot(key, snapshot) {
                 Ok(_) => {
@@ -417,7 +441,7 @@ impl DetachedManager {
         let _guard = match state {
             WaitState::Waiting(mut rx) => {
                 let _ = rx.wait_for(|done| *done).await;
-                return Ok(());
+                return if self.lookup(label).is_none() { Ok(()) } else { Err(FLUSH_ERROR.into()) };
             }
             WaitState::Leader(guard) => guard,
         };
@@ -439,17 +463,13 @@ impl DetachedManager {
                     json!({ "token": token }),
                 )
                 .is_ok();
-            let flush_failed = if emitted {
-                matches!(tokio::time::timeout(FLUSH_TIMEOUT, rx).await, Ok(Ok(false)))
-            } else {
-                false
-            };
+            let confirmed = flush_confirmed(emitted, rx, FLUSH_TIMEOUT).await;
             self.pending_flushes.lock().unwrap().remove(&token);
-            if flush_failed {
-                return Err("保存独立窗口内容失败，已保留当前窗口".into());
+            if !confirmed {
+                return Err(FLUSH_ERROR.into());
             }
             file_drop::uninstall_on_ui_thread(&window).await;
-            let _ = window.destroy();
+            window.destroy().map_err(|e| e.to_string())?;
         }
         self.unregister(app, label);
         Ok(())
@@ -603,6 +623,7 @@ pub fn window_title(profile_name: &str, kind: DetachedKind, language: &str) -> S
     let suffix = match kind {
         DetachedKind::Terminal => locale::text(language, "终端", "Terminal"),
         DetachedKind::Files => locale::text(language, "文件管理器", "File manager"),
+        DetachedKind::Tasks => locale::text(language, "任务管理器", "Task manager"),
     };
     format!("{profile_name} - {suffix}")
 }
@@ -722,6 +743,16 @@ pub fn authorize_request(
                 }
             }
             _ => Err("不允许在独立文件窗口调用该操作".into()),
+        },
+        DetachedKind::Tasks => match method {
+            "task-manager-sample" | "task-manager-prepare-stop" | "task-manager-stop" => {
+                if args.first().and_then(Value::as_str) == Some(key.profile_id.as_str()) {
+                    Ok(())
+                } else {
+                    Err("独立任务管理器窗口只能访问所属服务器".into())
+                }
+            }
+            _ => Err("不允许在独立任务管理器窗口调用该操作".into()),
         },
     }
 }
@@ -870,6 +901,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closing_requires_positive_ack_and_valid_file_snapshot() {
+        let (tx, rx) = oneshot::channel();
+        assert!(!flush_confirmed(true, rx, Duration::ZERO).await);
+        drop(tx);
+        let (tx, rx) = oneshot::channel();
+        drop(tx);
+        assert!(!flush_confirmed(true, rx, FLUSH_TIMEOUT).await);
+        let (tx, rx) = oneshot::channel();
+        tx.send(true).unwrap();
+        assert!(!flush_confirmed(false, rx, FLUSH_TIMEOUT).await);
+        let manager = DetachedManager::new();
+        let key = DetachedKey { profile_id: "p1".into(), kind: DetachedKind::Files };
+        for invalid in [None, Some(Value::Null), Some(json!({}))] {
+            let (tx, rx) = oneshot::channel();
+            manager.pending_flushes.lock().unwrap().insert(
+                "tok".into(), PendingFlush { label: "files".into(), tx },
+            );
+            assert!(manager.complete_flush("files", "tok", &key, invalid).is_err());
+            assert!(!flush_confirmed(true, rx, FLUSH_TIMEOUT).await);
+        }
+        assert!(manager.peek_snapshot(&key).is_none());
+    }
+
+    #[tokio::test]
     async fn snapshots_and_flush_tokens_preserve_revisions_and_enforce_label_binding() {
         let manager = DetachedManager::new();
         let key = DetachedKey {
@@ -920,7 +975,7 @@ mod tests {
                 "detached-files-1",
                 "tok-1",
                 &key,
-                Some(json!({"path": "/flushed"})),
+                Some(json!({"path": "/flushed", "tabs": []})),
             )
             .unwrap();
         assert_eq!(rx.await.unwrap(), true);
@@ -955,5 +1010,66 @@ mod tests {
         assert_eq!(encode_query("id with space/1"), "id%20with%20space%2F1");
         assert_eq!(window_title("lion182", DetachedKind::Terminal, "zh"), "lion182 - 终端");
         assert_eq!(window_title("lion182", DetachedKind::Files, "en"), "lion182 - File manager");
+        assert_eq!(window_title("lion182", DetachedKind::Tasks, "zh"), "lion182 - 任务管理器");
+        assert_eq!(window_title("lion182", DetachedKind::Tasks, "en"), "lion182 - Task manager");
+    }
+
+    #[test]
+    fn detached_tasks_window_enforces_owner_profile_and_method_allowlist() {
+        let tasks = DetachedKey {
+            profile_id: "srv-a".into(),
+            kind: DetachedKind::Tasks,
+        };
+        assert!(authorize_request("detached-tasks-1", Some(&tasks), "initial", &[]).is_ok());
+        assert!(authorize_request(
+            "detached-tasks-1",
+            Some(&tasks),
+            "task-manager-sample",
+            &[json!("srv-a")]
+        )
+        .is_ok());
+        assert!(authorize_request(
+            "detached-tasks-1",
+            Some(&tasks),
+            "task-manager-prepare-stop",
+            &[json!("srv-a"), json!(1234), json!("222")]
+        )
+        .is_ok());
+        assert!(authorize_request(
+            "detached-tasks-1",
+            Some(&tasks),
+            "task-manager-stop",
+            &[json!("srv-a"), json!("tok"), json!("terminate")]
+        )
+        .is_ok());
+        assert!(authorize_request(
+            "detached-tasks-1",
+            Some(&tasks),
+            "task-manager-sample",
+            &[json!("srv-b")]
+        )
+        .is_err());
+        assert!(authorize_request(
+            "detached-tasks-1",
+            Some(&tasks),
+            "terminal-open",
+            &[json!("srv-a"), json!(80), json!(24)]
+        )
+        .is_err());
+        assert!(authorize_request(
+            "detached-tasks-1",
+            Some(&tasks),
+            "files",
+            &[json!("list"), json!({"profileId": "srv-a"})]
+        )
+        .is_err());
+        assert!(authorize_request(
+            "detached-tasks-1",
+            Some(&tasks),
+            "delete-profile",
+            &[json!("srv-a")]
+        )
+        .is_err());
+        assert_eq!(DetachedKind::parse("tasks").unwrap(), DetachedKind::Tasks);
     }
 }

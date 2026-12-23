@@ -9,6 +9,7 @@ import AppBackground from './components/AppBackground.vue';
 import { cachedTheme, writeAppearanceCache } from './appearance-bootstrap';
 import { useAppearance } from './useAppearance';
 import SlurmLogDialog from './components/SlurmLogDialog.vue';
+import SlurmResourceDialog from './components/SlurmResourceDialog.vue';
 import { gpuUsers } from './gpu-process';
 import { api as desktopApi } from './api';
 import { applyLanguage, language, message, resolveLanguage, t } from './i18n';
@@ -19,8 +20,10 @@ import type { CodexState, DetachedKind, DetachedSnapshotEnvelope, DetachedWindow
 const api = window.lion ?? desktopApi;
 const TerminalWorkspace = defineAsyncComponent(() => import('./components/TerminalWorkspace.vue'));
 const FileWorkspace = defineAsyncComponent(() => import('./components/FileWorkspace.vue'));
+const TaskManagerWorkspace = defineAsyncComponent(() => import('./components/TaskManagerWorkspace.vue'));
 const filesVisited = ref(false);
 const terminalVisited = ref(false);
+const tasksVisited = ref(false);
 const handoffBusy = ref(false);
 const detachedWindows = ref<DetachedWindowEntry[]>([]);
 const detachedTerminalIds = computed(() =>
@@ -29,8 +32,12 @@ const detachedTerminalIds = computed(() =>
 const detachedFileIds = computed(() =>
     detachedWindows.value.filter(entry => entry.kind === 'files').map(entry => entry.profileId),
 );
+const detachedTaskIds = computed(() =>
+    detachedWindows.value.filter(entry => entry.kind === 'tasks').map(entry => entry.profileId),
+);
 const terminalWorkspaceRef = ref<{ exportSnapshot?: (id?: string) => unknown; restoreSnapshot?: (id: string, snap: unknown) => Promise<void>; refreshGroup?: (id?: string) => Promise<void> } | null>(null);
 const fileWorkspaceRef = ref<{ exportSnapshot?: (id?: string) => unknown; restoreSnapshot?: (id: string, snap: unknown) => void; clearGroupTabs?: (id?: string) => void; settleSaves?: (id?: string) => Promise<void> } | null>(null);
+const taskManagerWorkspaceRef = ref<{ exportSnapshot?: (id?: string) => unknown; restoreSnapshot?: (id: string, snap: unknown) => void } | null>(null);
 const pendingReclaimSnapshots = reactive<Record<string, DetachedSnapshotEnvelope>>({});
 const pendingTerminalRefresh = reactive<Record<string, boolean>>({});
 let reclaimGeneration = 0;
@@ -54,7 +61,7 @@ const { state: appearanceState, imageUrl: backgroundUrl, opacity: backgroundOpac
 const profiles = ref<Profile[]>([]);
 const states = reactive<Record<string, ServerState>>({});
 const selectedId = ref('');
-const page = ref<'workspace' | 'codex' | 'terminal' | 'files'>('workspace');
+const page = ref<'workspace' | 'codex' | 'terminal' | 'files' | 'tasks'>('workspace');
 const codexErrors = reactive<Record<string, string>>({});
 const codexRequestIds: Record<string, number> = {};
 const codexRevisions: Record<string, number> = {};
@@ -85,13 +92,27 @@ function syncSlurmScroll() {
     slurmScrollLeft.value = el.scrollLeft > 1;
     slurmScrollRight.value = maxScroll > 1 && el.scrollLeft < maxScroll - 1;
 }
-watch(slurmTableWrap, (el, _prev, onCleanup) => {
+const slurmFillRow = ref<HTMLTableRowElement | null>(null);
+watch([slurmTableWrap, slurmFillRow], ([el, filler], _prev, onCleanup) => {
     syncSlurmScroll();
     if (!el || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(syncSlurmScroll);
-    observer.observe(el);
     const table = el.querySelector('table');
-    if (table) observer.observe(table);
+    const head = table?.tHead;
+    const body = table?.tBodies[0];
+    // WebKit distributes a percentage table height among real rows. Size only
+    // the decorative row, using the viewport without its horizontal scrollbar.
+    const measure = () => {
+        syncSlurmScroll();
+        if (!filler || !head || !body) return;
+        const used = head.getBoundingClientRect().height + body.getBoundingClientRect().height;
+        const height = Math.max(0, el.clientHeight - used) + 'px';
+        if (filler.style.height !== height) filler.style.height = height;
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    if (head) observer.observe(head);
+    if (body) observer.observe(body);
     onCleanup(() => observer.disconnect());
 }, { flush: 'post' });
 const {
@@ -157,6 +178,8 @@ const jobCancellation = ref<{
 } | null>(null);
 const jobLog = ref<{ profileId: string; jobId: string } | null>(null);
 let jobLogTrigger: HTMLButtonElement | null = null;
+const jobResources = ref<{ profileId: string; job: SlurmJob } | null>(null);
+let jobResourcesTrigger: HTMLButtonElement | null = null;
 const settingsOpen = ref(false);
 let settingsTrigger: HTMLButtonElement | null = null;
 const tmpCleanup = ref<{
@@ -381,9 +404,12 @@ const slurmJobs = computed(() => slurm.value?.scope === slurmScope.value ? slurm
 const slurmLogJobs = computed(() => slurmJobs.value.filter(canReadJobLog));
 watch([selectedId, page, connected, shutdown], ([id, view, isConnected, shuttingDown]) => {
     const target = jobLog.value;
-    if (!target) return;
-    if (id !== target.profileId || view !== 'workspace' || !isConnected || shuttingDown) {
+    if (target && (id !== target.profileId || view !== 'workspace' || !isConnected || shuttingDown)) {
         closeJobLog(false);
+    }
+    const resTarget = jobResources.value;
+    if (resTarget && (id !== resTarget.profileId || view !== 'workspace' || !isConnected || shuttingDown)) {
+        closeJobResources(false);
     }
 });
 const slurmPageCount = computed(() => Math.max(1, Math.ceil(slurmJobs.value.length / slurmPageSize)));
@@ -425,7 +451,7 @@ const confirmationExpired = computed(() => {
 const recentEvents = computed(() => [...(currentState.value?.events || [])]
     .sort((a, b) => timestamp(b.time) - timestamp(a.time)).slice(0, 40));
 const hostRequest = computed(() => hostRequests.value[0]);
-const anyModal = computed(() => Boolean(drawer.value || settingsOpen.value || credentialProfile.value || deleting.value || jobCancellation.value || jobLog.value || tmpCleanup.value || hostRequest.value));
+const anyModal = computed(() => Boolean(drawer.value || settingsOpen.value || credentialProfile.value || deleting.value || jobCancellation.value || jobLog.value || jobResources.value || tmpCleanup.value || hostRequest.value));
 watch(anyModal, open => { if (open) gpuProcessTarget.value = null; });
 function getState(profile: Profile): ServerState {
     return states[profile.id] || {
@@ -483,6 +509,14 @@ async function applyPendingReclaim(kind: DetachedKind, profileId: string) {
         void api?.commitDetachedSnapshot?.(kind, profileId, envelope.revision).catch(() => {});
         return;
     }
+    if (kind === 'tasks') {
+        const ws = taskManagerWorkspaceRef.value;
+        if (!ws?.restoreSnapshot || !envelope) return;
+        delete pendingReclaimSnapshots[key];
+        ws.restoreSnapshot(profileId, envelope.snapshot);
+        void api?.commitDetachedSnapshot?.(kind, profileId, envelope.revision).catch(() => {});
+        return;
+    }
     const ws = terminalWorkspaceRef.value;
     if (!ws) return;
     if (envelope && ws.restoreSnapshot) {
@@ -500,18 +534,25 @@ watch([fileWorkspaceRef, page, selectedId], () => {
 watch([terminalWorkspaceRef, page, selectedId], () => {
     if (page.value === 'terminal' && selectedId.value) void applyPendingReclaim('terminal', selectedId.value);
 }, { flush: 'post' });
+watch([taskManagerWorkspaceRef, page, selectedId], () => {
+    if (page.value === 'tasks' && selectedId.value) void applyPendingReclaim('tasks', selectedId.value);
+}, { flush: 'post' });
 async function reclaimAndShowView(kind: DetachedKind, profileId: string) {
     const generation = ++reclaimGeneration;
     handoffBusy.value = true;
-    const wasDetached = (kind === 'terminal' ? detachedTerminalIds.value : detachedFileIds.value).includes(profileId);
+    const wasDetached = (kind === 'terminal' ? detachedTerminalIds.value : kind === 'files' ? detachedFileIds.value : detachedTaskIds.value).includes(profileId);
     try {
         let envelope: DetachedSnapshotEnvelope | null = null;
         if (api?.reclaimDetachedWindow) {
             try {
                 envelope = await api.reclaimDetachedWindow(kind, profileId);
                 clearDetachedOptimistically(kind, profileId);
-            } catch {
-                envelope = null;
+            } catch (error) {
+                if (!disposed && generation === reclaimGeneration) {
+                    page.value = 'workspace';
+                    notify(() => cleanError(error), true);
+                }
+                return;
             }
         }
         if (envelope) {
@@ -523,9 +564,12 @@ async function reclaimAndShowView(kind: DetachedKind, profileId: string) {
         if (kind === 'terminal') {
             terminalVisited.value = true;
             page.value = 'terminal';
-        } else {
+        } else if (kind === 'files') {
             filesVisited.value = true;
             page.value = 'files';
+        } else {
+            tasksVisited.value = true;
+            page.value = 'tasks';
         }
         window.scrollTo({ top: 0 });
         await nextTick();
@@ -533,6 +577,8 @@ async function reclaimAndShowView(kind: DetachedKind, profileId: string) {
         await applyPendingReclaim(kind, profileId);
         if (kind === 'terminal' && !disposed && generation === reclaimGeneration) {
             void nextTick(() => document.querySelector<HTMLButtonElement>('[data-testid="terminal-back"]')?.focus());
+        } else if (kind === 'tasks' && !disposed && generation === reclaimGeneration) {
+            void nextTick(() => document.querySelector<HTMLButtonElement>('[data-testid="tasks-back"]')?.focus());
         }
     } finally {
         if (generation === reclaimGeneration) {
@@ -561,6 +607,10 @@ function openFiles() {
     if (!selectedId.value) return;
     void reclaimAndShowView('files', selectedId.value);
 }
+function openTasks() {
+    if (!selectedId.value) return;
+    void reclaimAndShowView('tasks', selectedId.value);
+}
 function backFromTerminal() {
     reclaimGeneration += 1;
     handoffBusy.value = false;
@@ -571,6 +621,28 @@ function backFromFiles() {
     reclaimGeneration += 1;
     handoffBusy.value = false;
     page.value = 'workspace';
+}
+function backFromTasks() {
+    reclaimGeneration += 1;
+    handoffBusy.value = false;
+    page.value = 'workspace';
+    void nextTick(() => document.querySelector<HTMLButtonElement>('[data-testid="tool-tasks"]')?.focus());
+}
+async function detachTasks() {
+    const profile = selected.value;
+    if (!profile || !api?.openDetachedWindow || handoffBusy.value) return;
+    handoffBusy.value = true;
+    try {
+        delete pendingReclaimSnapshots[reclaimKey('tasks', profile.id)];
+        const snapshot = taskManagerWorkspaceRef.value?.exportSnapshot?.(profile.id);
+        const entry = await api.openDetachedWindow('tasks', profile.id, snapshot);
+        markDetachedOptimistically(entry);
+        backFromTasks();
+    } catch (error) {
+        notify(() => cleanError(error), true);
+    } finally {
+        handoffBusy.value = false;
+    }
 }
 async function detachTerminal() {
     const profile = selected.value;
@@ -802,6 +874,19 @@ function closeJobLog(restoreFocus = true) {
         if (trigger?.isConnected) trigger.focus({ preventScroll: true });
     });
 }
+function openJobResources(job: SlurmJob, event: MouseEvent) {
+    if (!selected.value || !connected.value || job.cluster) return;
+    jobResourcesTrigger = event.currentTarget as HTMLButtonElement;
+    jobResources.value = { profileId: selected.value.id, job };
+}
+function closeJobResources(restoreFocus = true) {
+    jobResources.value = null;
+    const trigger = jobResourcesTrigger;
+    jobResourcesTrigger = null;
+    if (restoreFocus) void nextTick(() => {
+        if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+    });
+}
 function openSettings(event?: MouseEvent) {
     if (shutdown.value) return;
     settingsTrigger = event?.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null;
@@ -893,7 +978,7 @@ function selectProfile(profile: Profile) {
     pollInterval.value = profile.gpu.intervalSec;
     Object.assign(gpuRules, { idleUtil: profile.gpu.idleUtil, idleMemoryMiB: profile.gpu.idleMemoryMiB, stableSamples: profile.gpu.stableSamples });
     showGpuRules.value = false;
-    if (page.value === 'terminal' || page.value === 'files') {
+    if (page.value === 'terminal' || page.value === 'files' || page.value === 'tasks') {
         void reclaimAndShowView(page.value, profile.id);
     }
 }
@@ -902,7 +987,7 @@ async function focusFirst() {
     const panel = activePanel();
     panel?.querySelector<HTMLInputElement>('input, button')?.focus();
 }
-function activePanel(): HTMLElement | null { return document.querySelector('.host-modal') || document.querySelector('.slurm-log-modal') || document.querySelector('.confirm-modal') || document.querySelector('.credential-modal') || document.querySelector('.settings-modal') || document.querySelector('.drawer'); }
+function activePanel(): HTMLElement | null { return document.querySelector('.host-modal') || document.querySelector('.slurm-log-modal') || document.querySelector('.slurm-resource-modal') || document.querySelector('.confirm-modal') || document.querySelector('.credential-modal') || document.querySelector('.settings-modal') || document.querySelector('.drawer'); }
 function openDevice(profile?: Profile) {
     cancelConnectionTest();
     Object.assign(deviceDraft, clone(profile || freshProfile()), { jumpHosts: clone(profile?.jumpHosts || []) });
@@ -1149,6 +1234,8 @@ function keyHandler(event: KeyboardEvent) {
             return;
         if (jobLog.value)
             closeJobLog();
+        else if (jobResources.value)
+            closeJobResources();
         else if (jobCancellation.value) {
             if (!busy.cancelJob)
                 jobCancellation.value = null;
@@ -1341,6 +1428,7 @@ onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clock
 
       <FileWorkspace v-if="filesVisited" ref="fileWorkspaceRef" v-show="page === 'files'" :visible="page === 'files'" :api="api" :profile-id="selectedId" :profiles="profiles" :states="states" :disabled="Boolean(shutdown) || handoffBusy" :detached-profile-ids="detachedFileIds" @back="backFromFiles" @detach="detachFiles" @connect="selected && requestConnection(selected)" />
       <TerminalWorkspace v-if="terminalVisited" ref="terminalWorkspaceRef" v-show="page === 'terminal'" :visible="page === 'terminal'" :api="api" :profile-id="selectedId" :profiles="profiles" :states="states" :disabled="Boolean(shutdown) || handoffBusy" :detached-profile-ids="detachedTerminalIds" @back="backFromTerminal" @detach="detachTerminal" @connect="selected && requestConnection(selected)" />
+      <TaskManagerWorkspace v-if="tasksVisited" ref="taskManagerWorkspaceRef" v-show="page === 'tasks'" :visible="page === 'tasks'" :api="api" :profile-id="selectedId" :profiles="profiles" :states="states" :disabled="Boolean(shutdown) || handoffBusy" :detached-profile-ids="detachedTaskIds" @back="backFromTasks" @detach="detachTasks" @connect="selected && requestConnection(selected)" />
 
       <section v-if="page === 'codex'" class="codex-page" data-testid="codex-page">
         <div class="tool-page-toolbar"><button class="button secondary small" data-testid="codex-back" @click="backFromCodex"><Icon name="back" :size="16" />{{ t('返回工作台') }}</button></div>
@@ -1433,7 +1521,7 @@ onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clock
                 <col class="slurm-col-priority" />
                 <col class="slurm-col-actions" />
               </colgroup>
-              <thead><tr><th scope="col">{{ t('作业编号') }}</th><th scope="col">{{ t('分区') }}</th><th scope="col">{{ t('作业名称') }}</th><th scope="col">{{ t('用户') }}</th><th scope="col">{{ t('状态') }}</th><th scope="col" class="slurm-elapsed">{{ t('已运行时间') }}</th><th scope="col" class="slurm-gpu-indices">{{ t('GPU 编号') }}</th><th scope="col">{{ t('节点列表') }}</th><th scope="col">{{ t('原因') }}</th><th scope="col" class="slurm-priority">{{ t('权重') }}</th><th scope="col"><div class="slurm-row-actions"><span>{{ t('日志') }}</span><span>{{ t('删除') }}</span></div></th></tr></thead>
+              <thead><tr><th scope="col">{{ t('作业编号') }}</th><th scope="col">{{ t('分区') }}</th><th scope="col">{{ t('作业名称') }}</th><th scope="col">{{ t('用户') }}</th><th scope="col">{{ t('状态') }}</th><th scope="col" class="slurm-elapsed">{{ t('已运行时间') }}</th><th scope="col" class="slurm-gpu-indices">{{ t('GPU 编号') }}</th><th scope="col">{{ t('节点列表') }}</th><th scope="col">{{ t('原因') }}</th><th scope="col" class="slurm-priority">{{ t('权重') }}</th><th scope="col"><div class="slurm-row-actions"><span>{{ t('日志') }}</span><span>{{ t('资源') }}</span><span>{{ t('删除') }}</span></div></th></tr></thead>
               <tbody><tr v-for="job in slurmPageRows" :key="`${job.cluster || ''}:${job.id}:${job.partition}`">
                 <td class="slurm-job-id"><span :title="job.id">{{ job.id }}</span><small v-if="job.cluster" :title="job.cluster">{{ job.cluster }}</small></td>
                 <td><span class="slurm-cell-text" :title="job.partition">{{ job.partition || '—' }}</span></td>
@@ -1448,12 +1536,15 @@ onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clock
                 <td>
                   <div class="slurm-row-actions">
                     <button v-if="canReadJobLog(job)" type="button" class="icon-button slurm-log-button" :data-testid="`job-log-${job.id}`" :title="t('查看作业 {0} 的日志', { '0': job.id })" :aria-label="t('查看作业 {0} 的日志', { '0': job.id })" aria-haspopup="dialog" :disabled="!connected" @click="openJobLog(job, $event)"><Icon name="file-text" :size="17" /></button>
+                    <span v-else class="slurm-action-placeholder slurm-log-slot" aria-hidden="true">—</span>
+                    <button v-if="!job.cluster" type="button" class="icon-button slurm-resource-button" :data-testid="`job-resources-${job.id}`" :title="t('查看作业 {0} 的申请资源', { '0': job.id })" :aria-label="t('查看作业 {0} 的申请资源', { '0': job.id })" aria-haspopup="dialog" :disabled="!connected" @click="openJobResources(job, $event)"><Icon name="chip" :size="16" /></button>
+                    <span v-else class="slurm-action-placeholder slurm-resource-slot" aria-hidden="true">—</span>
                     <button v-if="ownsJob(job)" class="icon-button danger-hover slurm-delete-button" :data-testid="`job-cancel-${job.id}`" :title="t('删除自己的作业 {0}', { '0': job.id })" :aria-label="t('删除自己的作业 {0}', { '0': job.id })" :disabled="!connected || busy[cancellationKey(job)] || busy.cancelJob" @click="requestJobCancellation(job)"><Icon :name="busy[cancellationKey(job)] ? 'refresh' : 'trash'" :size="16" :class="{ spinning: busy[cancellationKey(job)] }" /></button>
-                    <span v-else class="slurm-no-action">—</span>
+                    <span v-else class="slurm-action-placeholder slurm-delete-slot" aria-hidden="true">—</span>
                   </div>
                 </td>
               </tr></tbody>
-              <tfoot v-if="slurmCardHeight !== null" class="slurm-grid-fill" aria-hidden="true"><tr><td v-for="column in 11" :key="column" /></tr></tfoot>
+              <tfoot v-if="slurmCardHeight !== null" class="slurm-grid-fill" aria-hidden="true"><tr ref="slurmFillRow"><td v-for="column in 11" :key="column" /></tr></tfoot>
             </table>
           </div>
           <div v-else class="slurm-empty" data-testid="slurm-empty"><Icon :name="slurm?.error ? 'info' : 'check'" :size="19" /><span>{{ slurm?.error ? t("暂时无法读取作业") : slurmScope === 'mine' ? t("该用户暂无作业") : t("当前暂无可见作业") }}</span></div>
@@ -1466,7 +1557,7 @@ onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clock
           <div v-else class="tunnel-empty"><span class="empty-tunnel-icon"><Icon name="exchange" :size="25" /></span><div><strong>{{ t('为这台设备添加第一条隧道') }}</strong><p>{{ t('正向访问远端服务，或反向连接本机服务。') }}</p></div><button class="text-button" @click="openTunnel()">{{ t('添加隧道') }}<Icon name="arrow" :size="15" /></button></div>
         </section>
 
-        <section class="tools-card card" data-testid="tools-card"><div class="section-heading"><div class="heading-label"><span class="section-icon blue"><Icon name="tools" :size="19" /></span><h2>{{ t('小工具') }}</h2></div><span class="tools-caption">{{ selected.name }}</span></div><div class="tools-grid"><button class="tool-entry" data-testid="tool-codex" @click="openCodex"><span class="tool-entry-icon"><Icon name="chatgpt" :size="26" /></span><span class="tool-entry-text"><strong>{{ t('更新 Codex') }}</strong><small>{{ t('查看版本、安装与更新') }}</small></span><Icon name="chevron" :size="16" /></button><button class="tool-entry" data-testid="tool-terminal" @click="openTerminal"><span class="tool-entry-icon"><Icon name="terminal" :size="26" /></span><span class="tool-entry-text"><strong>{{ t('终端') }}</strong><small>{{ t('连接服务器、保留多个会话') }}</small></span><Icon name="chevron" :size="16" /></button><button class="tool-entry" data-testid="tool-files" @click="openFiles"><span class="tool-entry-icon"><Icon name="folder" :size="26" /></span><span class="tool-entry-text"><strong>{{ t('文件管理器') }}</strong><small>{{ t('浏览、编辑与传输远程文件') }}</small></span><Icon name="chevron" :size="16" /></button></div></section>
+        <section class="tools-card card" data-testid="tools-card"><div class="section-heading"><div class="heading-label"><span class="section-icon blue"><Icon name="tools" :size="19" /></span><h2>{{ t('小工具') }}</h2></div><span class="tools-caption">{{ selected.name }}</span></div><div class="tools-grid"><button class="tool-entry" data-testid="tool-codex" @click="openCodex"><span class="tool-entry-icon"><Icon name="chatgpt" :size="26" /></span><span class="tool-entry-text"><strong>{{ t('更新 Codex') }}</strong><small>{{ t('查看版本、安装与更新') }}</small></span><Icon name="chevron" :size="16" /></button><button class="tool-entry" data-testid="tool-terminal" @click="openTerminal"><span class="tool-entry-icon"><Icon name="terminal" :size="26" /></span><span class="tool-entry-text"><strong>{{ t('终端') }}</strong><small>{{ t('连接服务器、保留多个会话') }}</small></span><Icon name="chevron" :size="16" /></button><button class="tool-entry" data-testid="tool-files" @click="openFiles"><span class="tool-entry-icon"><Icon name="folder" :size="26" /></span><span class="tool-entry-text"><strong>{{ t('文件管理器') }}</strong><small>{{ t('浏览、编辑与传输远程文件') }}</small></span><Icon name="chevron" :size="16" /></button><button class="tool-entry" data-testid="tool-tasks" @click="openTasks"><span class="tool-entry-icon"><Icon name="gauge" :size="26" /></span><span class="tool-entry-text"><strong>{{ t('任务管理器') }}</strong><small>{{ t('查看进程与系统性能') }}</small></span><Icon name="chevron" :size="16" /></button></div></section>
 
         <section class="events-card card"><div class="section-heading"><div class="heading-label"><span class="section-icon gray"><Icon name="activity" :size="19" /></span><h2>{{ t('系统日志') }}</h2><span class="light-tag">{{ selected.name }}</span></div></div><div v-if="recentEvents.length" class="event-list" role="log" :aria-label="t('系统日志')"><div v-for="event in recentEvents" :key="event.id" class="event-line"><time>{{ timeText(event.time) }}</time><span class="event-level" :class="['error', 'warn', 'warning'].includes(event.level) ? event.level === 'error' ? 'negative' : 'pending' : 'positive'"><Icon :name="event.level === 'error' ? 'alert' : ['warn', 'warning'].includes(event.level) ? 'info' : 'check'" :size="13" /></span><span>{{ message(event.message) }}</span></div></div><div v-else class="event-empty"><i class="status-dot neutral" />{{ t('暂无事件，连接设备后将在这里记录状态变化。') }}</div></section>
       </template>
@@ -1481,9 +1572,10 @@ onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clock
     </section></div></Transition>
 
   <SlurmLogDialog v-if="jobLog && api" :api="api" :profile-id="jobLog.profileId" :initial-job-id="jobLog.jobId" :jobs="slurmLogJobs" @close="closeJobLog()" />
+  <SlurmResourceDialog v-if="jobResources && api" :inert="Boolean(hostRequest || shutdown)" :api="api" :profile-id="jobResources.profileId" :job="jobResources.job" @close="closeJobResources()" />
   <SettingsDialog
     v-if="settingsOpen"
-    :inert="Boolean(hostRequest || deleting || jobCancellation || jobLog || tmpCleanup || credentialProfile)"
+    :inert="Boolean(hostRequest || deleting || jobCancellation || jobLog || jobResources || tmpCleanup || credentialProfile)"
     :theme="theme"
     :theme-options="themeOptions"
     :theme-busy="Boolean(busy.theme)"

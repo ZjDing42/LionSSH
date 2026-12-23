@@ -34,6 +34,25 @@ async function fixture(t) {
   return { call, job, done, start, backend, first, remote, other, local };
 }
 
+test('three pending conflicts leave unrelated transfers free to run', { timeout: 60000 }, async t => {
+  const f = await fixture(t);
+  const pending = [];
+  for (const name of ['a', 'b', 'c']) {
+    await fs.writeFile(path.join(f.remote, 'home/tester', name), name);
+    await fs.writeFile(path.join(f.local, name), 'existing');
+    const id = await f.start('alpha', '/home/tester/' + name, null, f.local);
+    await f.job(id, task => task.status === 'conflict');
+    pending.push(id);
+  }
+  await fs.writeFile(path.join(f.other, 'home/tester/free'), 'ready');
+  await f.done(await f.start('beta', '/home/tester/free', null, f.local));
+  assert.equal(await fs.readFile(path.join(f.local, 'free'), 'utf8'), 'ready');
+  for (const id of pending) {
+    await f.call('control', { id, action: 'resolve', decision: 'skip' });
+    await f.done(id);
+  }
+});
+
 test('SFTP browse, completions, UTF text editing, safe save and file mutations reuse SSH', { timeout: 60000 }, async t => {
   const f = await fixture(t); const home = path.join(f.remote, 'home/tester');
   await fs.mkdir(path.join(f.remote, 'data1_hdd')); await fs.mkdir(path.join(f.remote, 'data1_ssd'));

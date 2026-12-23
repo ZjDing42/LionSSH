@@ -656,46 +656,124 @@ fn family_reason(code: &str) -> Option<String> {
         resource_name(&c[1])?
     ))
 }
+fn full_reason_label(phrase: &str) -> Option<&'static str> {
+    let normalized = phrase
+        .replace('_', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    Some(match normalized.as_str() {
+        "nodes required for job are down, drained or reserved for jobs in higher priority partitions" => {
+            "所需节点已停机、排空或已被高优先级分区预留"
+        }
+        "job violates accounting/qos policy (job submit limit, user's size and/or time limits)" => {
+            "违反账户或服务质量策略（提交数、规模或时长受限）"
+        }
+        "reservation for job is invalid" | "requested reservation is invalid" => {
+            "作业请求的预约无效"
+        }
+        "job held by admin" => "管理员挂起作业",
+        "job held by user" => "用户或账户协调员挂起作业",
+        "dependency never satisfied" => "依赖条件无法满足",
+        "bad constraints" => "作业资源条件无法满足",
+        "begin time" => "尚未到最早启动时间",
+        "waiting for scheduling" => "等待调度器确定原因",
+        "partition down" => "分区已停机",
+        "partition inactive" => "分区未启用",
+        "partition time limit" => "超过分区运行时长上限",
+        "partition node limit" => "不满足分区节点数限制或所需节点不可用",
+        "partition config" => "违反分区配置限制",
+        "out of memory" => "作业内存不足",
+        "time limit" => "已用尽运行时长",
+        "non zero exit code" => "作业以非零状态退出",
+        "node fail" => "所需节点已停机",
+        "boot fail" => "节点启动失败",
+        "system failure" => "调度系统或基础设施故障",
+        "job launch failure" => "作业启动失败",
+        _ => return None,
+    })
+}
+
 fn translate_reason(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(label) = full_reason_label(trimmed) {
+        return label.to_owned();
+    }
+    // Replace known comma-containing official Slurm sentences before splitting on ','.
+    let mut prepared = trimmed.to_owned();
+    const KNOWN_COMMA_PHRASES: &[(&str, &str)] = &[
+        (
+            r"(?i)Nodes[_ ]required[_ ]for[_ ]job[_ ]are[_ ]DOWN,[_ ]DRAINED[_ ]or[_ ]reserved[_ ]for[_ ]jobs[_ ]in[_ ]higher[_ ]priority[_ ]partitions",
+            "__LION_REASON_NODES_DOWN_DRAINED_RESERVED__",
+        ),
+        (
+            r"(?i)Job[_ ]violates[_ ]accounting/QOS[_ ]policy[_ ]\(job[_ ]submit[_ ]limit,[_ ]user's[_ ]size[_ ]and/or[_ ]time[_ ]limits\)",
+            "__LION_REASON_POLICY_LIMIT__",
+        ),
+    ];
+    for (pat, sentinel) in KNOWN_COMMA_PHRASES {
+        prepared = re(pat).replace_all(&prepared, *sentinel).into_owned();
+    }
+
     let mut parts = Vec::new();
     let mut start = 0;
     let mut depth = 0u32;
-    for (index, c) in input.char_indices() {
+    for (index, c) in prepared.char_indices() {
         match c {
             '[' | '(' => depth += 1,
             ']' | ')' => depth = depth.saturating_sub(1),
             ',' if depth == 0 => {
-                parts.push(input[start..index].trim());
+                parts.push(prepared[start..index].trim());
                 start = index + 1;
             }
             _ => {}
         }
     }
-    parts.push(input[start..].trim());
-    parts
-        .into_iter()
-        .filter(|v| !v.is_empty())
-        .map(|part| {
-            if let Some(c) = re(r"(?i)^UnavailableNodes\s*:\s*(.*)$").captures(part) {
-                return format!("不可用节点：{}", &c[1]);
+    parts.push(prepared[start..].trim());
+
+    let mut translated = Vec::new();
+    for part in parts.into_iter().filter(|v| !v.is_empty()) {
+        let item = match part {
+            "__LION_REASON_NODES_DOWN_DRAINED_RESERVED__" => {
+                "所需节点已停机、排空或已被高优先级分区预留".to_owned()
             }
-            let (code, detail) = part
-                .split_once(':')
-                .map(|(c, d)| (c.trim(), Some(d.trim())))
-                .unwrap_or((part.trim(), None));
-            let label = reason_label(code)
-                .map(str::to_string)
-                .or_else(|| family_reason(code));
-            match label {
-                Some(label) => format!(
-                    "{label}{}",
-                    detail.map(|d| format!("：{d}")).unwrap_or_default()
-                ),
-                None => "未知原因".into(),
+            "__LION_REASON_POLICY_LIMIT__" => {
+                "违反账户或服务质量策略（提交数、规模或时长受限）".to_owned()
             }
-        })
-        .collect::<Vec<_>>()
-        .join("；")
+            _ => {
+                if let Some(label) = full_reason_label(part) {
+                    label.to_owned()
+                } else if let Some(c) = re(r"(?i)^UnavailableNodes\s*:\s*(.*)$").captures(part) {
+                    format!("不可用节点：{}", &c[1])
+                } else {
+                    let (code, detail) = part
+                        .split_once(':')
+                        .map(|(c, d)| (c.trim(), Some(d.trim())))
+                        .unwrap_or((part.trim(), None));
+                    let label = reason_label(code)
+                        .map(str::to_string)
+                        .or_else(|| family_reason(code));
+                    match label {
+                        Some(label) => format!(
+                            "{label}{}",
+                            detail.map(|d| format!("：{d}")).unwrap_or_default()
+                        ),
+                        None => "未知原因".into(),
+                    }
+                }
+            }
+        };
+        // Collapse consecutive "未知原因" entries so an unknown comma-separated sentence never repeats.
+        if item == "未知原因" && translated.last().is_some_and(|prev: &String| prev == "未知原因") {
+            continue;
+        }
+        translated.push(item);
+    }
+    translated.join("；")
 }
 fn valid_fields(fields: &[String]) -> bool {
     fields.len() == 8
@@ -1116,6 +1194,435 @@ fn job_log_file_id(value: &str) -> bool {
             !part.is_empty() && part.len() <= 20 && part.bytes().all(|byte| byte.is_ascii_digit())
         })
     })
+}
+
+fn tres_value(tres: Option<&str>, key: &str) -> Option<String> {
+    let raw = tres?.trim();
+    if raw.is_empty() || raw == "(null)" || raw == "None" || raw == "N/A" {
+        return None;
+    }
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if let Some((k, v)) = entry.split_once('=') {
+            if k.trim() == key {
+                let v = v.trim();
+                if !v.is_empty() {
+                    return Some(v.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_typed_tres_gpus(tres: Option<&str>) -> Option<(u64, String)> {
+    let raw = tres?.trim();
+    if raw.is_empty() || raw == "(null)" || raw == "None" || raw == "N/A" {
+        return None;
+    }
+    let mut total = 0u64;
+    let mut models = Vec::new();
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if let Some(c) = re(r"(?i)^gres[/:]gpu:([A-Za-z0-9._-]+)=(\d+)$").captures(entry) {
+            let count = c[2].parse::<u64>().unwrap_or(0);
+            if count > 0 {
+                total = total.saturating_add(count);
+                models.push((c[1].to_owned(), count));
+            }
+        }
+    }
+    if models.is_empty() {
+        return None;
+    }
+    let label = models
+        .into_iter()
+        .map(|(m, c)| format!("{m} × {c}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some((total, label))
+}
+
+fn parse_gpu_spec(
+    tres_per_node: Option<&str>,
+    tres_per_job: Option<&str>,
+    tres_per_task: Option<&str>,
+    tres_per_socket: Option<&str>,
+    gres: Option<&str>,
+    req_tres: Option<&str>,
+    alloc_tres: Option<&str>,
+    num_nodes: Option<u64>,
+    num_tasks: Option<u64>,
+) -> (Option<u64>, String) {
+    let extract = |source: Option<&str>, mult: u64| -> Option<(u64, Vec<(String, u64)>)> {
+        let raw = source?.trim();
+        if raw.is_empty() || raw == "(null)" || raw == "None" || raw == "N/A" {
+            return None;
+        }
+        let mut total = 0u64;
+        let mut models = Vec::new();
+        for entry in raw.split(',') {
+            let entry = entry.trim();
+            // Match gres/gpu:rtx_4090:2, gres:gpu:rtx_4090:2, gres/gpu:1, gpu:a100:4(IDX:...), gres/gpu=1
+            if let Some(c) = re(r"(?i)^(?:gres[/:])?gpu(?::([A-Za-z0-9._-]+))?[:=](\d+)(?:\(|$)").captures(entry) {
+                let count = c[2].parse::<u64>().unwrap_or(0);
+                let scaled = count.saturating_mul(mult.max(1));
+                total = total.saturating_add(scaled);
+                if let Some(model) = c.get(1).map(|m| m.as_str()).filter(|m| !m.is_empty()) {
+                    models.push((model.to_owned(), scaled));
+                }
+            }
+        }
+        if total == 0 {
+            return None;
+        }
+        Some((total, models))
+    };
+
+    let nodes = num_nodes.unwrap_or(1).max(1);
+    let tasks = num_tasks.unwrap_or(1).max(1);
+
+    // 1. Prefer typed GPU entries directly from AllocTRES / ReqTRES (exact total counts, no multiplier guessing).
+    let typed_from_tres = extract_typed_tres_gpus(alloc_tres)
+        .or_else(|| extract_typed_tres_gpus(req_tres));
+    let total_from_tres = tres_value(alloc_tres, "gres/gpu")
+        .or_else(|| tres_value(req_tres, "gres/gpu"))
+        .and_then(|v| v.parse::<u64>().ok())
+        .or_else(|| typed_from_tres.as_ref().map(|(t, _)| *t));
+
+    if let Some((typed_total, typed_label)) = typed_from_tres {
+        let count = total_from_tres.unwrap_or(typed_total);
+        return (Some(count), typed_label);
+    }
+
+    // 2. Fall back to TresPer* / Gres for model name, reconciling single-model count with TRES total.
+    let detail = extract(tres_per_node, nodes)
+        .or_else(|| extract(tres_per_job, 1))
+        .or_else(|| extract(tres_per_task, tasks))
+        .or_else(|| extract(tres_per_socket, nodes))
+        .or_else(|| extract(gres, nodes));
+
+    match (total_from_tres, detail) {
+        (Some(total), Some((_, models))) if !models.is_empty() => {
+            let label = if models.len() == 1 {
+                format!("{} × {total}", models[0].0)
+            } else {
+                models
+                    .into_iter()
+                    .map(|(m, c)| format!("{m} × {c}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            (Some(total), label)
+        }
+        (Some(total), _) => (Some(total), total.to_string()),
+        (None, Some((total, models))) => {
+            let label = if !models.is_empty() {
+                models
+                    .into_iter()
+                    .map(|(m, c)| format!("{m} × {c}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                total.to_string()
+            };
+            (Some(total), label)
+        }
+        (None, None) => (Some(0), "0".into()),
+    }
+}
+
+fn parse_job_resources(output: &str, id: &JobId, row: &Value) -> Result<Value, String> {
+    if output.len() > MAX_OUTPUT {
+        return Err("作业详情输出不正确".into());
+    }
+    let starts = re(r"(?m)^\s*JobId=")
+        .find_iter(output)
+        .map(|v| v.start())
+        .collect::<Vec<_>>();
+    if starts.is_empty() {
+        return Err("作业不存在，或服务器没有返回可验证的作业详情".into());
+    }
+    let blocks: Vec<&str> = starts
+        .iter()
+        .enumerate()
+        .map(|(idx, start)| &output[*start..starts.get(idx + 1).copied().unwrap_or(output.len())])
+        .collect();
+
+    let field_in = |block: &str, name: &str| -> Option<String> {
+        let val = re(&format!(r"(?:^|\s){}=([^\s]+)", regex::escape(name)))
+            .captures(block)
+            .map(|c| c[1].trim().to_owned())?;
+        if val.is_empty() || matches!(val.as_str(), "(null)" | "None" | "N/A") {
+            None
+        } else {
+            Some(val)
+        }
+    };
+
+    // Match the exact block for this job / array task / array group.
+    let selected = blocks
+        .iter()
+        .copied()
+        .find(|block| {
+            let b_id = field_in(block, "JobId");
+            let b_arr = field_in(block, "ArrayJobId");
+            let b_task = field_in(block, "ArrayTaskId");
+            let b_het = field_in(block, "HetJobId");
+            let b_off = field_in(block, "HetJobOffset");
+            match id.kind {
+                "array-group" => {
+                    b_arr.as_deref() == Some(id.base.as_str())
+                        && b_task.as_deref().is_some_and(|task| {
+                            let range = task.trim_matches(['[', ']']).split('%').next().unwrap_or("");
+                            id.command_id == format!("{}_[{}]", id.base, range)
+                        })
+                }
+                "array" => {
+                    b_arr.as_deref() == Some(id.base.as_str())
+                        && b_task.as_deref() == id.array_task.as_deref()
+                }
+                "heterogeneous" => {
+                    b_het.as_deref() == Some(id.base.as_str())
+                        && b_off.as_deref() == id.component.as_deref()
+                }
+                _ => b_id.as_deref() == Some(id.base.as_str()),
+            }
+        })
+        .ok_or("作业不存在，或服务器没有返回可验证的作业详情")?;
+
+    let req_tres = field_in(selected, "ReqTRES");
+    let alloc_tres = field_in(selected, "AllocTRES");
+    let tres_per_node = field_in(selected, "TresPerNode");
+    let tres_per_job = field_in(selected, "TresPerJob");
+    let tres_per_task = field_in(selected, "TresPerTask");
+    let tres_per_socket = field_in(selected, "TresPerSocket");
+    let gres = field_in(selected, "Gres");
+
+    let num_nodes = field_in(selected, "NumNodes")
+        .and_then(|v| v.split('-').next().and_then(|n| n.parse::<u64>().ok()))
+        .or_else(|| row["nodes"].as_u64());
+    let num_cpus = tres_value(alloc_tres.as_deref(), "cpu")
+        .or_else(|| tres_value(req_tres.as_deref(), "cpu"))
+        .and_then(|v| v.parse::<u64>().ok())
+        .or_else(|| {
+            field_in(selected, "NumCPUs")
+                .and_then(|v| v.split('-').next().and_then(|n| n.parse::<u64>().ok()))
+        });
+    let num_tasks = field_in(selected, "NumTasks").and_then(|v| v.parse::<u64>().ok());
+    let cpus_per_task = field_in(selected, "CPUs/Task").and_then(|v| v.parse::<u64>().ok());
+    let cpus_per_tres = field_in(selected, "CpusPerTres");
+
+    let (gpu_count, gpu_label) = parse_gpu_spec(
+        tres_per_node.as_deref(),
+        tres_per_job.as_deref(),
+        tres_per_task.as_deref(),
+        tres_per_socket.as_deref(),
+        gres.as_deref(),
+        req_tres.as_deref(),
+        alloc_tres.as_deref(),
+        num_nodes,
+        num_tasks,
+    );
+
+    let min_mem_node = field_in(selected, "MinMemoryNode");
+    let min_mem_cpu = field_in(selected, "MinMemoryCPU");
+    let min_mem_tres = field_in(selected, "MinMemoryTRES");
+    let mem_per_tres = field_in(selected, "MemPerTres");
+    let mem_total = tres_value(alloc_tres.as_deref(), "mem")
+        .or_else(|| tres_value(req_tres.as_deref(), "mem"))
+        .or_else(|| {
+            // Only scale a per-node minimum for a known, fixed node count.
+            let nodes = match field_in(selected, "NumNodes") {
+                Some(n) => n.parse::<u64>().ok()?,
+                None => num_nodes?,
+            };
+            let parts = re(r"^([1-9][0-9]*)([KMGTPkmgtp]?)$").captures(min_mem_node.as_deref()?)?;
+            let total = parts[1].parse::<u64>().ok()?.checked_mul(nodes)?;
+            (total > 0).then(|| format!("{total}{}", &parts[2]))
+        });
+
+    let partition = field_in(selected, "Partition")
+        .unwrap_or_else(|| row["partition"].as_str().unwrap_or("").to_owned());
+    let time_limit = field_in(selected, "TimeLimit");
+    let account = field_in(selected, "Account");
+    let qos = field_in(selected, "QOS");
+    let submit_time = field_in(selected, "SubmitTime");
+    let node_list = field_in(selected, "NodeList")
+        .unwrap_or_else(|| row["nodeList"].as_str().unwrap_or("").to_owned());
+    let gpu_indices = row.get("gpuIndices").cloned().unwrap_or(Value::Null);
+
+    Ok(json!({
+        "jobId": row["id"],
+        "name": row["name"],
+        "user": row["user"],
+        "partition": partition,
+        "stateCode": row["stateCode"],
+        "stateLabel": row["stateLabel"],
+        "stateTone": row["stateTone"],
+        "nodeList": node_list,
+        "nodes": num_nodes,
+        "gpu": {
+            "count": gpu_count,
+            "label": gpu_label,
+            "indices": gpu_indices,
+        },
+        "cpu": {
+            "count": num_cpus,
+            "numTasks": num_tasks,
+            "cpusPerTask": cpus_per_task,
+            "cpusPerTres": cpus_per_tres,
+        },
+        "memory": {
+            "total": mem_total,
+            "minPerNode": min_mem_node,
+            "minPerTres": min_mem_tres,
+            "minPerCpu": min_mem_cpu,
+            "perTres": mem_per_tres,
+        },
+        "timeLimit": time_limit,
+        "account": account,
+        "qos": qos,
+        "reqTres": req_tres,
+        "allocTres": alloc_tres,
+        "tresPerNode": tres_per_node,
+        "submitTime": submit_time,
+    }))
+}
+
+#[cfg(test)]
+mod slurm_extra_tests {
+    use super::*;
+
+    #[test]
+    fn slurm_reason_translates_nodes_down_drained_sentence_without_duplicating_unknown() {
+        assert_eq!(
+            translate_reason(
+                "Nodes required for job are DOWN, DRAINED or reserved for jobs in higher priority partitions"
+            ),
+            "所需节点已停机、排空或已被高优先级分区预留"
+        );
+        assert_eq!(
+            translate_reason(
+                "Nodes_required_for_job_are_DOWN,_DRAINED_or_reserved_for_jobs_in_higher_priority_partitions"
+            ),
+            "所需节点已停机、排空或已被高优先级分区预留"
+        );
+        assert_eq!(
+            translate_reason(
+                "Nodes required for job are DOWN, DRAINED or reserved for jobs in higher priority partitions,UnavailableNodes:node01"
+            ),
+            "所需节点已停机、排空或已被高优先级分区预留；不可用节点：node01"
+        );
+        assert_eq!(
+            translate_reason("Some unknown reason, second part"),
+            "未知原因"
+        );
+    }
+
+    #[test]
+    fn resource_groups_require_exact_ranges_and_scale_only_per_node_memory() {
+        let output = "JobId=42 ArrayJobId=42 ArrayTaskId=0-2 NumNodes=1 MinMemoryNode=1G\nJobId=43 ArrayJobId=42 ArrayTaskId=3-6%2 NumNodes=4 MinMemoryNode=32G";
+        let row = json!({});
+        let id = validate_job_id("42_[3-6%2]").unwrap();
+        let data = parse_job_resources(output, &id, &row).unwrap();
+        assert_eq!(data["memory"]["total"], "128G");
+        assert_eq!(data["memory"]["minPerNode"], "32G");
+        assert!(parse_job_resources(output, &validate_job_id("42_[7-8]").unwrap(), &row).is_err());
+        for field in ["NumNodes=2-4 MinMemoryNode=32G", "MinMemoryTRES=32G", "MinMemoryCPU=2G"] {
+            let data = parse_job_resources(&format!("JobId=42 {field}"), &validate_job_id("42").unwrap(), &row).unwrap();
+            assert!(data["memory"]["total"].is_null());
+        }
+    }
+
+    #[test]
+    fn parse_job_resources_handles_pd_running_and_typed_array_gpu_jobs() {
+        let scontrol_pd = r#"JobId=7974 JobName=qW3-8
+   UserId=yangxuan(1017) GroupId=yangxuan(1017)
+   Priority=1597 Account=lab QOS=idle
+   JobState=PENDING Reason=Resources Dependency=(null)
+   TimeLimit=12:00:00 SubmitTime=2026-12-23T12:00:00
+   Partition=idle NodeList=
+   NumNodes=1 NumCPUs=8 NumTasks=1 CPUs/Task=8
+   ReqTRES=cpu=8,mem=64G,node=1,billing=1,gres/gpu=1
+   AllocTRES=(null)
+   MinMemoryTRES=32G
+   TresPerNode=gres/gpu:1
+   CpusPerTres=gpu:8
+   MemPerTres=gpu:32768
+"#;
+        let row = json!({"id":"7974","name":"qW3-8","user":"yangxuan","partition":"idle","stateCode":"PD","stateLabel":"排队等待","stateTone":"pending","nodes":1,"nodeList":""});
+        let id = validate_job_id("7974").unwrap();
+        let res = parse_job_resources(scontrol_pd, &id, &row).unwrap();
+        assert_eq!(res["gpu"]["count"], 1);
+        assert_eq!(res["gpu"]["label"], "1");
+        assert_eq!(res["cpu"]["count"], 8);
+        assert_eq!(res["cpu"]["cpusPerTask"], 8);
+        assert_eq!(res["memory"]["total"], "64G");
+        assert!(res["memory"]["minPerNode"].is_null());
+        assert_eq!(res["memory"]["minPerTres"], "32G");
+        assert_eq!(res["timeLimit"], "12:00:00");
+        assert_eq!(res["account"], "lab");
+        assert_eq!(res["qos"], "idle");
+
+        let scontrol_arr = r#"JobId=7965 ArrayJobId=7965 ArrayTaskId=0-3%4 JobName=Evo914
+   UserId=chenglc(1005) GroupId=chenglc(1005)
+   Account=lab QOS=normal
+   JobState=PENDING TimeLimit=1-00:00:00
+   Partition=normal NodeList=
+   NumNodes=1 NumCPUs=8 NumTasks=1 CPUs/Task=8
+   ReqTRES=cpu=8,mem=64G,node=1,gres/gpu=1
+   AllocTRES=(null)
+   TresPerNode=gres/gpu:rtx_4090:1
+"#;
+        let arr_row = json!({"id":"7965_[0-3%4]","name":"Evo914","user":"chenglc","partition":"normal","stateCode":"PD","stateLabel":"排队等待","stateTone":"pending","nodes":1,"nodeList":""});
+        let arr_id = validate_job_id("7965_[0-3%4]").unwrap();
+        let arr_res = parse_job_resources(scontrol_arr, &arr_id, &arr_row).unwrap();
+        assert_eq!(arr_res["gpu"]["count"], 1);
+        assert_eq!(arr_res["gpu"]["label"], "rtx_4090 × 1");
+        assert_eq!(arr_res["cpu"]["count"], 8);
+        assert_eq!(arr_res["memory"]["total"], "64G");
+
+        // Slurm 22.05+ colon syntax (gres:gpu:...) and typed AllocTRES/ReqTRES + count reconciliation
+        let (cnt1, lbl1) = parse_gpu_spec(
+            Some("gres:gpu:rtx_4090:2"),
+            None,
+            None,
+            None,
+            None,
+            Some("cpu=16,mem=64G,gres/gpu=2"),
+            None,
+            Some(1),
+            Some(1),
+        );
+        assert_eq!((cnt1, lbl1.as_str()), (Some(2), "rtx_4090 × 2"));
+
+        let (cnt2, lbl2) = parse_gpu_spec(
+            None,
+            None,
+            Some("gres/gpu:a100:1"),
+            None,
+            None,
+            Some("cpu=32,mem=128G,gres/gpu=4"),
+            Some("cpu=32,mem=128G,gres/gpu=4,gres/gpu:a100=4"),
+            Some(1),
+            None,
+        );
+        assert_eq!((cnt2, lbl2.as_str()), (Some(4), "a100 × 4"));
+
+        let (cnt3, lbl3) = parse_gpu_spec(
+            None,
+            None,
+            Some("gres/gpu:a100:1"),
+            None,
+            None,
+            Some("cpu=32,mem=128G,gres/gpu=4"),
+            None,
+            Some(1),
+            None,
+        );
+        assert_eq!((cnt3, lbl3.as_str()), (Some(4), "a100 × 4"));
+    }
 }
 
 fn job_log_response(output: &str, shared: bool) -> Result<Value, String> {
@@ -2032,6 +2539,7 @@ impl Monitor {
             "prepare-gpu-process-stop" | "stop-gpu-process" => self.gpu_process_action(method, args).await,
             "prepare-job-cancel" | "cancel-job" => self.job_action(method, args).await,
             "read-job-log" => self.read_job_log(args).await,
+            "read-job-resources" => self.read_job_resources(args).await,
             "prepare-tmp-cleanup" | "cleanup-tmp" => self.storage_action(method, args).await,
             _ => Err("不支持的远程操作".into()),
         }
@@ -2074,6 +2582,21 @@ impl Monitor {
         tokens.insert(token.clone(), StopTicket { pid, uid:live["uid"].as_u64().unwrap() as u32,
             started:live["startTicks"].as_str().unwrap_or("").parse().map_err(|_| "进程已变化，请重新确认")?, expires });
         Ok(json!({"token":token,"expiresAt":expires,"pid":pid,"username":live["username"],"name":process["name"]}))
+    }
+    async fn read_job_resources(&self, args: &[Value]) -> Result<Value, String> {
+        let job_id = args
+            .first()
+            .and_then(Value::as_str)
+            .ok_or("作业 ID 格式不正确")?;
+        let id = validate_job_id(job_id)?;
+        let epoch = self.slurm_epoch.load(Ordering::SeqCst);
+        let row = self.check_job(job_id, epoch).await?;
+        let output = self
+            .exec(&id.info_command(), false)
+            .await
+            .map_err(|error| error.message)?;
+        self.check_job(job_id, epoch).await?;
+        parse_job_resources(&output, &id, &row)
     }
     async fn read_job_log(&self, args: &[Value]) -> Result<Value, String> {
         let job_id = args

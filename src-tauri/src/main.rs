@@ -15,6 +15,7 @@ mod native_payload;
 mod service;
 mod ssh;
 mod store;
+mod task_manager;
 mod terminal;
 mod transfers;
 mod updater;
@@ -359,7 +360,7 @@ async fn lion_request(
         if args.len() != 1 {
             return Err("独立窗口状态参数无效".into());
         }
-        detached.put_snapshot(&key, args[0].clone())?;
+        detached.autosave(window.label(), &key, args[0].clone())?;
         return Ok(Value::Null);
     }
     if method == "detached-flush-done" {

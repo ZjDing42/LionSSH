@@ -209,6 +209,7 @@ async function load(path: string, navigate = false, id = props.profileId) {
   current.loading.push(path);
   try {
     const result = await request<FileListing>('list', { profileId: id, path });
+    if (navigation !== current.navigation) return;
     current.tree[result.path] = result.entries;
     if (result.path !== path) current.tree[path] = result.entries;
     if (navigate && navigation === current.navigation) {
@@ -265,6 +266,15 @@ async function reloadPendingFiles(profileId: string) {
     }
   }));
 }
+watch(() => Object.keys(groups).filter(id => props.states[id]?.status !== 'connected'), ids => {
+  for (const id of ids) {
+    const current = groups[id];
+    if (!current || (!current.treeLoaded && !current.loading.length)) continue;
+    current.navigation++;
+    current.loading = [];
+    current.treeLoaded = false;
+  }
+}, { flush: 'sync' });
 async function initialize() {
   if (!props.visible || !props.profileId || !connected.value || group.value.treeLoaded) return;
   if (!props.detached && props.detachedProfileIds?.includes(props.profileId)) return;
@@ -419,6 +429,7 @@ async function settleSaves(profileId = props.profileId) {
   while (current.tabs.some(tab => tab.saving) && Date.now() < deadline) {
     await new Promise(resolve => setTimeout(resolve, 25));
   }
+  if (current.tabs.some(tab => tab.saving)) throw new Error(t('文件仍在保存，请稍后重试'));
 }
 function clearGroupTabs(profileId = props.profileId) {
   const current = groups[profileId];
@@ -494,11 +505,14 @@ async function toggle(entry: FileEntry) {
 }
 async function open(entry: FileEntry, id = props.profileId) {
   const current = getGroup(id);
-  current.active = entry.path;
-  if (current.tabs.some(tab => tab.path === entry.path)) return;
+  if (current.tabs.some(tab => tab.path === entry.path)) {
+    current.active = entry.path;
+    return;
+  }
   if (current.tabs.length >= 32) { current.error = t('请先关闭一些文件标签（最多 32 个）'); return; }
   const tab: Tab = reactive({ path: entry.path, name: entry.name, kind: 'text', size: entry.size || 0, text: '', saved: '', loading: true, saving: false, error: '', zoom: 1 });
   current.tabs.push(tab);
+  current.active = entry.path;
   try { const content = await request<FileContent>('read', { profileId: id, path: entry.path }); Object.assign(tab, content, { text: content.text || '', saved: content.text || '' }); }
   catch (error) { tab.error = errorText(error); }
   finally { tab.loading = false; }
@@ -841,7 +855,7 @@ onBeforeUnmount(() => { unmounted = true; clearTimeout(snapshotTimer); clearTime
       <main class="files-content">
         <div class="files-tabs" role="tablist" :aria-label="t('打开的文件')"><div v-for="tab in group.tabs" :key="tab.path" class="files-tab" :class="{ active: group.active === tab.path }" role="tab" :aria-selected="group.active === tab.path" :title="tab.path" tabindex="0" @click="group.active = tab.path" @keydown.enter="group.active = tab.path"><FileIcon :name="tab.name" :size="14" /><span>{{ tab.name }}</span><span v-if="tab.text !== tab.saved" class="files-dirty" :title="t('未保存')">●</span><button class="icon-button" :title="t('关闭文件')" :disabled="tab.saving" @click.stop="close(tab)"><Icon name="close" :size="13" /></button></div></div>
         <div v-if="active" class="files-content-toolbar"><span :title="active.path">{{ active.path }}</span><template v-if="active.kind === 'image'"><button class="icon-button" :title="t('缩小')" @click="active.zoom = Math.max(.1, active.zoom - .25)">−</button><button class="files-zoom" :title="t('恢复缩放')" @click="active.zoom = 1">{{ Math.round(active.zoom * 100) }}%</button><button class="icon-button" :title="t('放大')" @click="active.zoom = Math.min(5, active.zoom + .25)">+</button></template><button v-else class="icon-button" :title="t('保存（Ctrl+S）')" :disabled="!connected || active.loading || active.saving || active.text === active.saved" @click="save(active)"><Icon name="save" :size="16" /></button></div>
-        <div class="files-panes"><template v-for="tab in group.tabs" :key="tab.path"><div v-show="group.active === tab.path" class="files-pane" role="tabpanel"><div v-if="tab.loading" class="files-empty">{{ t('正在打开文件…') }}</div><template v-else><div v-if="tab.error" class="files-notice error" role="alert">{{ tab.error }}</div><div v-if="tab.kind === 'image'" class="files-image" @wheel="zoomImage(tab, $event)"><img :src="tab.data" :alt="tab.name" :style="{ width: `${tab.zoom * 100}%`, maxWidth: `${tab.zoom * 100}%` }" draggable="false" /></div><FileEditor v-else-if="tab.revision" v-model="tab.text" :path="tab.path" :active="visible && group.active === tab.path" :disabled="!connected || tab.saving" @save="save(tab)" @error="tab.error = $event" /></template></div></template><div v-if="!group.tabs.length" class="files-empty"><Icon name="folder" :size="48" /><strong>{{ t('选择文件开始浏览') }}</strong><span>{{ t('文本可编辑 · 图片可预览') }}</span></div></div>
+        <div class="files-panes"><template v-for="tab in group.tabs" :key="JSON.stringify([profileId, tab.path])"><div v-show="group.active === tab.path" class="files-pane" role="tabpanel"><div v-if="tab.loading" class="files-empty">{{ t('正在打开文件…') }}</div><template v-else><div v-if="tab.error" class="files-notice error" role="alert">{{ tab.error }}</div><div v-if="tab.kind === 'image'" class="files-image" @wheel="zoomImage(tab, $event)"><img :src="tab.data" :alt="tab.name" :style="{ width: `${tab.zoom * 100}%`, maxWidth: `${tab.zoom * 100}%` }" draggable="false" /></div><FileEditor v-else-if="tab.revision" v-model="tab.text" :path="tab.path" :active="visible && group.active === tab.path" :disabled="!connected || tab.saving" @save="save(tab)" @error="tab.error = $event" /></template></div></template><div v-if="!group.tabs.length" class="files-empty"><Icon name="folder" :size="48" /><strong>{{ t('选择文件开始浏览') }}</strong><span>{{ t('文本可编辑 · 图片可预览') }}</span></div></div>
         <footer class="files-status"><span>{{ active?.kind === 'image' ? t('图片预览') : active?.encoding?.toUpperCase() || 'SFTP' }}</span><span v-if="active?.text !== active?.saved">{{ t('未保存') }}</span><span class="files-status-end">{{ profile?.name }}</span></footer>
       </main>
       <FileTransfers :tasks="visibleTasks" :profile-id="profileId" :profiles="profiles" :api="api" @error="(value, id) => { getGroup(id || props.profileId).error = value; }" />

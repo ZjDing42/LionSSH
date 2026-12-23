@@ -68,7 +68,7 @@ const root = path.resolve(__dirname, '..');
       cursor = backend.messages.length;
     }, 40);
     await page.goto('https://lion-files.test');
-    assert.deepEqual(await page.locator('.tools-grid .tool-entry').evaluateAll(es => es.map(e => e.dataset.testid)), ['tool-codex', 'tool-terminal', 'tool-files']);
+    assert.deepEqual(await page.locator('.tools-grid .tool-entry').evaluateAll(es => es.map(e => e.dataset.testid)), ['tool-codex', 'tool-terminal', 'tool-files', 'tool-tasks']);
     await page.getByTestId('tool-files').click();
     await page.waitForFunction(() => document.querySelector('[data-testid="files-path"]')?.value === '/home/tester');
     await page.getByTestId('files-path').fill('/data1');
@@ -395,6 +395,43 @@ const root = path.resolve(__dirname, '..');
     await page.keyboard.press('Escape');
     await page.evaluate(() => window.lion.setLanguage('zh'));
     await page.waitForFunction(() => document.querySelector('[data-testid="files-refresh"]')?.getAttribute('aria-label') === '刷新');
+    // Both profiles point at the loopback fixture. Unsaved edits must stay profile-local.
+    const switchServer = async name => {
+      await page.locator('.server-item').filter({ hasText: name }).click();
+      await page.waitForFunction(name => document.querySelector('.files-status-end')?.textContent.includes(name), name);
+    };
+    await fileRow('config.json').click();
+    await editor.focus();
+    await page.keyboard.press('Control+End');
+    await page.keyboard.type('alpha-only-edit');
+    await switchServer('计算服务器');
+    await fileRow('config.json').click();
+    await editor.focus();
+    await page.keyboard.press('Control+End');
+    await page.keyboard.type('beta-only-edit');
+    await switchServer('研究服务器');
+    await page.waitForFunction(() => document.querySelector('.files-pane:not([style*="display: none"]) .cm-content')?.textContent.includes('alpha-only-edit'));
+    await editor.focus();
+    await page.keyboard.press('Control+z');
+    assert.ok((await editor.innerText()).includes('alpha-only-edit'));
+    assert.ok(!(await editor.innerText()).includes('beta-only-edit'));
+
+    const state = (await backend.invoke('initial')).states.find(s => s.profileId === 'alpha');
+    await page.evaluate(s => window.fileFixture.emit('state', { ...s, status: 'disconnected' }), state);
+    await external('reconnected.txt');
+    await page.evaluate(s => window.fileFixture.emit('state', s), state);
+    await fileRow('reconnected.txt').waitFor({ timeout: 6000 });
+    assert.ok((await editor.innerText()).includes('alpha-only-edit'));
+
+    const remaining = 32 - await page.locator('.files-tab').count();
+    for (let i = 0; i <= remaining; i++) await external('limit-' + i + '.txt');
+    await page.getByTestId('files-refresh').click();
+    for (let i = 0; i < remaining; i++) await fileRow('limit-' + i + '.txt').click();
+    const activeTitle = await page.locator('.files-tab.active').getAttribute('title');
+    await fileRow('limit-' + remaining + '.txt').click();
+    assert.equal(await page.locator('.files-tab').count(), 32);
+    assert.equal(await page.locator('.files-tab.active').getAttribute('title'), activeTitle);
+    await editor.waitFor();
     assert.deepEqual(errors, []);
     console.log('File manager UI passed: root/expanded tree refresh via button/menu/F5, external changes, collapsed branch reopening, unsaved edits and selection retained, editor/tabs, folder enter arrow, uploads, native drag cycles, moves and delete.');
   } finally {

@@ -12,6 +12,7 @@ const props = defineProps<{ kind: DetachedKind; profileId: string }>();
 const api = window.lion ?? desktopApi;
 const TerminalWorkspace = defineAsyncComponent(() => import('./components/TerminalWorkspace.vue'));
 const FileWorkspace = defineAsyncComponent(() => import('./components/FileWorkspace.vue'));
+const TaskManagerWorkspace = defineAsyncComponent(() => import('./components/TaskManagerWorkspace.vue'));
 
 const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
 const theme = ref<ThemeState>(api?.initialTheme || cachedTheme());
@@ -26,6 +27,7 @@ const shutdown = ref<ShutdownNotice | null>(null);
 const loading = ref(true);
 const startupError = ref('');
 const connectNotice = ref('');
+const flushing = ref(false);
 const workspaceRef = ref<{
   exportSnapshot?: (id?: string) => unknown;
   restoreSnapshot?: (id: string, snap: unknown) => unknown;
@@ -57,7 +59,7 @@ function receiveLanguage(next: LanguageState) {
 }
 function syncTitle() {
   const name = profile.value?.name || props.profileId;
-  const suffix = props.kind === 'terminal' ? t('终端') : t('文件管理器');
+  const suffix = props.kind === 'terminal' ? t('终端') : props.kind === 'files' ? t('文件管理器') : t('任务管理器');
   document.title = name ? `${name} - ${suffix}` : 'Lion SSH';
 }
 function systemThemeChanged(event: MediaQueryListEvent) {
@@ -87,21 +89,23 @@ function handleSnapshotChange(snapshot: unknown) {
   void api.saveDetachedSnapshot(snapshot).catch(() => {});
 }
 async function handleFlush(token: string) {
+  flushing.value = true;
   let snapshot: unknown;
   try {
-    if (workspaceRef.value?.settleSaves) {
-      await Promise.race([
-        workspaceRef.value.settleSaves(props.profileId),
-        new Promise<void>(resolve => setTimeout(resolve, 200)),
-      ]);
-    }
+    await workspaceRef.value?.settleSaves?.(props.profileId);
     if (workspaceRef.value?.exportSnapshot && (snapshotApplied || !pendingEnvelope)) {
       snapshot = workspaceRef.value.exportSnapshot(props.profileId);
     }
-  } catch {
-    snapshot = undefined;
+  } catch (error) {
+    connectNotice.value = cleanError(error);
   }
-  await api?.ackDetachedFlush?.(token, snapshot).catch(() => {});
+  try {
+    await api?.ackDetachedFlush?.(token, snapshot);
+  } catch (error) {
+    connectNotice.value = cleanError(error);
+  } finally {
+    flushing.value = false;
+  }
 }
 async function initialize() {
   loading.value = true;
@@ -201,7 +205,7 @@ onUnmounted(() => {
   <AppBackground :url="backgroundUrl" />
   <main v-if="loading" class="startup-screen" data-testid="detached-loading" :aria-busy="!startupError">
     <section class="startup-panel" :role="startupError ? 'alert' : 'status'" aria-live="polite">
-      <div class="startup-mark"><Icon :name="kind === 'terminal' ? 'terminal' : 'folder'" :size="37" /></div>
+      <div class="startup-mark"><Icon :name="kind === 'terminal' ? 'terminal' : kind === 'files' ? 'folder' : 'gauge'" :size="37" /></div>
       <h1>Lion <span>SSH</span></h1>
       <template v-if="startupError">
         <h2>{{ t('独立窗口连接异常') }}</h2>
@@ -221,7 +225,7 @@ onUnmounted(() => {
       <h2>{{ t('未找到该服务器配置。') }}</h2>
     </section>
   </main>
-  <div v-else class="detached-shell" :inert="Boolean(shutdown)" :aria-busy="Boolean(shutdown)">
+  <div v-else class="detached-shell" :inert="Boolean(shutdown) || flushing" :aria-busy="Boolean(shutdown)">
     <div v-if="connectNotice || awaitingTrust" class="detached-notice" data-testid="detached-connect-notice" role="alert">
       <Icon name="alert" :size="16" />
       <span>{{ connectNotice ? message(connectNotice) : t('需要输入凭据或确认服务器指纹，请前往主窗口完成连接。') }}</span>
@@ -242,6 +246,19 @@ onUnmounted(() => {
       @snapshot-change="handleSnapshotChange"
     />
     <FileWorkspace
+      v-else-if="kind === 'files'"
+      ref="workspaceRef"
+      :detached="true"
+      :visible="true"
+      :api="api"
+      :profile-id="profileId"
+      :profiles="profiles"
+      :states="states"
+      :disabled="Boolean(shutdown)"
+      @connect="requestConnection(profile)"
+      @snapshot-change="handleSnapshotChange"
+    />
+    <TaskManagerWorkspace
       v-else
       ref="workspaceRef"
       :detached="true"

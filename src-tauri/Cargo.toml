@@ -1,6 +1,6 @@
 [package]
 name = "lion-ssh"
-version = "1.14.0"
+version = "1.15.0"
 description = "Lion SSH desktop application and native SSH backend"
 authors = ["Lion SSH contributors"]
 license-file = "../LICENSE"

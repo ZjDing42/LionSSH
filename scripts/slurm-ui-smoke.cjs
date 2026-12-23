@@ -37,6 +37,27 @@ async function installMockApi(page) {
       setTheme: async preference => ({ preference, resolved: preference === 'system' ? 'light' : preference }),
       onState: callback => { stateCallback = callback; return () => {}; },
       onHostKey: () => () => {}, onTheme: () => () => {}, onShutdown: () => () => {},
+      readJobResources: async (_id, jobId) => ({
+        jobId,
+        name: jobId === '167988' ? 'simulation' : 'train_model',
+        user: jobId === '167988' ? 'colleague' : 'user',
+        partition: jobId === '167988' ? 'compute' : 'gpu',
+        stateCode: jobId === '167988' ? 'R' : 'PD',
+        stateLabel: jobId === '167988' ? '运行中' : '排队等待',
+        stateTone: jobId === '167988' ? 'positive' : 'pending',
+        nodeList: jobId === '167988' ? 'node[01-02]' : '',
+        nodes: jobId === '167988' ? 2 : 1,
+        gpu: { count: jobId === '167988' ? 2 : 1, label: jobId === '167988' ? 'rtx_4090 × 2' : '1', indices: jobId === '167981' ? [0, 2, 5] : null },
+        cpu: { count: 8, numTasks: 1, cpusPerTask: 8, cpusPerTres: 'gpu:8' },
+        memory: { total: '64G', minPerNode: '32G', minPerCpu: null, perTres: 'gpu:32768' },
+        timeLimit: '1-00:00:00',
+        account: 'lab',
+        qos: 'normal',
+        reqTres: 'cpu=8,mem=64G,node=1,gres/gpu=1',
+        allocTres: jobId === '167988' ? 'cpu=8,mem=64G,node=2,gres/gpu=2' : null,
+        tresPerNode: 'gres/gpu:1',
+        submitTime: '2026-12-23T12:00:00',
+      }),
       readJobLog: async (id, jobId, kind, cursor) => {
         logReads.push({ id, jobId, kind, cursor });
         if (window.__slurmUi.failNextLogRead) {
@@ -495,8 +516,42 @@ async function verifyPersistentRestart(errors) {
   }
 }
 
+async function verifyWebKitGrid() {
+  const browser = await require('playwright').webkit.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ locale: 'zh-CN', viewport: { width: 1366, height: 1600 } });
+    await page.route('https://lion.test/**', route => {
+      const file = new URL(route.request().url()).pathname.slice(1) || 'index.html';
+      return route.fulfill({ path: path.join(root, 'dist', file) });
+    });
+    await installMockApi(page);
+    await page.goto('https://lion.test/');
+    const card = page.getByTestId('slurm-card');
+    await card.waitFor();
+    const baseline = await measureJobRows(page);
+    await dragCard(page, 280);
+    await page.waitForFunction(() => document.querySelector('.slurm-grid-fill')?.offsetHeight > 270);
+    const afterDrag = await measureJobRows(page);
+    assert.deepEqual(afterDrag.rows, baseline.rows, 'Dragging must preserve natural job heights');
+    const grip = page.getByTestId('slurm-resize-handle');
+    await grip.press('Home');
+    for (let i = 0; i < 6; i++) await grip.press('Shift+ArrowDown');
+    await page.waitForFunction(() => document.querySelector('.slurm-grid-fill')?.offsetHeight > 350);
+    await verifySparseGrid(page, 3, 'WebKit enlarged queue', baseline);
+    await page.evaluate(() => {
+      const { state, send, ownJobs } = window.__slurmUi;
+      state.slurm.jobs = Array.from({ length: 100 }, (_, i) => ({ ...ownJobs[0], id: String(7000 + i) }));
+      send();
+    });
+    await page.waitForFunction(() => document.querySelector('.slurm-grid-fill')?.offsetHeight === 0);
+    await verifyDenseQueueEnd(page, 'WebKit dense queue');
+    console.log('WebKit Slurm resize, natural rows and dense queue passed.');
+  } finally { await browser.close(); }
+}
+
 (async () => {
   await fs.mkdir(output, { recursive: true });
+  if (process.argv.includes('--webkit-grid')) return verifyWebKitGrid();
   const browser = await chromium.launch(chromeOptions);
   const errors = [];
   try {
@@ -508,12 +563,12 @@ async function verifyPersistentRestart(errors) {
     await card.waitFor();
     const table = page.getByTestId('slurm-table');
     const headers = table.locator('th');
-    assert.deepEqual(await headers.allTextContents(), ['作业编号', '分区', '作业名称', '用户', '状态', '已运行时间', 'GPU 编号', '节点列表', '原因', '权重', '日志删除']);
-    assert.deepEqual(await headers.last().locator('span').allTextContents(), ['日志', '删除']);
+    assert.deepEqual(await headers.allTextContents(), ['作业编号', '分区', '作业名称', '用户', '状态', '已运行时间', 'GPU 编号', '节点列表', '原因', '权重', '日志资源删除']);
+    assert.deepEqual(await headers.last().locator('span').allTextContents(), ['日志', '资源', '删除']);
     assert.equal(await card.locator('tbody tr').count(), 3);
     assert.deepEqual(await card.locator('td.slurm-gpu-indices').allTextContents(), ['0, 2, 5', '—', '—']);
     const compactColumns = await measureColumns(table);
-    assert.deepEqual(compactColumns.widths.map(Math.round), [108, 80, 164, 100, 96, 120, 92, 116, 152, 80, 112]);
+    assert.deepEqual(compactColumns.widths.map(Math.round), [108, 80, 164, 100, 96, 120, 92, 116, 152, 80, 156]);
     assert.deepEqual(compactColumns.numericAlignments, [['center', 'center', 'right'], ['center', 'center', 'right']]);
     assert(compactColumns.elapsedFits, 'multi-day elapsed time fits at the minimum table width');
     const longName = card.locator('.slurm-job-name').nth(1);
@@ -558,13 +613,27 @@ async function verifyPersistentRestart(errors) {
     assert.equal(await logButton.locator('svg').count(), 1);
     assert.equal(await page.getByTestId('job-log-167987').count(), 0, 'pending jobs have no log button');
     assert.equal(await page.getByTestId('job-log-167988').count(), 0, 'running jobs owned by other users have no log button');
-    assert.equal(await logButton.evaluate(button => button.nextElementSibling?.dataset.testid), 'job-cancel-167981');
+    assert.equal(await logButton.evaluate(button => button.nextElementSibling?.dataset.testid), 'job-resources-167981');
+    assert.equal(await page.getByTestId('job-resources-167981').evaluate(button => button.nextElementSibling?.dataset.testid), 'job-cancel-167981');
+    assert.equal(await page.getByTestId('job-resources-167987').count(), 1, 'pending own jobs have a resources button');
+    assert.equal(await page.getByTestId('job-resources-167988').count(), 1, 'other users jobs also have a resources button');
     const center = async locator => {
       const { x, width } = await locator.boundingBox();
       return x + width / 2;
     };
     assert(Math.abs(await center(headers.last().getByText('日志')) - await center(logButton)) < 1);
+    assert(Math.abs(await center(headers.last().getByText('资源')) - await center(page.getByTestId('job-resources-167981'))) < 1);
     assert(Math.abs(await center(headers.last().getByText('删除')) - await center(page.getByTestId('job-cancel-167987'))) < 1);
+    // Open resources dialog for another user's job
+    await page.getByTestId('job-resources-167988').click();
+    const resDialog = page.getByTestId('slurm-resource-dialog');
+    await resDialog.waitFor({ state: 'visible' });
+    assert.equal((await resDialog.getByTestId('slurm-res-gpu').textContent()).trim(), 'rtx_4090 × 2');
+    assert.equal((await resDialog.getByTestId('slurm-res-cpu').textContent()).trim(), '8');
+    assert.equal((await resDialog.getByTestId('slurm-res-mem').textContent()).trim(), '64G');
+    assert.equal((await resDialog.getByTestId('slurm-res-nodes').textContent()).trim(), '2');
+    await page.keyboard.press('Escape');
+    await resDialog.waitFor({ state: 'hidden' });
     await logButton.click();
     const logDialog = page.getByTestId('slurm-log-dialog');
     const logContent = logDialog.locator('.slurm-log-view');
@@ -672,7 +741,7 @@ async function verifyPersistentRestart(errors) {
         wrap.scrollLeft = 0;
         return { before, fixed, scrolled, columns: row.cells.length, minWidth: getComputedStyle(element).minWidth };
       });
-      assert.equal(sticky.minWidth, '1220px');
+      assert.equal(sticky.minWidth, '1264px');
       assert.equal(sticky.columns, 11);
       assert(sticky.fixed && sticky.scrolled > 0);
       assert(sticky.before.every(color => /^rgb\(/.test(color)));

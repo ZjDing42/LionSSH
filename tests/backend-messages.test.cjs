@@ -42,6 +42,7 @@ test('Slurm resource quota families and combined reasons translate without chang
   assert.equal(message('超过服务质量配额的单账户节点数上限', 'en'), 'Quality of service nodes limit per account exceeded');
   assert.equal(message('等待可用资源；等待更高优先级作业', 'en'), 'Waiting for resources; Waiting for higher-priority jobs');
   assert.equal(message('等待可用资源：节点[01-05],中文名称', 'en'), 'Waiting for resources: 节点[01-05],中文名称');
+  assert.equal(message('所需节点已停机、排空或已被高优先级分区预留', 'en'), 'Required nodes are down, drained, or reserved by higher-priority partitions');
   assert.equal(message('未知状态', 'en'), 'Unknown state');
   assert.equal(message('排队中', 'en'), 'Pending');
 });

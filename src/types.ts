@@ -174,6 +174,179 @@ export interface TerminalRead {
   session: TerminalSession;
 }
 
+export interface TaskSummary {
+  cpuPercent: number;
+  memoryPercent: number;
+  memoryUsedBytes: number;
+  memoryTotalBytes: number;
+  diskPercent: number;
+  netPercent: number;
+  netBytesPerSec: number;
+  processCount: number;
+}
+export interface TaskProcess {
+  pid: number;
+  ppid: number;
+  uid: number;
+  username: string;
+  name: string;
+  command: string;
+  state: string;
+  threads: number;
+  startTicks: string;
+  isOwn: boolean;
+  protected: boolean;
+  canStop: boolean;
+  cpuPercent: number;
+  memoryBytes: number;
+  diskBytesPerSec: number | null;
+  netBytesPerSec: number | null;
+}
+export interface TaskProcessStopPreview {
+  pid: number;
+  name: string;
+  username: string;
+  command: string;
+  token: string;
+  expiresAt: number;
+}
+export interface TaskCorePerf {
+  index: number;
+  utilization: number;
+  history: number[];
+}
+export interface TaskCpuPerf {
+  model: string;
+  architecture: string;
+  utilization: number;
+  kernelUtilization: number;
+  currentSpeedMhz: number | null;
+  baseSpeedMhz: number | null;
+  maxSpeedMhz: number | null;
+  sockets: number | null;
+  physicalCores: number | null;
+  logicalCores: number;
+  virtualization: string;
+  l1Cache: string;
+  l2Cache: string;
+  l3Cache: string;
+  processes: number;
+  threads: number;
+  runningThreads: number;
+  handles: number;
+  uptimeSeconds: number;
+  loadAvg: [number, number, number];
+  history: number[];
+  kernelHistory: number[];
+  perCore: TaskCorePerf[];
+}
+export interface TaskMemoryPerf {
+  totalBytes: number;
+  usedBytes: number;
+  availableBytes: number;
+  cachedBytes: number;
+  buffersBytes: number;
+  committedBytes: number;
+  commitLimitBytes: number;
+  slabReclaimableBytes: number;
+  slabUnreclaimableBytes: number;
+  swapTotalBytes: number;
+  swapUsedBytes: number;
+  utilization: number;
+  history: number[];
+}
+export interface SlurmJobResources {
+  jobId: string;
+  name: string;
+  user: string;
+  partition: string;
+  stateCode: string;
+  stateLabel: string;
+  stateTone: 'positive' | 'pending' | 'negative' | 'neutral';
+  nodeList: string;
+  nodes: number | null;
+  gpu: { count: number | null; label: string; indices: number[] | null };
+  cpu: { count: number | null; numTasks: number | null; cpusPerTask: number | null; cpusPerTres: string | null };
+  memory: { total: string | null; minPerNode: string | null; minPerTres?: string | null; minPerCpu: string | null; perTres: string | null };
+  timeLimit: string | null;
+  account: string | null;
+  qos: string | null;
+  reqTres: string | null;
+  allocTres: string | null;
+  tresPerNode: string | null;
+  submitTime: string | null;
+}
+
+export interface TaskDiskMountUsage {
+  path: string;
+  totalBytes: number;
+  usedBytes: number;
+  availableBytes: number;
+  usagePercent: number;
+}
+export interface TaskDiskPerf {
+  name: string;
+  model: string;
+  mediaType: string;
+  sizeBytes: number;
+  fsTotalBytes: number | null;
+  usedBytes: number | null;
+  availableBytes: number | null;
+  usagePercent: number | null;
+  mountUsages: TaskDiskMountUsage[];
+  mountPoints: string[];
+  activePercent: number;
+  readBytesPerSec: number;
+  writeBytesPerSec: number;
+  avgResponseMs: number;
+  queueDepth: number;
+  activeHistory: number[];
+  readHistory: number[];
+  writeHistory: number[];
+}
+export interface TaskNetworkPerf {
+  name: string;
+  state: string;
+  speedMbps: number | null;
+  isWireless: boolean;
+  ipv4: string[];
+  ipv6: string[];
+  rxBytesPerSec: number;
+  txBytesPerSec: number;
+  rxTotalBytes: number;
+  txTotalBytes: number;
+  rxHistory: number[];
+  txHistory: number[];
+}
+export interface TaskPerformance {
+  cpu: TaskCpuPerf;
+  memory: TaskMemoryPerf;
+  disks: TaskDiskPerf[];
+  networks: TaskNetworkPerf[];
+}
+export interface TaskManagerSnapshot {
+  sampledAt: number;
+  sampleCount: number;
+  currentUid: number;
+  currentUser: string;
+  hidePid: boolean;
+  collectorMode: 'python3' | 'fallback';
+  perProcessNetAvailable: boolean;
+  summary: TaskSummary;
+  processes: TaskProcess[];
+  performance: TaskPerformance;
+}
+export interface TaskManagerUiSnapshot {
+  activeTab: 'processes' | 'performance';
+  perfSection: string;
+  cpuView: 'overall' | 'cores';
+  scope: 'all' | 'mine';
+  search: string;
+  sortKey: 'name' | 'pid' | 'username' | 'state' | 'cpuPercent' | 'memoryBytes' | 'diskBytesPerSec' | 'netBytesPerSec';
+  sortDir: 'asc' | 'desc';
+  refreshMs: number;
+}
+
 export interface ServerState {
   profileId: string;
   status: string;
@@ -225,7 +398,7 @@ export interface AppearanceState { skin: import('./themes/registry').SkinId; bac
 export type LanguagePreference = 'system' | 'zh' | 'en';
 export interface LanguageState { preference: LanguagePreference; resolved: 'zh' | 'en' }
 export interface ShutdownNotice { phase: 'closing'; message: string }
-export type DetachedKind = 'terminal' | 'files';
+export type DetachedKind = 'terminal' | 'files' | 'tasks';
 export interface DetachedWindowEntry { profileId: string; kind: DetachedKind; label: string }
 export interface DetachedFlushRequest { token: string }
 export interface DetachedSnapshotEnvelope { revision: number; snapshot: unknown }
@@ -301,11 +474,15 @@ export interface LionApi {
   refreshSlurm(id: string): Promise<void>;
   setSlurmScope(id: string, scope: SlurmScope): Promise<void>;
   readJobLog(id: string, jobId: string, stream: SlurmLogStream, cursor?: SlurmLogCursor): Promise<SlurmLogChunk>;
+  readJobResources?(id: string, jobId: string): Promise<SlurmJobResources>;
   prepareJobCancel(id: string, jobId: string): Promise<JobCancelPreview>;
   cancelJob(id: string, jobId: string, token: string): Promise<{ jobId: string; cancelled: true }>;
   refreshStorage(id: string): Promise<void>;
   refreshCodex(id: string): Promise<CodexState>;
   installCodex(id: string): Promise<CodexState>;
+  sampleTaskManager?(id: string): Promise<TaskManagerSnapshot>;
+  prepareTaskProcessStop?(id: string, pid: number, startTicks: string): Promise<TaskProcessStopPreview>;
+  stopTaskProcess?(id: string, token: string, mode: 'terminate' | 'kill'): Promise<{ pid: number; signalled: true }>;
   listTerminals(profileId: string): Promise<TerminalSession[]>;
   openTerminal(profileId: string, cols: number, rows: number): Promise<TerminalSession>;
   readTerminal(profileId: string, id: string, cursor: number): Promise<TerminalRead>;

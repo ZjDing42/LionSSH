@@ -248,7 +248,7 @@ const output = path.join(root, 'test-output');
       assert.equal(await page.locator('html').getAttribute('data-skin'), skin);
       assert.equal(await page.locator('.tunnel-card + .tools-card').count(), 1);
       assert.deepEqual(await page.locator('.tools-card .tool-entry').evaluateAll(tiles =>
-        tiles.map(tile => tile.dataset.testid)), ['tool-codex', 'tool-terminal', 'tool-files']);
+        tiles.map(tile => tile.dataset.testid)), ['tool-codex', 'tool-terminal', 'tool-files', 'tool-tasks']);
       assert.equal(await page.locator('.tool-entry-icon').first().evaluate(icon => getComputedStyle(icon).width),
         skin === 'classic' ? '48px' : '42px');
       assert.equal(await page.locator('.gpu-progress-center').evaluate(element => getComputedStyle(element).backgroundColor), 'rgba(0, 0, 0, 0)');

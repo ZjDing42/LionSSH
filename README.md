@@ -85,7 +85,7 @@ Tool panels use the available window width with fixed side margins. Personal sto
 
 ## Download
 
-**[Download the latest release](https://github.com/ZjDing42/LionSSH/releases/latest)** · [v1.14.0 release notes](.github/release-notes/v1.14.0.md)
+**[Download the latest release](https://github.com/ZjDing42/LionSSH/releases/latest)** · [v1.15.0 release notes](.github/release-notes/v1.15.0.md)
 
 | Platform | Package |
 | --- | --- |
