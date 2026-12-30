@@ -108,7 +108,7 @@ pub fn normalize_profile(input: &Value) -> Result<Value, String> {
         return Err("设备配置不能为空".into());
     }
     let auth = input["authType"].as_str().unwrap_or("");
-    if !["key", "password"].contains(&auth) {
+    if !["key", "password", "auto"].contains(&auth) {
         return Err("认证方式不正确".into());
     }
     let raw_tunnels = match input.get("tunnels") {
@@ -154,6 +154,39 @@ pub fn normalize_profile(input: &Value) -> Result<Value, String> {
     if input["gpu"].get("scope").is_none() {
         profile["gpu"].as_object_mut().unwrap().remove("scope");
     }
+    for field in [
+        "sshConfigAlias",
+        "certificateFile",
+        "identityAgent",
+        "userKnownHostsFile",
+        "strictHostKeyChecking",
+    ] {
+        let s = text(&input[field], 2048, "SSH 配置", false)?;
+        if !s.is_empty() {
+            if field == "strictHostKeyChecking"
+                && !["ask", "accept-new", "no", "yes"].contains(&s.as_str())
+            {
+                return Err("SSH 配置格式不正确".into());
+            }
+            profile[field] = json!(s);
+        }
+    }
+    if input.get("syncWithSshConfig").is_some() {
+        profile["syncWithSshConfig"] =
+            json!(profile["sshConfigAlias"].is_string() && input["syncWithSshConfig"] == true);
+    }
+    if input["identitiesOnly"].is_boolean() {
+        profile["identitiesOnly"] = input["identitiesOnly"].clone();
+    }
+    for field in ["identityFiles", "certificateFiles"] {
+        if !input[field].is_null() {
+            let files = input[field].as_array().ok_or("SSH 配置格式不正确")?;
+            profile[field] = json!(files
+                .iter()
+                .map(|v| text(v, 2048, "SSH 配置", true))
+                .collect::<Result<Vec<_>, _>>()?);
+        }
+    }
     if let Some(value) = input.get("jumpHosts").filter(|v| !v.is_null()) {
         let values = value.as_array().ok_or("跳板机配置格式不正确")?;
         let mut ids = HashSet::new();
@@ -174,7 +207,13 @@ pub fn normalize_profile(input: &Value) -> Result<Value, String> {
             if !ids.insert(hop["id"].as_str().unwrap().to_owned()) {
                 return Err("跳板机标识重复".into());
             }
-            for key in ["gpu", "tunnels", "autoReconnect"] {
+            for key in [
+                "gpu",
+                "tunnels",
+                "autoReconnect",
+                "sshConfigAlias",
+                "syncWithSshConfig",
+            ] {
                 hop.as_object_mut().unwrap().remove(key);
             }
             hops.push(hop);
@@ -199,9 +238,20 @@ pub fn connection_endpoints(profile: &Value) -> Vec<&Value> {
 }
 
 pub fn same_login(left: &Value, right: &Value) -> bool {
-    ["host", "port", "username", "authType", "keyPath"]
-        .iter()
-        .all(|key| left[key] == right[key])
+    [
+        "host",
+        "port",
+        "username",
+        "authType",
+        "keyPath",
+        "identityFiles",
+        "certificateFiles",
+        "certificateFile",
+        "identityAgent",
+        "identitiesOnly",
+    ]
+    .iter()
+    .all(|key| left[key] == right[key])
 }
 
 pub fn endpoint_label(profile: &Value, index: usize) -> String {
@@ -251,7 +301,7 @@ pub fn blank_state(profile: &Value) -> Value {
             "nextPollAt": null, "intervalSec": 30, "error": null, "availabilityReason": null },
         "storage": { "status": "unknown", "homePath": home_path, "homeBytes": null, "tmpBytes": null, "totalBytes": null,
             "lastUpdated": null, "nextPollAt": null, "intervalSec": 300, "error": null, "warnings": [], "partial": false },
-        "tunnels": tunnels, "events": [], "codex": crate::codex::blank_state()
+        "tunnels": tunnels, "events": []
     })
 }
 
@@ -270,6 +320,17 @@ mod tests {
                 "gpu":{"enabled":true, "intervalSec":5, "idleUtil":5, "idleMemoryMiB":512, "stableSamples":2}, "tunnels":[]
             })
         );
+    }
+    #[test]
+    fn auto_supports_keyless_hops() {
+        let mut p = profile();
+        p["authType"] = json!("auto");
+        p["jumpHosts"] = json!([p.clone()]);
+        let mut n = normalize_profile(&p).unwrap();
+        assert_eq!(n["jumpHosts"][0]["keyPath"], "");
+        n["identityAgent"] = json!("none");
+        assert!(!same_login(&n, &normalize_profile(&p).unwrap()));
+        assert_eq!(gpu_settings(&json!({})).unwrap()["scope"], "auto");
     }
     #[test]
     fn detects_enabled_endpoint_collisions_and_duplicate_ids() {

@@ -56,6 +56,7 @@ pub struct Store {
     background_revision: u64,
     staged_background: Option<StagedBackground>,
     secrets: Map<String, Value>,
+    trusted_dirty: bool,
     trusted: Map<String, Value>,
     // Keep future/extension fields on disk without changing the public profile contract.
     original_profiles: HashMap<String, Value>,
@@ -82,6 +83,22 @@ fn keep_unknown(original: &Value, normalized: &Value) -> Value {
     match (original, normalized) {
         (Value::Object(previous), Value::Object(current)) => {
             let mut merged = previous.clone();
+            if current.contains_key("authType") {
+                for key in [
+                    "sshConfigAlias",
+                    "syncWithSshConfig",
+                    "identityFiles",
+                    "certificateFiles",
+                    "certificateFile",
+                    "identityAgent",
+                    "identitiesOnly",
+                    "strictHostKeyChecking",
+                    "userKnownHostsFile",
+                    "jumpHosts",
+                ] {
+                    merged.remove(key);
+                }
+            }
             for (key, value) in current {
                 merged.insert(
                     key.clone(),
@@ -107,18 +124,98 @@ fn keep_unknown(original: &Value, normalized: &Value) -> Value {
     }
 }
 
+fn disabled_hosts(p: &Value) -> bool {
+    matches!(
+        p["userKnownHostsFile"]
+            .as_str()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "nul" | "none" | "/dev/null"
+    )
+}
+fn read_trusted(dir: &Path) -> Result<Map<String, Value>, String> {
+    object(read_json(dir, FILES[2], json!({}))?, FILES[2])
+}
 impl Store {
+    pub fn set_config(&mut self, v: &Value) -> Result<(), String> {
+        let raw = if v.is_null() {
+            ""
+        } else {
+            v.as_str().ok_or("SSH 配置路径格式不正确")?
+        };
+        if raw.encode_utf16().count() > 2048 || raw.chars().any(char::is_control) {
+            return Err("SSH 配置路径格式不正确".into());
+        }
+        let previous = self.settings.clone();
+        self.settings["sshConfigPath"] = json!((!raw.trim().is_empty()).then_some(raw.trim()));
+        self.persist().inspect_err(|_| self.settings = previous)
+    }
+    pub fn synced(&self, p: &Value) -> Result<Value, String> {
+        let Some(alias) = p["sshConfigAlias"]
+            .as_str()
+            .filter(|s| !s.is_empty() && p["syncWithSshConfig"] == true)
+        else {
+            return Ok(p.clone());
+        };
+        let config = crate::ssh_config::Config::load(&crate::ssh_config::path(&self.settings))?;
+        if config.alias(alias).is_none() {
+            let mut detached = p.clone();
+            detached.as_object_mut().unwrap().remove("sshConfigAlias");
+            detached["syncWithSshConfig"] = json!(false);
+            return Ok(detached);
+        }
+        let mut fresh = config.draft(alias)?;
+        let mut old = model::jump_hosts(p).to_vec();
+        for hop in fresh["jumpHosts"].as_array_mut().unwrap() {
+            if let Some(index) = old
+                .iter()
+                .position(|h| ["host", "port", "username"].iter().all(|k| h[k] == hop[k]))
+            {
+                hop["id"] = old.remove(index)["id"].clone();
+            }
+        }
+        for field in [
+            "id",
+            "name",
+            "autoReconnect",
+            "gpu",
+            "tunnels",
+            "syncWithSshConfig",
+            "sshConfigAlias",
+        ] {
+            fresh[field] = p[field].clone()
+        }
+        Ok(fresh)
+    }
+    pub fn sync_profile(&mut self, id: &str) -> Result<Option<Value>, String> {
+        let old = self.get(id)?;
+        let new = self.synced(&old)?;
+        if new == old {
+            return Ok(None);
+        }
+        self.save(&new, None).map(Some)
+    }
+
     pub fn open(dir: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&dir).map_err(|error| format!("无法创建 data 目录：{error}"))?;
         let saved = read_json(&dir, FILES[0], Value::Null)?;
         let secrets = object(read_json(&dir, FILES[1], json!({}))?, FILES[1])?;
-        let trusted = object(read_json(&dir, FILES[2], json!({}))?, FILES[2])?;
+        let init_trusted = saved.is_null()
+            && matches!(
+                fs::symlink_metadata(dir.join(FILES[2])),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            );
+        let trusted = Map::new();
         let mut settings = Value::Object(object(read_json(&dir, FILES[3], json!({}))?, FILES[3])?);
         if !["light", "dark", "system"].contains(&settings["theme"].as_str().unwrap_or("")) {
             settings["theme"] = json!("system");
         }
         if !locale::PREFERENCES.contains(&settings["language"].as_str().unwrap_or("")) {
             settings["language"] = json!("system");
+        }
+        if settings.get("sshConfigPath").is_none() {
+            settings["sshConfigPath"] = Value::Null;
         }
         let manifest = skin_manifest();
         if !manifest
@@ -165,6 +262,7 @@ impl Store {
             background_revision: 0,
             staged_background: None,
             secrets,
+            trusted_dirty: init_trusted,
             trusted,
             original_profiles,
         };
@@ -197,10 +295,11 @@ impl Store {
                 };
                 // An unreadable legacy secret still exists. Keep its marker so the
                 // connection reports the decryption error instead of silently replacing it.
-                profile["hasSavedSecret"] =
-                    json!(saved.as_ref().map_or(true, |saved| saved[relevant]
-                        .as_str()
-                        .is_some_and(|s| !s.is_empty())));
+                profile["hasSavedSecret"] = json!(saved.as_ref().map_or(true, |saved| saved
+                    [relevant]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+                    || profile["authType"] == "auto" && model::truthy(&saved["password"])));
                 let saved = saved.unwrap_or(json!({}));
                 if let Some(hops) = profile["jumpHosts"].as_array_mut() {
                     for hop in hops {
@@ -209,10 +308,16 @@ impl Store {
                         } else {
                             "passphrase"
                         };
-                        hop["hasSavedSecret"] = json!(saved["jumpHosts"]
-                            [hop["id"].as_str().unwrap_or("")][relevant]
-                            .as_str()
-                            .is_some_and(|s| !s.is_empty()));
+                        hop["hasSavedSecret"] = json!(
+                            saved["jumpHosts"][hop["id"].as_str().unwrap_or("")][relevant]
+                                .as_str()
+                                .is_some_and(|s| !s.is_empty())
+                                || hop["authType"] == "auto"
+                                    && model::truthy(
+                                        &saved["jumpHosts"][hop["id"].as_str().unwrap()]
+                                            ["password"]
+                                    )
+                        );
                     }
                 }
                 profile
@@ -306,37 +411,40 @@ impl Store {
                 } else {
                     secret.and_then(|s| s["jumpHosts"].get(hop_id))
                 };
-                let relevant = if endpoint["authType"] == "password" {
-                    "password"
-                } else {
-                    "passphrase"
+                let fields: &[&str] = match endpoint["authType"].as_str() {
+                    Some("password") => &["password"],
+                    Some("auto") => &["passphrase", "password"],
+                    _ => &["passphrase"],
                 };
-                let plain = if input.is_some_and(|s| s["remember"] == false) {
-                    None
-                } else {
-                    if let Some(value) =
-                        input.and_then(|s| s.get(relevant)).filter(|v| !v.is_null())
-                    {
-                        if !value.is_string()
-                            || value.as_str().unwrap().encode_utf16().count() > 4096
-                        {
-                            return Err("凭据格式不正确".into());
-                        }
-                    }
-                    let replacement = input
-                        .filter(|s| s["remember"] == true)
-                        .and_then(|s| s[relevant].as_str())
-                        .filter(|s| !s.is_empty());
-                    replacement.or_else(|| previous[relevant].as_str().filter(|s| !s.is_empty()))
-                };
-                if let Some(plain) = plain {
-                    if is_target {
-                        remembered[relevant] = json!(plain);
+                for &relevant in fields {
+                    let plain = if input.is_some_and(|s| s["remember"] == false) {
+                        None
                     } else {
-                        if remembered["jumpHosts"].is_null() {
-                            remembered["jumpHosts"] = json!({});
+                        if let Some(value) =
+                            input.and_then(|s| s.get(relevant)).filter(|v| !v.is_null())
+                        {
+                            if !value.is_string()
+                                || value.as_str().unwrap().encode_utf16().count() > 4096
+                            {
+                                return Err("凭据格式不正确".into());
+                            }
                         }
-                        remembered["jumpHosts"][hop_id] = json!({relevant: plain});
+                        let replacement = input
+                            .filter(|s| s["remember"] == true)
+                            .and_then(|s| s[relevant].as_str())
+                            .filter(|s| !s.is_empty());
+                        replacement
+                            .or_else(|| previous[relevant].as_str().filter(|s| !s.is_empty()))
+                    };
+                    if let Some(plain) = plain {
+                        if is_target {
+                            remembered[relevant] = json!(plain);
+                        } else {
+                            if remembered["jumpHosts"].is_null() {
+                                remembered["jumpHosts"] = json!({});
+                            }
+                            remembered["jumpHosts"][hop_id][relevant] = json!(plain);
+                        }
                     }
                 }
             }
@@ -670,14 +778,26 @@ impl Store {
         let port = profile["port"]
             .as_u64()
             .ok_or_else(|| "SSH 端口格式不正确".to_string())?;
-        Ok(format!("{host}:{port}"))
+        Ok(match profile["userKnownHostsFile"].as_str() {
+            Some(path) => format!("{host}:{port}|{path}"),
+            None => format!("{host}:{port}"),
+        })
     }
 
     pub fn trust(&mut self, profile: &Value, fingerprint: &str) -> Result<(), String> {
+        if disabled_hosts(profile) {
+            return Ok(());
+        }
         let endpoint = Self::endpoint(profile)?;
+        self.trusted = read_trusted(&self.dir)?;
+        if self.trusted.get(&endpoint) == Some(&json!([fingerprint])) {
+            return Ok(());
+        }
+        self.trusted_dirty = true;
         let previous = self.trusted.clone();
         self.trusted.insert(endpoint, json!([fingerprint]));
         if let Err(error) = self.persist() {
+            self.trusted_dirty = false;
             self.trusted = previous;
             return Err(error);
         }
@@ -685,8 +805,10 @@ impl Store {
     }
 
     pub fn fingerprints(&self, profile: &Value) -> Result<Vec<String>, String> {
-        if let Some(pinned) = self
-            .trusted
+        if disabled_hosts(profile) {
+            return Ok(vec![]);
+        }
+        if let Some(pinned) = read_trusted(&self.dir)?
             .get(&Self::endpoint(profile)?)
             .and_then(Value::as_array)
             .filter(|array| !array.is_empty())
@@ -697,13 +819,15 @@ impl Store {
                 .map(str::to_owned)
                 .collect());
         }
-        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
-        let data = home.and_then(|home| {
-            fs::read_to_string(PathBuf::from(home).join(".ssh").join("known_hosts")).ok()
-        });
-        Ok(data
-            .map(|data| openssh_fingerprints(&data, profile))
-            .unwrap_or_default())
+        let file = profile["userKnownHostsFile"]
+            .as_str()
+            .map(|s| PathBuf::from(crate::ssh_config::expand(s)))
+            .unwrap_or_else(|| crate::ssh_config::home().join(".ssh/known_hosts"));
+        match fs::read_to_string(file) {
+            Ok(data) => Ok(openssh_fingerprints(&data, profile)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+            Err(_) => Err("无法读取 SSH 主机指纹文件".into()),
+        }
     }
 
     pub fn persist(&mut self) -> Result<(), String> {
@@ -729,7 +853,12 @@ impl Store {
         // Stage every write before replacing any file. Keep snapshots to restore a partial commit.
         let mut staged = Vec::new();
         let mut previous = Vec::new();
+        let mut names = vec![];
         for (name, value) in FILES.iter().zip(values.iter()) {
+            if *name == FILES[2] && !self.trusted_dirty {
+                continue;
+            }
+            names.push(*name);
             let file = self.dir.join(name);
             let old = match fs::read(&file) {
                 Ok(bytes) => Some(bytes),
@@ -751,11 +880,11 @@ impl Store {
                 }
             }
         }
-        for (index, name) in FILES.iter().enumerate() {
+        for (index, name) in names.iter().enumerate() {
             if let Err(error) = fs::rename(&staged[index], self.dir.join(name)) {
                 let mut rollback_errors = Vec::new();
                 for (restored, old) in previous.iter().enumerate().take(index) {
-                    let target = self.dir.join(FILES[restored]);
+                    let target = self.dir.join(names[restored]);
                     let result = match old {
                         Some(bytes) => stage_file(&target, bytes).and_then(|temp| {
                             fs::rename(&temp, &target).map_err(|error| {
@@ -778,6 +907,7 @@ impl Store {
                 return Err(format!("无法保存配置 {name}：{error}{suffix}"));
             }
         }
+        self.trusted_dirty = false;
         Ok(())
     }
 }
@@ -903,6 +1033,39 @@ mod tests {
     }
 
     #[test]
+    fn sync_preserves_app_fields_and_detaches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().into()).unwrap();
+        let p = dir.path().join("config");
+        assert!(s.set_config(&json!("x\n")).is_err());
+        s.set_config(&json!(p)).unwrap();
+        let mut v = profile();
+        v["id"] = json!("a");
+        v["sshConfigAlias"] = json!("alias");
+        v["syncWithSshConfig"] = json!(true);
+        for delete in [true, false] {
+            fs::write(&p, "Host alias\nHostName first\nProxyJump jump").unwrap();
+            s.save(&v, None).unwrap();
+            let a = s.sync_profile("a").unwrap().unwrap();
+            assert_eq!(a["name"], v["name"]);
+            fs::write(&p, "Host alias\nHostName second\nProxyJump jump").unwrap();
+            let b = s.sync_profile("a").unwrap().unwrap();
+            assert_eq!(a["jumpHosts"][0]["id"], b["jumpHosts"][0]["id"]);
+            fs::write(&p, "Host alias\nProxyCommand nc").unwrap();
+            assert!(s.sync_profile("a").is_err());
+            if delete {
+                fs::remove_file(&p).unwrap()
+            } else {
+                fs::write(&p, "Host other").unwrap()
+            }
+            s.sync_profile("a").unwrap();
+            s = Store::open(dir.path().into()).unwrap();
+            let saved = s.get("a").unwrap();
+            assert!(saved["sshConfigAlias"].is_null());
+            assert_eq!(saved["host"], "second");
+        }
+    }
+    #[test]
     fn new_store_initializes_same_four_files_and_stays_empty() {
         let fixture = Fixture::new();
         assert!(fixture.open().public_profiles().is_empty());
@@ -911,7 +1074,7 @@ mod tests {
         }
         assert_eq!(
             fixture.open().settings,
-            json!({"theme":"system", "language":"system", "skin":"classic", "background":{"file":null,"opacity":30,"blur":45}})
+            json!({"sshConfigPath":null,"theme":"system", "language":"system", "skin":"classic", "background":{"file":null,"opacity":30,"blur":45}})
         );
     }
 
@@ -956,7 +1119,7 @@ mod tests {
         assert_eq!(
             reopened.settings,
             json!({
-                "theme":"dark", "language":"system", "skin":"slate", "future":true,
+                "sshConfigPath":null,"theme":"dark", "language":"system", "skin":"slate", "future":true,
                 "background":{"file":null,"opacity":100,"blur":100,"future":{"value":42}}
             })
         );
@@ -1244,6 +1407,28 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn auto_secrets_survive_reordering_and_sync() {
+        let fixture = Fixture::new();
+        let mut s = fixture.open();
+        let f = fixture.0.join("config");
+        fs::write(&f, "Host alias\nProxyJump a,b").unwrap();
+        s.set_config(&json!(f)).unwrap();
+        let mut v = profile();
+        v["sshConfigAlias"] = json!("alias");
+        v["syncWithSshConfig"] = json!(true);
+        let p = s.synced(&v).unwrap();
+        let id = p["jumpHosts"][0]["id"].as_str().unwrap();
+        s.save(&p,Some(&json!({"remember":true,"password":"fallback","passphrase":"unlock","jumpHosts":{id:{"passphrase":"hop","remember":true}}}))).unwrap();
+        fs::write(&f, "Host alias\nProxyJump b,a").unwrap();
+        let fresh = s.sync_profile("saved").unwrap().unwrap();
+        assert_eq!(fresh["jumpHosts"][1]["id"], id);
+        let saved = fixture.open().read_secret("saved").unwrap();
+        assert_eq!(saved["password"], "fallback");
+        assert_eq!(saved["passphrase"], "unlock");
+        assert_eq!(saved["jumpHosts"][id]["passphrase"], "hop");
+    }
+    #[cfg(windows)]
+    #[test]
     fn existing_dpapi_format_round_trips_without_plaintext_on_disk() {
         let fixture = Fixture::new();
         let mut store = fixture.open();
@@ -1300,6 +1485,80 @@ mod tests {
         assert_eq!(openssh_fingerprints(&data, &host), vec![expected]);
     }
 
+    #[test]
+    fn disabled_trust_never_opens_or_rewrites_pin_file() {
+        let fixture = Fixture::new();
+        drop(fixture.open());
+        let f = fixture.0.join(FILES[2]);
+        fs::write(&f, b"invalid json").unwrap();
+        let before = f.metadata().unwrap().modified().unwrap();
+        let mut s = fixture.open();
+        let mut p = profile();
+        p["userKnownHostsFile"] = json!("NUL");
+        s.save(&p, None).unwrap();
+        s.set_connection_state("saved", true).unwrap();
+        assert!(s.fingerprints(&p).unwrap().is_empty());
+        s.trust(&p, "pin").unwrap();
+        assert_eq!(before, f.metadata().unwrap().modified().unwrap());
+        assert_eq!(fs::read(&f).unwrap(), b"invalid json");
+    }
+
+    #[test]
+    fn first_open_without_profiles_does_not_read_or_overwrite_malformed_known_hosts() {
+        let fixture = Fixture::new();
+        let known = fixture.0.join(FILES[2]);
+        fs::write(&known, b"{malformed known hosts").unwrap();
+        assert!(!fixture.0.join(FILES[0]).exists());
+        let before = known.metadata().unwrap().modified().unwrap();
+        let mut store = fixture.open();
+        assert!(fixture.0.join(FILES[0]).is_file());
+        assert_eq!(fs::read(&known).unwrap(), b"{malformed known hosts");
+        let mut p = profile();
+        p["userKnownHostsFile"] = json!("NUL");
+        store.save(&p, None).unwrap();
+        assert!(store.fingerprints(&p).unwrap().is_empty());
+        store.trust(&p, "SHA256:ignored").unwrap();
+        assert_eq!(before, known.metadata().unwrap().modified().unwrap());
+        assert_eq!(fs::read(&known).unwrap(), b"{malformed known hosts");
+        // Non-NUL profiles lazily load known-hosts.json and report the malformed file.
+        let non_nul = model::normalize_profile(&profile()).unwrap();
+        assert!(store.fingerprints(&non_nul).is_err());
+        assert!(store.trust(&non_nul, "SHA256:pin").is_err());
+    }
+    #[test]
+    fn unreadable_is_not_empty() {
+        let fixture = Fixture::new();
+        let s = fixture.open();
+        let f = fixture.0.join("hosts");
+        let mut p = model::normalize_profile(&profile()).unwrap();
+        p["userKnownHostsFile"] = json!(f);
+        assert!(s.fingerprints(&p).unwrap().is_empty());
+        fs::write(&f, [255]).unwrap();
+        assert!(s.fingerprints(&p).is_err());
+        fs::write(&f, "192.0.2.10 ssh-ed25519 Zm9v").unwrap();
+        let known = s.fingerprints(&p).unwrap();
+        fs::write(&f, "192.0.2.10 ssh-ed25519 YmFy").unwrap();
+        assert_ne!(s.fingerprints(&p).unwrap(), known);
+    }
+    #[test]
+    fn custom_and_disabled_known_hosts() {
+        let fixture = Fixture::new();
+        let mut s = fixture.open();
+        let mut p = model::normalize_profile(&profile()).unwrap();
+        let path = fixture.0.join("custom_hosts");
+        fs::write(&path, "192.0.2.10 ssh-ed25519 Zm9v").unwrap();
+        p["userKnownHostsFile"] = json!(path);
+        assert_eq!(s.fingerprints(&p).unwrap().len(), 1);
+        for disabled in ["NUL", "nul", "/dev/null", "None"] {
+            p["userKnownHostsFile"] = json!(disabled);
+            s.trust(&p, "bad").unwrap();
+            assert!(s.fingerprints(&p).unwrap().is_empty());
+        }
+        assert!(s.trusted.is_empty());
+        assert!(s.set_config(&json!("😀".repeat(1025))).is_err());
+        s.set_config(&json!(" ")).unwrap();
+        assert!(s.settings["sshConfigPath"].is_null());
+    }
     #[test]
     fn trusted_endpoint_array_is_persisted_in_existing_format() {
         let fixture = Fixture::new();

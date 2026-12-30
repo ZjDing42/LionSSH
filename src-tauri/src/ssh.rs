@@ -30,6 +30,8 @@ use tokio_util::task::TaskTracker;
 
 const CHANNEL_TIMEOUT: Duration = Duration::from_secs(8);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const CHANNEL_OPEN_RETRY_DELAYS_MS: [u64; 3] = [150, 350, 700];
+const SESSION_LIMIT_ERROR: &str = "SSH 会话通道已达服务器上限，请关闭部分终端或稍后重试";
 
 pub type EventSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
@@ -50,6 +52,14 @@ pub struct TransferSftp {
 
 #[async_trait]
 pub trait Executor: Send + Sync {
+    fn supports_streams(&self) -> bool {
+        false
+    }
+
+    async fn open_stream(&self, _command: &str) -> Result<CommandStream, String> {
+        Err("服务器拒绝执行远程指令".into())
+    }
+
     async fn exec(
         &self,
         command: &str,
@@ -68,6 +78,37 @@ pub trait Executor: Send + Sync {
         _input_size: u64,
     ) -> Result<CommandOutput, String> {
         Err("当前 SSH 执行器不支持文件输入".into())
+    }
+}
+
+/// Non-PTY request/response channel. Dropping a pending request must close the
+/// remote stdin as well as the local reader, including on scope changes.
+pub struct CommandStream {
+    reader: russh::ChannelReadHalf,
+    writer: Arc<russh::ChannelWriteHalf<client::Msg>>,
+}
+
+impl CommandStream {
+    pub async fn send(&self, data: &[u8]) -> Result<(), String> {
+        self.writer.data(data).await.map_err(|e| e.to_string())
+    }
+
+    pub async fn recv(&mut self) -> Option<ChannelMsg> {
+        self.reader.wait().await
+    }
+}
+
+impl Drop for CommandStream {
+    fn drop(&mut self) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let writer = self.writer.clone();
+            runtime.spawn(async move {
+                let _ = timeout(Duration::from_secs(1), async {
+                    let _ = writer.eof().await;
+                    let _ = writer.close().await;
+                }).await;
+            });
+        }
     }
 }
 
@@ -400,7 +441,240 @@ impl Drop for ConnectGuard {
     }
 }
 
+use russh::keys::agent::{
+    client::{AgentClient, AgentStream},
+    AgentIdentity,
+};
+type Agent = AgentClient<Box<dyn AgentStream + Send + Unpin>>;
+fn agent_candidates(custom: &str) -> Vec<Option<String>> {
+    if custom.eq_ignore_ascii_case("none") {
+        return vec![];
+    }
+    if !custom.is_empty() && !matches!(custom, "SSH_AUTH_SOCK" | "$SSH_AUTH_SOCK") {
+        return vec![Some(crate::ssh_config::expand(custom))];
+    }
+    let env = std::env::var("SSH_AUTH_SOCK")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(Some);
+    let mut candidates: Vec<_> = env.into_iter().collect();
+    if cfg!(windows) && custom.is_empty() {
+        let default = Some(r"\\.\pipe\openssh-ssh-agent".into());
+        if !candidates.contains(&default) {
+            candidates.push(default)
+        }
+        candidates.push(None);
+    }
+    candidates
+}
+async fn agent_socket(path: Option<String>) -> Option<Agent> {
+    #[cfg(windows)]
+    {
+        if let Some(pipe) = path {
+            if !pipe.to_ascii_lowercase().starts_with(r"\\.\pipe\") {
+                return None;
+            }
+            AgentClient::connect_named_pipe(pipe)
+                .await
+                .ok()
+                .map(|c| c.dynamic())
+        } else {
+            AgentClient::connect_pageant()
+                .await
+                .ok()
+                .map(|c| c.dynamic())
+        }
+    }
+    #[cfg(unix)]
+    {
+        AgentClient::connect_uds(path?)
+            .await
+            .ok()
+            .map(|c| c.dynamic())
+    }
+}
+async fn load_private(path: &str, passphrase: &str) -> Result<russh::keys::PrivateKey, String> {
+    let metadata = tokio::fs::metadata(path)
+        .await
+        .map_err(|e| format!("读取私钥失败：{e}"))?;
+    if !metadata.is_file() || metadata.len() > 1_048_576 {
+        return Err("私钥文件过大".into());
+    }
+    let key = tokio::fs::read(path)
+        .await
+        .map_err(|e| format!("读取私钥失败：{e}"))?;
+    if key.len() > 1_048_576 {
+        return Err("私钥文件过大".into());
+    }
+    let key = String::from_utf8(key).map_err(|_| "SSH 私钥文件格式不正确")?;
+    let passphrase = passphrase.to_owned();
+    Ok(tokio::task::spawn_blocking(move || {
+        russh::keys::decode_secret_key(
+            &key,
+            (!passphrase.is_empty()).then_some(passphrase.as_str()),
+        )
+        .map_err(|e| format!("解析 SSH 私钥失败，请检查文件和口令：{e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())??)
+}
+async fn public_text(path: &str) -> Option<String> {
+    let m = tokio::fs::metadata(path).await.ok()?;
+    if !m.is_file() || m.len() > 1048576 {
+        return None;
+    }
+    tokio::fs::read_to_string(path).await.ok()
+}
+async fn rsa_hash(
+    handle: &client::Handle<Handler>,
+    alg: russh::keys::Algorithm,
+) -> Option<HashAlg> {
+    if matches!(alg, russh::keys::Algorithm::Rsa { .. }) {
+        handle
+            .best_supported_rsa_hash()
+            .await
+            .ok()
+            .flatten()
+            .flatten()
+    } else {
+        None
+    }
+}
+async fn agent_auth(
+    handle: &mut client::Handle<Handler>,
+    user: &str,
+    p: &Value,
+    files: &[String],
+) -> bool {
+    let candidates = agent_candidates(&text(p, "identityAgent", ""));
+    if candidates.is_empty() {
+        return false;
+    }
+    let allowed = allowed_keys(p, files).await;
+    if allowed.as_ref().is_some_and(Vec::is_empty) {
+        return false;
+    }
+    for candidate in candidates {
+        let Ok(Some(mut agent)) = timeout(Duration::from_secs(1), agent_socket(candidate)).await
+        else {
+            continue;
+        };
+        let Ok(Ok(identities)) = timeout(Duration::from_secs(1), agent.request_identities()).await
+        else {
+            continue;
+        };
+        for identity in identities {
+            if !permitted(&identity, &allowed) {
+                continue;
+            }
+            let hash = rsa_hash(handle, identity.public_key().algorithm()).await;
+            let result = match identity {
+                AgentIdentity::Certificate { certificate, .. } => {
+                    handle
+                        .authenticate_certificate_with(user, certificate, hash, &mut agent)
+                        .await
+                }
+                AgentIdentity::PublicKey { key, .. } => {
+                    handle
+                        .authenticate_publickey_with(user, key, hash, &mut agent)
+                        .await
+                }
+            };
+            if result.is_ok_and(|r| r.success()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+fn permitted(identity: &AgentIdentity, allowed: &Option<Vec<russh::keys::PublicKey>>) -> bool {
+    allowed.as_ref().is_none_or(|keys| {
+        keys.iter()
+            .any(|k| k.key_data() == identity.public_key().key_data())
+    })
+}
+fn effective_identity_files(profile: &Value, default_dir: &std::path::Path) -> Vec<String> {
+    let mut explicit = Vec::new();
+    let mut disabled = false;
+    if let Some(path) = profile["keyPath"].as_str().filter(|p| !p.is_empty()) {
+        if path.eq_ignore_ascii_case("none") {
+            disabled = true;
+        } else {
+            explicit.push(crate::ssh_config::expand(path));
+        }
+    }
+    if profile["authType"] == "auto" {
+        for path in profile["identityFiles"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if path.eq_ignore_ascii_case("none") {
+                disabled = true;
+                continue;
+            }
+            let expanded = crate::ssh_config::expand(path);
+            if !explicit.contains(&expanded) {
+                explicit.push(expanded);
+            }
+        }
+    }
+    if disabled {
+        return Vec::new();
+    }
+    if !explicit.is_empty() || profile["authType"] != "auto" {
+        return explicit;
+    }
+    ["id_ed25519", "id_ecdsa", "id_rsa"]
+        .into_iter()
+        .map(|key| default_dir.join(key).to_string_lossy().into_owned())
+        .collect()
+}
+async fn allowed_keys(p: &Value, files: &[String]) -> Option<Vec<russh::keys::PublicKey>> {
+    if p["identitiesOnly"] != true {
+        return None;
+    }
+    let mut allowed = vec![];
+    for path in p["certificateFile"].as_str().into_iter().chain(
+        p["certificateFiles"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str),
+    ) {
+        if let Some(cert) = public_text(&crate::ssh_config::expand(path))
+            .await
+            .and_then(|s| russh::keys::Certificate::from_openssh(s.trim()).ok())
+        {
+            allowed.push(russh::keys::PublicKey::new(cert.public_key().clone(), ""))
+        }
+    }
+    if !files.iter().any(|s| s.eq_ignore_ascii_case("none")) {
+        for file in files {
+            let pubfile = if file.ends_with(".pub") {
+                file.clone()
+            } else {
+                format!("{file}.pub")
+            };
+            if let Some(key) = public_text(&pubfile)
+                .await
+                .and_then(|s| russh::keys::PublicKey::from_openssh(s.trim()).ok())
+            {
+                allowed.push(key)
+            } else if let Ok(k) = load_private(file, "").await {
+                allowed.push(k.public_key().clone())
+            }
+        }
+    }
+    Some(allowed)
+}
+pub type PinHost = Arc<
+    dyn Fn(Value, String) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync,
+>;
 struct Handler {
+    endpoint: Value,
+    pin: Option<PinHost>,
     shared: Arc<Shared>,
     trusted: HashSet<String>,
     trust: Arc<AsyncMutex<TrustReceiver>>,
@@ -427,6 +701,24 @@ impl client::Handler for Handler {
         } else {
             public.fingerprint(HashAlg::Sha256).to_string()
         };
+        match self.endpoint["strictHostKeyChecking"].as_str() {
+            Some("no") => return Ok(true),
+            Some("accept-new") if self.trusted.is_empty() => {
+                if let Some(pin) = &self.pin {
+                    if let Err(e) = pin(self.endpoint.clone(), fingerprint.clone()).await {
+                        *self.shared.failure.lock().unwrap() = e;
+                        return Ok(false);
+                    }
+                }
+                self.trusted.insert(fingerprint);
+                return Ok(true);
+            }
+            Some("yes") if !self.trusted.contains(&fingerprint) => {
+                *self.shared.failure.lock().unwrap() = "已拒绝未知或变更的服务器指纹".into();
+                return Ok(false);
+            }
+            _ => (),
+        }
         if self.trusted.contains(&fingerprint) {
             return Ok(true);
         }
@@ -581,7 +873,7 @@ impl Connection {
         events: EventSink,
         trust: TrustReceiver,
     ) -> Result<Arc<Self>, String> {
-        Self::connect_route(profile, secrets, vec![trusted], events, trust).await
+        Self::connect_route(profile, secrets, vec![trusted], events, trust, None).await
     }
 
     pub async fn connect_route(
@@ -590,6 +882,7 @@ impl Connection {
         trusted: Vec<Vec<String>>,
         events: EventSink,
         trust: TrustReceiver,
+        pin: Option<PinHost>,
     ) -> Result<Arc<Self>, String> {
         let endpoints = crate::model::connection_endpoints(&profile);
         let has_hops = endpoints.len() > 1;
@@ -643,6 +936,7 @@ impl Connection {
                 credentials,
                 trusted.get(index).cloned().unwrap_or_default(),
                 route_sink,
+                pin.clone(),
                 trust.clone(),
                 transport,
             )
@@ -675,6 +969,7 @@ impl Connection {
         secrets: Value,
         trusted: Vec<String>,
         events: EventSink,
+        pin: Option<PinHost>,
         trust: Arc<AsyncMutex<TrustReceiver>>,
         transport: Option<Box<dyn SshIo>>,
     ) -> Result<Arc<Self>, String> {
@@ -686,47 +981,13 @@ impl Connection {
         }
         let ssh_port = port(&profile, "port", 22)?;
         let auth_type = text(&profile, "authType", "");
-        if auth_type != "password" && auth_type != "key" {
+        if !matches!(auth_type.as_str(), "password" | "key" | "auto") {
             return Err("认证方式无效".into());
         }
         let password = text(&secrets, "password", "");
-        let private_key = if auth_type == "key" {
-            let path = text(&profile, "keyPath", "").chars().filter(|c| !matches!(*c, '\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')).collect::<String>();
-            let path = path.trim();
-            if path.is_empty() {
-                return Err("请选择 SSH 私钥文件".into());
-            }
-            let metadata = tokio::fs::metadata(path)
-                .await
-                .map_err(|e| format!("读取私钥失败：{e}"))?;
-            if metadata.len() > 1_048_576 {
-                return Err("私钥文件过大".into());
-            }
-            let key = tokio::fs::read(path)
-                .await
-                .map_err(|e| format!("读取私钥失败：{e}"))?;
-            if key.len() > 1_048_576 {
-                return Err("私钥文件过大".into());
-            }
-            let key = String::from_utf8(key).map_err(|_| "SSH 私钥文件格式不正确")?;
-            let passphrase = text(&secrets, "passphrase", "");
-            Some(
-                tokio::task::spawn_blocking(move || {
-                    russh::keys::decode_secret_key(
-                        &key,
-                        (!passphrase.is_empty()).then_some(passphrase.as_str()),
-                    )
-                    .map_err(|e| format!("解析 SSH 私钥失败，请检查文件和口令：{e}"))
-                })
-                .await
-                .map_err(|e| e.to_string())??,
-            )
-        } else {
-            if password.is_empty() {
-                return Err("请输入 SSH 密码".into());
-            }
-            None
-        };
+        if auth_type == "password" && password.is_empty() {
+            return Err("请输入 SSH 密码".into());
+        }
         let rules = profile
             .get("tunnels")
             .and_then(Value::as_array)
@@ -779,6 +1040,8 @@ impl Connection {
             Box::new(socket)
         };
         let handler = Handler {
+            endpoint: profile.clone(),
+            pin,
             shared: shared.clone(),
             trusted: trusted.into_iter().collect(),
             trust,
@@ -803,20 +1066,61 @@ impl Connection {
             .handshake_deadline
             .store(now() + 20_000, Ordering::Release);
         let auth = async {
-            if let Some(key) = private_key {
-                let hash = handle
-                    .best_supported_rsa_hash()
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .flatten();
-                let result = handle
-                    .authenticate_publickey(
-                        &username,
-                        PrivateKeyWithHashAlg::new(Arc::new(key), hash),
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
-                return Ok::<bool, String>(result.success());
+            if auth_type != "password" {
+                let files =
+                    effective_identity_files(&profile, &crate::ssh_config::home().join(".ssh"));
+                if auth_type == "auto" && agent_auth(&mut handle, &username, &profile, &files).await
+                {
+                    return Ok(true);
+                }
+                for path in files {
+                    let key = match load_private(&path, &text(&secrets, "passphrase", "")).await {
+                        Ok(k) => Arc::new(k),
+                        Err(_) if auth_type == "auto" => continue,
+                        Err(e) => return Err(e),
+                    };
+                    let mut certs = Vec::new();
+                    for file in profile["certificateFile"].as_str().into_iter().chain(
+                        profile["certificateFiles"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str),
+                    ) {
+                        let file = crate::ssh_config::expand(file);
+                        if !certs.contains(&file) {
+                            certs.push(file)
+                        }
+                    }
+                    certs.push(format!("{path}-cert.pub"));
+                    for cert in certs {
+                        if let Some(cert) = public_text(&cert)
+                            .await
+                            .and_then(|s| russh::keys::Certificate::from_openssh(s.trim()).ok())
+                        {
+                            if cert.public_key() == key.public_key().key_data()
+                                && handle
+                                    .authenticate_openssh_cert(&username, key.clone(), cert)
+                                    .await
+                                    .is_ok_and(|r| r.success())
+                            {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    let hash = rsa_hash(&handle, key.algorithm()).await;
+                    if handle
+                        .authenticate_publickey(&username, PrivateKeyWithHashAlg::new(key, hash))
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .success()
+                    {
+                        return Ok(true);
+                    }
+                }
+                if auth_type == "key" || password.is_empty() {
+                    return Ok(false);
+                }
             }
             let result = handle
                 .authenticate_password(&username, &password)
@@ -1276,8 +1580,82 @@ fn parse_rules(values: Vec<Value>) -> Result<Vec<TunnelConfig>, String> {
     Ok(configs)
 }
 
+impl Connection {
+    async fn open_exec_channel(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Channel<client::Msg>, String> {
+        for attempt in 0..=CHANNEL_OPEN_RETRY_DELAYS_MS.len() {
+            if self.is_closed() {
+                return Err("SSH 连接已关闭".into());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("SSH 通道建立超时".into());
+            }
+            let handle = self.handle.clone();
+            let (opened, received) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let result = handle.channel_open_session().await;
+                // A cancelled query can receive a late open confirmation. Close
+                // that channel explicitly instead of leaving it on the server.
+                if let Err(Ok(channel)) = opened.send(result) {
+                    let _ = timeout(Duration::from_secs(1), channel.close()).await;
+                }
+            });
+            let open_result = tokio::select! {
+                biased;
+                _ = self.shared.closed.cancelled() => return Err("SSH 连接已关闭".into()),
+                result = tokio::time::timeout_at(deadline, received) => match result {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(_)) => return Err("SSH 连接已关闭".into()),
+                    Err(_) => return Err("SSH 通道建立超时".into()),
+                },
+            };
+            match open_result {
+                Ok(channel) => return Ok(channel),
+                Err(russh::Error::ChannelOpenFailure(
+                    ChannelOpenFailure::ConnectFailed | ChannelOpenFailure::ResourceShortage,
+                )) => {
+                    let Some(&delay_ms) = CHANNEL_OPEN_RETRY_DELAYS_MS.get(attempt) else {
+                        return Err(SESSION_LIMIT_ERROR.into());
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = self.shared.closed.cancelled() => return Err("SSH 连接已关闭".into()),
+                        _ = tokio::time::sleep_until(deadline) => return Err("SSH 通道建立超时".into()),
+                        _ = sleep(Duration::from_millis(delay_ms)) => {}
+                    }
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        Err(SESSION_LIMIT_ERROR.into())
+    }
+}
+
 #[async_trait]
 impl Executor for Connection {
+    fn supports_streams(&self) -> bool {
+        true
+    }
+
+    async fn open_stream(&self, command: &str) -> Result<CommandStream, String> {
+        let channel = self
+            .open_exec_channel(tokio::time::Instant::now() + CHANNEL_TIMEOUT)
+            .await?;
+        let (reader, writer) = channel.split();
+        let stream = CommandStream {
+            reader,
+            writer: Arc::new(writer),
+        };
+        stream
+            .writer
+            .exec(true, command)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(stream)
+    }
+
     async fn exec(
         &self,
         command: &str,
@@ -1288,20 +1666,7 @@ impl Executor for Connection {
             return Err("SSH 未连接".into());
         }
         let deadline = tokio::time::Instant::now() + duration;
-        let handle = self.handle.clone();
-        let (opened, received) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let result = handle.channel_open_session().await;
-            // A cancelled query can receive a late open confirmation. Close
-            // that channel explicitly instead of leaving it on the server.
-            if let Err(Ok(channel)) = opened.send(result) {
-                let _ = channel.close().await;
-            }
-        });
-        let mut channel = tokio::select! {
-            _ = self.shared.closed.cancelled() => return Err("SSH 连接已关闭".into()),
-            result = tokio::time::timeout_at(deadline, received) => result.map_err(|_| "SSH 通道建立超时")?.map_err(|_| "SSH 连接已关闭")?.map_err(|e| e.to_string())?,
-        };
+        let mut channel = self.open_exec_channel(deadline).await?;
         let operation = async {
             channel
                 .exec(true, command)
@@ -1384,20 +1749,7 @@ impl Executor for Connection {
         if !metadata.is_file() || metadata.len() != input_size {
             return Err("上传文件长度与预期不符".into());
         }
-        let handle = self.handle.clone();
-        let (opened, received) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let result = handle.channel_open_session().await;
-            // Cover a confirmation arriving after the calling future timed out
-            // or was dropped, just as with commands without standard input.
-            if let Err(Ok(channel)) = opened.send(result) {
-                let _ = channel.close().await;
-            }
-        });
-        let channel = tokio::select! {
-            _ = self.shared.closed.cancelled() => return Err("SSH 连接已关闭".into()),
-            result = tokio::time::timeout_at(deadline, received) => result.map_err(|_| "SSH 通道建立超时")?.map_err(|_| "SSH 连接已关闭")?.map_err(|e| e.to_string())?,
-        };
+        let channel = self.open_exec_channel(deadline).await?;
         let (mut reader, writer) = channel.split();
         let writer = Arc::new(writer);
         let mut guard = InputChannelGuard {
@@ -2701,6 +3053,215 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_policy_is_fail_closed() {
+        assert!(agent_candidates("none").is_empty());
+        assert_eq!(agent_candidates("custom"), vec![Some("custom".to_string())]);
+        if cfg!(windows) {
+            assert_eq!(agent_candidates("").last(), Some(&None))
+        }
+        let mut p = json!({"identitiesOnly":true});
+        assert_eq!(allowed_keys(&p, &[]).await, Some(vec![]));
+        let key = |seed| {
+            russh::keys::PrivateKey::new(
+                KeypairData::Ed25519(Ed25519Keypair::from_seed(&[seed; 32])),
+                "test",
+            )
+            .unwrap()
+        };
+        let subject = key(3);
+        let ca = key(4);
+        let mut builder = russh::keys::ssh_key::certificate::Builder::new(
+            vec![1; 16],
+            subject.public_key().clone(),
+            1,
+            5000000000,
+        )
+        .unwrap();
+        builder.all_principals_valid().unwrap();
+        let cert = builder.sign(&ca).unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("cert.pub");
+        std::fs::write(&path, cert.to_openssh().unwrap()).unwrap();
+        p["certificateFile"] = json!(path);
+        let identity = AgentIdentity::Certificate {
+            certificate: cert,
+            comment: String::new(),
+        };
+        let allowed = allowed_keys(&p, &[]).await;
+        assert!(permitted(&identity, &allowed));
+        assert!(!permitted(
+            &AgentIdentity::PublicKey {
+                key: ca.public_key().clone(),
+                comment: String::new()
+            },
+            &allowed
+        ));
+        // IdentityFile none disables identity files, while still honoring CertificateFile independently.
+        assert!(permitted(&identity, &allowed_keys(&p, &["none".into()]).await));
+        assert!(!permitted(
+            &AgentIdentity::PublicKey {
+                key: ca.public_key().clone(),
+                comment: String::new()
+            },
+            &allowed_keys(&p, &["none".into()]).await
+        ));
+        // Without any CertificateFile, IdentityFile none yields an empty allowlist.
+        assert_eq!(
+            allowed_keys(&json!({"identitiesOnly": true}), &["none".into()]).await,
+            Some(vec![])
+        );
+        std::fs::write(&path, subject.public_key().to_openssh().unwrap()).unwrap();
+        assert!(permitted(
+            &identity,
+            &allowed_keys(&p, &[path.to_string_lossy().into_owned()]).await
+        ));
+    }
+
+    #[tokio::test]
+    async fn identities_only_handles_omitted_default_keys_explicit_none_and_explicit_files() {
+        let key = |seed| {
+            russh::keys::PrivateKey::new(
+                KeypairData::Ed25519(Ed25519Keypair::from_seed(&[seed; 32])),
+                "test",
+            )
+            .unwrap()
+        };
+        let default_key = key(10);
+        let custom_key = key(11);
+        let cert_subject = key(12);
+        let ca_key = key(13);
+        let unrelated_key = key(14);
+        let mut builder = russh::keys::ssh_key::certificate::Builder::new(
+            vec![2; 16],
+            cert_subject.public_key().clone(),
+            1,
+            5_000_000_000,
+        )
+        .unwrap();
+        builder.all_principals_valid().unwrap();
+        let cert = builder.sign(&ca_key).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let default_ssh = dir.path().join("default_ssh");
+        std::fs::create_dir(&default_ssh).unwrap();
+        std::fs::write(
+            default_ssh.join("id_ed25519.pub"),
+            default_key.public_key().to_openssh().unwrap(),
+        )
+        .unwrap();
+        let custom_path = dir.path().join("custom_id");
+        std::fs::write(
+            format!("{}.pub", custom_path.display()),
+            custom_key.public_key().to_openssh().unwrap(),
+        )
+        .unwrap();
+        let cert_path = dir.path().join("user-cert.pub");
+        std::fs::write(&cert_path, cert.to_openssh().unwrap()).unwrap();
+
+        let default_id = AgentIdentity::PublicKey {
+            key: default_key.public_key().clone(),
+            comment: String::new(),
+        };
+        let custom_id = AgentIdentity::PublicKey {
+            key: custom_key.public_key().clone(),
+            comment: String::new(),
+        };
+        let cert_id = AgentIdentity::Certificate {
+            certificate: cert,
+            comment: String::new(),
+        };
+        let unrelated_id = AgentIdentity::PublicKey {
+            key: unrelated_key.public_key().clone(),
+            comment: String::new(),
+        };
+
+        // Case 1: IdentitiesOnly yes with IdentityFile omitted uses default keys (~/.ssh/id_*).
+        let omitted = json!({"authType": "auto", "identitiesOnly": true, "identityFiles": []});
+        let files = effective_identity_files(&omitted, &default_ssh);
+        assert_eq!(files.len(), 3);
+        assert!(files.iter().any(|f| f.ends_with("id_ed25519")));
+        let allowed = allowed_keys(&omitted, &files).await;
+        assert!(permitted(&default_id, &allowed));
+        assert!(!permitted(&custom_id, &allowed));
+        assert!(!permitted(&unrelated_id, &allowed));
+
+        // Case 2: IdentitiesOnly yes with explicit IdentityFile none disables default keys,
+        // while still honoring explicit CertificateFile / CertificateFiles.
+        let none_only = json!({
+            "authType": "auto",
+            "identitiesOnly": true,
+            "identityFiles": ["none"]
+        });
+        let files = effective_identity_files(&none_only, &default_ssh);
+        assert!(files.is_empty());
+        assert_eq!(allowed_keys(&none_only, &files).await, Some(vec![]));
+
+        let none_with_cert = json!({
+            "authType": "auto",
+            "identitiesOnly": true,
+            "identityFiles": ["none"],
+            "certificateFiles": [cert_path]
+        });
+        let files = effective_identity_files(&none_with_cert, &default_ssh);
+        assert!(files.is_empty());
+        let allowed = allowed_keys(&none_with_cert, &files).await;
+        assert!(permitted(&cert_id, &allowed));
+        assert!(!permitted(&default_id, &allowed));
+        assert!(!permitted(&unrelated_id, &allowed));
+
+        // Case 3: IdentitiesOnly yes with explicit IdentityFile allows only that file (+ certs), not defaults.
+        let explicit = json!({
+            "authType": "auto",
+            "identitiesOnly": true,
+            "identityFiles": [custom_path]
+        });
+        let files = effective_identity_files(&explicit, &default_ssh);
+        assert_eq!(files.len(), 1);
+        let allowed = allowed_keys(&explicit, &files).await;
+        assert!(permitted(&custom_id, &allowed));
+        assert!(!permitted(&default_id, &allowed));
+        assert!(!permitted(&unrelated_id, &allowed));
+    }
+    #[tokio::test]
+    async fn loopback_host_policies_and_auto_password() {
+        let (port, fingerprint, server) = fixture(false).await;
+        for policy in ["yes", "no", "accept-new"] {
+            let mut p = fixture_profile(port, vec![]);
+            p["strictHostKeyChecking"] = json!(policy);
+            p["identityAgent"] = json!("none");
+            p["authType"] = json!("auto");
+            p["identitiesOnly"] = json!(true);
+            let (_, rx) = trust_channel();
+            let expected = fingerprint.clone();
+            let pinned = Arc::new(AtomicBool::new(false));
+            let flag = pinned.clone();
+            let pin: PinHost = Arc::new(move |_, fp| {
+                assert_eq!(fp, expected);
+                flag.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            });
+            let result = Connection::connect_route(
+                p,
+                json!({"password":"fixture-password"}),
+                vec![vec![]],
+                Arc::new(|_, v| {
+                    assert_ne!(v["type"], "host-key");
+                    assert_ne!(v["status"], "awaiting-trust")
+                }),
+                rx,
+                Some(pin),
+            )
+            .await;
+            if policy == "yes" {
+                assert!(result.err().unwrap().contains("已拒绝"))
+            } else {
+                result.unwrap().close().await
+            }
+            assert_eq!(pinned.load(Ordering::SeqCst), policy == "accept-new");
+        }
+        server.cancel();
+    }
+    #[tokio::test]
     async fn loopback_requires_matching_host_decision_and_rejects_changed_key() {
         let (port, fingerprint, server) = fixture(false).await;
         let (trust, receiver) = trust_channel();
@@ -2893,5 +3454,189 @@ mod tests {
         );
         connection.close().await;
         server.cancel();
+    }
+
+    #[tokio::test]
+    async fn loopback_exec_retries_transient_channel_open_failure_and_reports_exhaustion() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct RetryState {
+            attempts: AtomicUsize,
+            config: Mutex<(usize, ChannelOpenFailure)>,
+        }
+        struct RetrySession {
+            state: Arc<RetryState>,
+        }
+        impl server::Handler for RetrySession {
+            type Error = russh::Error;
+
+            async fn auth_password(
+                &mut self,
+                user: &str,
+                password: &str,
+            ) -> Result<server::Auth, Self::Error> {
+                Ok(if user == "fixture" && password == "fixture-password" {
+                    server::Auth::Accept
+                } else {
+                    server::Auth::reject()
+                })
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                _channel: Channel<server::Msg>,
+                reply: server::ChannelOpenHandle,
+                _session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                self.state.attempts.fetch_add(1, Ordering::SeqCst);
+                let reject_with = {
+                    let mut cfg = self.state.config.lock().unwrap();
+                    if cfg.0 > 0 {
+                        cfg.0 -= 1;
+                        Some(cfg.1.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(failure) = reject_with {
+                    reply.reject(failure).await;
+                } else {
+                    reply.accept().await;
+                }
+                Ok(())
+            }
+
+            async fn exec_request(
+                &mut self,
+                channel: russh::ChannelId,
+                _command: &[u8],
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)?;
+                let handle = session.handle();
+                tokio::spawn(async move {
+                    let _ = handle.data(channel, b"recovered".to_vec()).await;
+                    let _ = handle.exit_status_request(channel, 0).await;
+                    let _ = handle.eof(channel).await;
+                    let _ = handle.close(channel).await;
+                });
+                Ok(())
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let key = russh::keys::PrivateKey::new(
+            KeypairData::Ed25519(Ed25519Keypair::from_seed(&[91u8; 32])),
+            "retry-fixture",
+        )
+        .unwrap();
+        let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
+        let config = Arc::new(server::Config {
+            keys: vec![key],
+            auth_rejection_time: Duration::from_millis(1),
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let state = Arc::new(RetryState {
+            attempts: AtomicUsize::new(0),
+            config: Mutex::new((0, ChannelOpenFailure::ConnectFailed)),
+        });
+        let token = CancellationToken::new();
+        let cancelled = token.clone();
+        let server_state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = cancelled.cancelled() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((socket, _)) = accepted else { break };
+                let config = config.clone();
+                let state = server_state.clone();
+                let cancel = cancelled.clone();
+                tokio::spawn(async move {
+                    if let Ok(session) = server::run_stream(
+                        config,
+                        CancelIo::new(socket, cancel.clone()),
+                        RetrySession { state },
+                    )
+                    .await
+                    {
+                        tokio::select! { _ = cancel.cancelled() => {}, _ = session => {} }
+                    }
+                });
+            }
+        });
+
+        let connection = fixture_connection(port, fingerprint, vec![]).await;
+
+        // 1. Transient ConnectFailed x2 recovers automatically on attempt 3.
+        state.attempts.store(0, Ordering::SeqCst);
+        *state.config.lock().unwrap() = (2, ChannelOpenFailure::ConnectFailed);
+        let out = connection
+            .exec("ok", Duration::from_secs(5), 4096)
+            .await
+            .unwrap();
+        assert_eq!(out.stdout, "recovered");
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(state.attempts.load(Ordering::SeqCst), 3);
+
+        // 2. Transient ResourceShortage x3 recovers on the 3rd retry (4th attempt).
+        state.attempts.store(0, Ordering::SeqCst);
+        *state.config.lock().unwrap() = (3, ChannelOpenFailure::ResourceShortage);
+        let out = connection
+            .exec("ok", Duration::from_secs(5), 4096)
+            .await
+            .unwrap();
+        assert_eq!(out.stdout, "recovered");
+        assert_eq!(state.attempts.load(Ordering::SeqCst), 4);
+
+        // 3. Persistent ConnectFailed exhausts 3 retries and returns the clear session-limit message.
+        state.attempts.store(0, Ordering::SeqCst);
+        *state.config.lock().unwrap() = (10, ChannelOpenFailure::ConnectFailed);
+        let err = connection
+            .exec("ok", Duration::from_secs(5), 4096)
+            .await
+            .unwrap_err();
+        assert_eq!(err, SESSION_LIMIT_ERROR);
+        assert_eq!(state.attempts.load(Ordering::SeqCst), 4);
+
+        // 4. Non-retryable failure (AdministrativelyProhibited) fails immediately without retrying.
+        state.attempts.store(0, Ordering::SeqCst);
+        *state.config.lock().unwrap() = (10, ChannelOpenFailure::AdministrativelyProhibited);
+        let err = connection
+            .exec("ok", Duration::from_secs(5), 4096)
+            .await
+            .unwrap_err();
+        assert_ne!(err, SESSION_LIMIT_ERROR);
+        assert_eq!(state.attempts.load(Ordering::SeqCst), 1);
+
+        // 5. Short deadline aborts backoff cleanly without waiting full retry schedule.
+        state.attempts.store(0, Ordering::SeqCst);
+        *state.config.lock().unwrap() = (10, ChannelOpenFailure::ConnectFailed);
+        let started = tokio::time::Instant::now();
+        let err = connection
+            .exec("ok", Duration::from_millis(80), 4096)
+            .await
+            .unwrap_err();
+        assert!(err.contains("超时"), "unexpected error: {err}");
+        assert!(started.elapsed() < Duration::from_millis(400));
+
+        // 6. Closing the connection cancels retry backoff immediately.
+        state.attempts.store(0, Ordering::SeqCst);
+        *state.config.lock().unwrap() = (10, ChannelOpenFailure::ConnectFailed);
+        let conn_for_exec = connection.clone();
+        let exec_task =
+            tokio::spawn(async move { conn_for_exec.exec("ok", Duration::from_secs(5), 4096).await });
+        sleep(Duration::from_millis(40)).await;
+        connection.close().await;
+        let err = timeout(Duration::from_secs(1), exec_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("已关闭"), "unexpected error: {err}");
+        token.cancel();
     }
 }

@@ -3,6 +3,8 @@ import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, react
 import Icon from './components/Icon.vue';
 import GpuProcessPanel from './components/GpuProcessPanel.vue';
 import GpuUserBadge from './components/GpuUserBadge.vue';
+import { drawerUpdates, hopInputs, sameDraftLogin, sameRouteLogin } from './profile-draft';
+import HostKeyPolicy from './components/HostKeyPolicy.vue';
 import JumpHostsEditor from './components/JumpHostsEditor.vue';
 import SettingsDialog from './components/SettingsDialog.vue';
 import AppBackground from './components/AppBackground.vue';
@@ -16,7 +18,7 @@ import { applyLanguage, language, message, resolveLanguage, t } from './i18n';
 import { useCardHeight } from './useCardHeight';
 import { useServerReorder } from './useServerReorder';
 import type { LanguagePreference, LanguageState } from './types';
-import type { CodexState, DetachedKind, DetachedSnapshotEnvelope, DetachedWindowEntry, GpuCard, GpuSettings, HostKeyRequest, JobCancelPreview, Profile, JumpHost, LoginSecret, Secrets, ServerState, ShutdownNotice, SlurmJob, SlurmScope, ThemePreference, ThemeState, TmpCleanupPreview, Tunnel, UpdateState } from './types';
+import type { DetachedKind, DetachedSnapshotEnvelope, DetachedWindowEntry, GpuCard, GpuSettings, HostKeyRequest, JobCancelPreview, Profile, LoginSecret, Secrets, ServerState, ShutdownNotice, SlurmJob, SlurmScope, ThemePreference, ThemeState, TmpCleanupPreview, Tunnel, UpdateState } from './types';
 const api = window.lion ?? desktopApi;
 const TerminalWorkspace = defineAsyncComponent(() => import('./components/TerminalWorkspace.vue'));
 const FileWorkspace = defineAsyncComponent(() => import('./components/FileWorkspace.vue'));
@@ -61,10 +63,7 @@ const { state: appearanceState, imageUrl: backgroundUrl, opacity: backgroundOpac
 const profiles = ref<Profile[]>([]);
 const states = reactive<Record<string, ServerState>>({});
 const selectedId = ref('');
-const page = ref<'workspace' | 'codex' | 'terminal' | 'files' | 'tasks'>('workspace');
-const codexErrors = reactive<Record<string, string>>({});
-const codexRequestIds: Record<string, number> = {};
-const codexRevisions: Record<string, number> = {};
+const page = ref<'workspace' | 'terminal' | 'files' | 'tasks'>('workspace');
 const version = ref('1.0.0');
 const update = ref<UpdateState | null>(null);
 let updateRevision = 0;
@@ -191,6 +190,7 @@ const connectionGenerations: Record<string, number> = {};
 const hostRequests = ref<HostKeyRequest[]>([]);
 const runtimeSecrets: Record<string, Secrets> = {};
 let clockId: ReturnType<typeof setInterval>;
+let removeProfile: (() => void) | undefined;
 let removeState: (() => void) | undefined;
 let removeHost: (() => void) | undefined;
 let removeTheme: (() => void) | undefined;
@@ -296,31 +296,6 @@ const tunnelDraft = reactive<Tunnel>(freshTunnel());
 const selected = computed(() => profiles.value.find(p => p.id === selectedId.value));
 const currentState = computed(() => selected.value ? getState(selected.value) : null);
 const connected = computed(() => currentState.value?.status === 'connected');
-const codex = computed(() => currentState.value?.codex);
-const codexBusy = computed(() => Boolean(selected.value && (busy[`codex:${selected.value.id}`] || ['checking', 'installing', 'restarting'].includes(codex.value?.status || ''))));
-const codexInstalling = computed(() => ['installing', 'restarting'].includes(codex.value?.status || '') || Boolean(selected.value && busy[`codexInstall:${selected.value.id}`]));
-const codexError = computed(() => selected.value ? codexErrors[selected.value.id] || codex.value?.error || '' : '');
-const codexCanInstall = computed(() => Boolean(connected.value && !codexBusy.value && !codexError.value && codex.value?.canInstall && codex.value.latestVersion && (codex.value.installed === false || codex.value.installed === true && codex.value.updateAvailable && newerVersion(codex.value.latestVersion, codex.value.currentVersion))));
-const codexActionLabel = computed(() => codex.value?.status === 'restarting' ? t("正在重启") : codexInstalling.value ? codex.value?.installed === false ? t("正在安装") : t("正在更新") : codex.value?.installed === false ? t("安装 Codex") : t("更新 Codex"));
-const codexStatusLabel = computed(() => {
-    if (!connected.value)
-        return t("等待连接");
-    if (codex.value?.status === 'checking' || codexBusy.value && !codexInstalling.value)
-        return t("正在检测");
-    if (codex.value?.status === 'restarting')
-        return t("正在重启");
-    if (codexInstalling.value)
-        return codex.value?.installed === false ? t("正在安装") : t("正在更新");
-    if (codexError.value)
-        return t("检测或操作未完成");
-    if (codex.value?.installed === false)
-        return t("尚未安装");
-    if (codex.value?.updateAvailable && newerVersion(codex.value.latestVersion, codex.value.currentVersion))
-        return t("有新版本");
-    if (codex.value?.currentVersion && codex.value?.latestVersion)
-        return t("已是最新版本");
-    return t("等待检测");
-});
 const connectionActive = computed(() => currentState.value && !['disconnected', 'error', 'failed', 'idle'].includes(currentState.value.status));
 const gpu = computed(() => currentState.value?.gpu);
 const gpuUserNames = computed(() => new Map((gpu.value?.cards || []).map(card => [card.uuid, gpuUsers(card)])));
@@ -385,7 +360,7 @@ const hasGpuSample = computed(() => Boolean(gpu.value?.lastUpdated));
 const gpuFresh = computed(() => Boolean(selected.value && currentState.value && sampleIsFresh(selected.value, currentState.value)));
 const gpuTimerActive = computed(() => Boolean(connected.value && selected.value?.gpu.enabled));
 const gpuTimerSampling = computed(() => gpuTimerActive.value && Boolean(gpu.value?.initialConfirming || gpuDetecting.value));
-const gpuSampleNotice = computed(() => !connected.value ? t("连接设备后，将自动读取显卡状态") : !selected.value?.gpu.enabled ? t("自动检测已暂停，可手动刷新") : gpu.value?.initialConfirming ? t("已读取显卡，正在快速确认空闲状态\u2026") : hasGpuSample.value ? '' : t("正在读取首次显卡状态\u2026"));
+const gpuSampleNotice = computed(() => !connected.value ? t("连接设备后，将自动读取显卡状态") : !selected.value?.gpu.enabled ? t("自动检测已暂停，可手动刷新") : gpu.value?.initialConfirming ? t("已读取显卡，正在快速确认空闲状态\u2026") : hasGpuSample.value || gpu.value?.error ? '' : t("正在读取首次显卡状态\u2026"));
 const gpuPollDuration = computed(() => {
     const interval = Math.min(300, Math.max(2, gpu.value?.intervalSec || selected.value?.gpu.intervalSec || 5)) * 1000;
     const completed = timestamp(gpu.value?.lastUpdated);
@@ -442,10 +417,6 @@ watch([selectedId, page, connected, shutdown], ([id, view, isConnected, shutting
 const slurmPageCount = computed(() => Math.max(1, Math.ceil(slurmJobs.value.length / slurmPageSize)));
 const slurmPageRows = computed(() => slurmJobs.value.slice((slurmPage.value - 1) * slurmPageSize, slurmPage.value * slurmPageSize));
 watch([selectedId, slurmScope], () => { slurmPage.value = 1; });
-watch([page, selectedId, connected], ([view, id, isConnected]) => {
-    if (view === 'codex' && id && isConnected)
-        void refreshCodex();
-});
 watch([() => slurmJobs.value.length, slurmLoading], ([count, isLoading]) => {
     if (!isLoading)
         slurmPage.value = Math.min(slurmPage.value, Math.max(1, Math.ceil(Number(count) / slurmPageSize)));
@@ -486,32 +457,6 @@ function getState(profile: Profile): ServerState {
         gpu: { status: 'unknown', availability: 'unknown', cards: [], idleCount: 0, total: 0, intervalSec: profile.gpu.intervalSec },
         tunnels: [], events: [],
     };
-}
-function newerVersion(latest?: string | null, current?: string | null): boolean {
-    const parse = (value?: string | null) => value?.trim().match(/^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/);
-    const next = parse(latest), installed = parse(current);
-    if (!next || !installed)
-        return false;
-    for (let index = 1; index <= 3; index += 1) {
-        if (Number(next[index]) !== Number(installed[index]))
-            return Number(next[index]) > Number(installed[index]);
-    }
-    if (!next[4] || !installed[4])
-        return Boolean(installed[4] && !next[4]);
-    const left = next[4].split('.'), right = installed[4].split('.');
-    for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
-        if (left[index] === undefined || right[index] === undefined)
-            return left[index] !== undefined;
-        if (left[index] === right[index])
-            continue;
-        const numericLeft = /^\d+$/.test(left[index]), numericRight = /^\d+$/.test(right[index]);
-        if (numericLeft && numericRight)
-            return Number(left[index]) > Number(right[index]);
-        if (numericLeft !== numericRight)
-            return !numericLeft;
-        return left[index] > right[index];
-    }
-    return false;
 }
 function markDetachedOptimistically(entry: DetachedWindowEntry) {
     if (!detachedWindows.value.some(item => item.profileId === entry.profileId && item.kind === entry.kind)) {
@@ -613,19 +558,6 @@ async function reclaimAndShowView(kind: DetachedKind, profileId: string) {
         }
     }
 }
-function openCodex() {
-    reclaimGeneration += 1;
-    handoffBusy.value = false;
-    page.value = 'codex';
-    window.scrollTo({ top: 0 });
-    void nextTick(() => document.querySelector<HTMLButtonElement>('[data-testid="codex-back"]')?.focus());
-}
-function backFromCodex() {
-    reclaimGeneration += 1;
-    handoffBusy.value = false;
-    page.value = 'workspace';
-    void nextTick(() => document.querySelector<HTMLButtonElement>('[data-testid="tool-codex"]')?.focus());
-}
 function openTerminal() {
     if (!selectedId.value) return;
     void reclaimAndShowView('terminal', selectedId.value);
@@ -705,45 +637,6 @@ async function detachFiles() {
     } finally {
         handoffBusy.value = false;
     }
-}
-async function runCodexOperation(install: boolean) {
-    const profile = selected.value;
-    if (!profile || !connected.value || codexBusy.value || shutdown.value || install && !codexCanInstall.value)
-        return;
-    if (!api?.refreshCodex || install && !api.installCodex) {
-        codexErrors[profile.id] = "当前界面未连接支持小工具的桌面后台。";
-        return;
-    }
-    const id = profile.id;
-    const generation = connectionGenerations[id] || 0;
-    const revision = codexRevisions[id] || 0;
-    const requestId = codexRequestIds[id] = (codexRequestIds[id] || 0) + 1;
-    delete codexErrors[id];
-    busy[`codex:${id}`] = true;
-    busy[`codexInstall:${id}`] = install;
-    try {
-        const result = await (install ? api.installCodex(id) : api.refreshCodex(id));
-        if (disposed || codexRequestIds[id] !== requestId || (connectionGenerations[id] || 0) !== generation || states[id]?.status !== 'connected')
-            return;
-        // A live event may already contain a newer operation stage or result.
-        if ((codexRevisions[id] || 0) === revision)
-            states[id] = { ...states[id], codex: result };
-    }
-    catch (error) {
-        if (!disposed && codexRequestIds[id] === requestId && (connectionGenerations[id] || 0) === generation && states[id]?.status === 'connected')
-            codexErrors[id] = cleanError(error);
-    }
-    finally {
-        if (codexRequestIds[id] === requestId) {
-            busy[`codex:${id}`] = false;
-            busy[`codexInstall:${id}`] = false;
-        }
-    }
-}
-function refreshCodex() { return runCodexOperation(false); }
-function installCodex() { return runCodexOperation(true); }
-function codexMethodLabel(method?: CodexState['installMethod']) {
-    return method === 'npm' ? t("npm 全局安装") : method === 'native' ? t("官方原生安装") : method === 'unknown' ? t("安装来源未识别") : t("检测后显示");
 }
 function gpuAvailabilityFor(state: ServerState): NonNullable<ServerState['gpu']['availability']> {
     return state.gpu.availability || (state.gpu.cards.length > 0 ? 'available' : 'unknown');
@@ -1015,11 +908,73 @@ async function focusFirst() {
     panel?.querySelector<HTMLInputElement>('input, button')?.focus();
 }
 function activePanel(): HTMLElement | null { return document.querySelector('.host-modal') || document.querySelector('.slurm-log-modal') || document.querySelector('.slurm-resource-modal') || document.querySelector('.confirm-modal') || document.querySelector('.credential-modal') || document.querySelector('.settings-modal') || document.querySelector('.drawer'); }
-function openDevice(profile?: Profile) {
-    cancelConnectionTest();
-    Object.assign(deviceDraft, clone(profile || freshProfile()), { jumpHosts: clone(profile?.jumpHosts || []) });
+const selectedImportAlias = ref('');
+const nameEdited = ref(false);
+const configHosts = ref<import('./types').SshConfigHost[]>([]);
+const importError = ref('');
+let importRevision = 0;
+async function loadHosts() {
+    const revision = ++importRevision;
+    configHosts.value = [];
+    importError.value = '';
+    if (!api?.listSshConfigHosts) return;
+    try {
+        const entries = await api.listSshConfigHosts();
+        if (importRevision === revision) configHosts.value = entries;
+    } catch (e) { if (importRevision === revision) importError.value = cleanError(e); }
+}
+function resetDraft(value: Profile) {
+    for (const field of Object.keys(deviceDraft)) Reflect.deleteProperty(deviceDraft, field);
+    Object.assign(deviceDraft, clone(value), { jumpHosts: clone(value.jumpHosts || []) });
+    selectedImportAlias.value = value.sshConfigAlias || '';
     for (const key of Object.keys(jumpSecrets)) delete jumpSecrets[key];
     for (const hop of deviceDraft.jumpHosts!) jumpSecrets[hop.id] = { remember: Boolean(hop.hasSavedSecret) };
+}
+function fillImport(profile: Profile) {
+    const draft = clone(profile);
+    draft.id = deviceDraft.id;
+    // Reusing a hop ID keeps its encrypted credentials bound to the same endpoint.
+    const previous = [...deviceDraft.jumpHosts || []];
+    for (const hop of draft.jumpHosts || []) {
+        const index = previous.findIndex(p => p.host === hop.host && p.port === hop.port && p.username === hop.username);
+        if (index >= 0) {
+            const old = previous.splice(index, 1)[0]!;
+            hop.id = old.id;
+            hop.hasSavedSecret ??= old.hasSavedSecret;
+        }
+    }
+    if (editing.value || (nameEdited.value && deviceDraft.name.trim())) draft.name = deviceDraft.name;
+    else nameEdited.value = false;
+    draft.gpu = deviceDraft.gpu;
+    draft.autoReconnect = deviceDraft.autoReconnect;
+    draft.tunnels = [...deviceDraft.tunnels];
+    resetDraft(draft);
+    devicePassword.value = devicePassphrase.value = '';
+    rememberSecret.value = Boolean(draft.hasSavedSecret ?? profiles.value.find(p => p.id === draft.id)?.hasSavedSecret);
+    formError.value = importError.value = '';
+}
+function importAlias(event: Event) {
+    const select = event.target as HTMLSelectElement;
+    const alias = select.value;
+    if (!alias) {
+        select.value = selectedImportAlias.value;
+        return;
+    }
+    const entry = configHosts.value.find(h => h.alias === alias);
+    if (entry?.draft) {
+        selectedImportAlias.value = entry.alias;
+        fillImport({ ...entry.draft, sshConfigAlias: entry.alias, syncWithSshConfig: true });
+    } else {
+        select.value = selectedImportAlias.value;
+        importError.value = entry?.error || '';
+    }
+}
+watch(settingsOpen, open => { if (!open && drawer.value === 'device') void loadHosts(); });
+function openDevice(profile?: Profile) {
+    cancelConnectionTest();
+    void loadHosts();
+    resetDraft(profile || freshProfile());
+    nameEdited.value = false;
     clearConnectionTestResults();
     editing.value = Boolean(profile);
     devicePassword.value = '';
@@ -1040,7 +995,7 @@ function openTunnel(tunnel?: Tunnel) {
     void focusFirst();
 }
 function closeDrawer() {
-    if (!busy.save) { cancelConnectionTest(); drawer.value = null; }
+    if (!busy.save) { importRevision++; cancelConnectionTest(); drawer.value = null; }
 }
 function clearConnectionTestResults() {
     for (const key of Object.keys(connectionTestResults)) delete connectionTestResults[key];
@@ -1048,24 +1003,41 @@ function clearConnectionTestResults() {
 function draftSecrets(): Secrets {
     const saved = profiles.value.find(profile => profile.id === deviceDraft.id);
     const prior = runtimeSecrets[deviceDraft.id];
-    const sameLogin = (left: Profile | JumpHost | undefined, right: Profile | JumpHost) => left && ['host', 'port', 'username', 'authType', 'keyPath'].every(key => left[key as keyof JumpHost] === right[key as keyof JumpHost]);
     const hops: Record<string, LoginSecret> = {};
     for (const hop of deviceDraft.jumpHosts || []) {
-        const previous = sameLogin(saved?.jumpHosts?.find(item => item.id === hop.id), hop) ? prior?.jumpHosts?.[hop.id] : undefined;
+        const previous = sameDraftLogin(saved?.jumpHosts?.find(item => item.id === hop.id), hop) ? prior?.jumpHosts?.[hop.id] : undefined;
         const entered = jumpSecrets[hop.id] || {};
         hops[hop.id] = { ...previous, ...Object.fromEntries(Object.entries(entered).filter(([, value]) => value !== '' && value !== undefined)) };
     }
     return {
-        ...(sameLogin(saved, deviceDraft) ? prior : {}),
-        ...(deviceDraft.authType === 'password' ? { password: devicePassword.value || (sameLogin(saved, deviceDraft) ? prior?.password : undefined) } : { passphrase: devicePassphrase.value || (sameLogin(saved, deviceDraft) ? prior?.passphrase : undefined) }),
+        ...(sameDraftLogin(saved, deviceDraft) ? prior : {}),
+        ...(deviceDraft.authType === 'password' ? { password: devicePassword.value || (sameDraftLogin(saved, deviceDraft) ? prior?.password : undefined) } : { passphrase: devicePassphrase.value || (sameDraftLogin(saved, deviceDraft) ? prior?.passphrase : undefined) }),
+        ...(deviceDraft.authType === 'auto' && devicePassword.value ? { password: devicePassword.value } : {}),
         remember: rememberSecret.value, jumpHosts: hops,
     };
+}
+const pending = drawerUpdates();
+function reconcileDrawer() {
+    const change = pending.take(connectionTestId.value !== '', drawer.value === 'device' ? deviceDraft : undefined);
+    if (!change) return;
+    const { update, keep } = change;
+    const preserved = hopInputs(update, clone(jumpSecrets), deviceDraft);
+    resetDraft(update);
+    Object.assign(jumpSecrets, preserved);
+    if (!keep) {
+        devicePassword.value = devicePassphrase.value = '';
+        rememberSecret.value = Boolean(update.hasSavedSecret);
+    }
+}
+function finishConnectionTest() {
+    connectionTestId.value = '';
+    connectionTestTarget.value = '';
+    reconcileDrawer();
 }
 function cancelConnectionTest() {
     const id = connectionTestId.value;
     if (!id) return;
-    connectionTestId.value = '';
-    connectionTestTarget.value = '';
+    finishConnectionTest();
     hostRequests.value = hostRequests.value.filter(request => request.profileId !== id);
     void api?.cancelTestConnection(id).catch(error => notify(cleanError(error), true));
 }
@@ -1085,7 +1057,7 @@ async function testConnection(through?: string) {
         if (connectionTestId.value === id) connectionTestResults[target] = { text: cleanError(error), error: true };
     } finally {
         hostRequests.value = hostRequests.value.filter(request => request.profileId !== id);
-        if (connectionTestId.value === id) { connectionTestId.value = ''; connectionTestTarget.value = ''; }
+        if (connectionTestId.value === id) finishConnectionTest();
     }
 }
 watch([deviceDraft, jumpSecrets, devicePassword, devicePassphrase], () => {
@@ -1120,7 +1092,10 @@ async function saveDevice() {
     const success = await action('save', async () => {
         const saved = await api!.saveProfile(profile, secrets);
         replaceProfile(saved);
-        runtimeSecrets[saved.id] = secrets;
+        runtimeSecrets[saved.id] = {
+            ...(sameDraftLogin(profile, saved) ? secrets : {}),
+            jumpHosts: hopInputs(saved, secrets.jumpHosts, profile),
+        };
         selectProfile(saved);
     });
     if (success) {
@@ -1152,17 +1127,20 @@ async function saveTunnel() {
 }
 async function chooseKey() {
     await action('pickKey', async () => { const path = await api!.pickKey(); if (path)
-        deviceDraft.keyPath = path; });
+        { deviceDraft.keyPath = path; deviceDraft.identityFiles = undefined; } });
+}
+function openCredentialDialog(profile: Profile) {
+    credentialProfile.value = profile;
+    credentialPassword.value = '';
+    credentialPassphrase.value = '';
+    credentialRemember.value = false;
+    for (const key of Object.keys(credentialJumpSecrets)) delete credentialJumpSecrets[key];
+    Object.assign(credentialJumpSecrets, hopInputs(profile, runtimeSecrets[profile.id]?.jumpHosts));
+    void focusFirst();
 }
 async function requestConnection(profile: Profile) {
     if (profile.authType === 'password' && !profile.hasSavedSecret && !runtimeSecrets[profile.id]?.password || profile.jumpHosts?.some(hop => hop.authType === 'password' && !hop.hasSavedSecret && !runtimeSecrets[profile.id]?.jumpHosts?.[hop.id]?.password)) {
-        credentialProfile.value = profile;
-        credentialPassword.value = '';
-        credentialPassphrase.value = '';
-        credentialRemember.value = false;
-        for (const key of Object.keys(credentialJumpSecrets)) delete credentialJumpSecrets[key];
-        for (const hop of profile.jumpHosts || []) credentialJumpSecrets[hop.id] = { ...runtimeSecrets[profile.id]?.jumpHosts?.[hop.id] };
-        void focusFirst();
+        openCredentialDialog(profile);
         return;
     }
     await action(`connect:${profile.id}`, () => api!.connect(profile.id, runtimeSecrets[profile.id]));
@@ -1171,6 +1149,13 @@ async function submitCredentials() {
     const profile = credentialProfile.value;
     if (!profile)
         return;
+    const latest = profiles.value.find(p => p.id === profile.id);
+    if (latest && !sameRouteLogin(profile, latest)) {
+        delete runtimeSecrets[profile.id];
+        notify(() => t('SSH 配置已更新，请为新服务器重新输入凭据'), true);
+        openCredentialDialog(latest);
+        return;
+    }
     const secrets: Secrets = {
         ...runtimeSecrets[profile.id],
         ...(credentialPassword.value ? { password: credentialPassword.value } : {}),
@@ -1178,12 +1163,33 @@ async function submitCredentials() {
         remember: credentialRemember.value ? true : undefined,
         jumpHosts: clone(credentialJumpSecrets),
     };
-    runtimeSecrets[profile.id] = secrets;
+    const rememberAny = Boolean(credentialRemember.value || Object.values(secrets.jumpHosts || {}).some(secret => secret.remember));
     credentialProfile.value = null;
     await action(`connect:${profile.id}`, async () => {
-        if (credentialRemember.value || Object.values(secrets.jumpHosts || {}).some(secret => secret.remember))
-            replaceProfile(await api!.saveProfile(clone(profile), secrets));
-        await api!.connect(profile.id, secrets);
+        if (rememberAny) {
+            const saved = await api!.saveProfile(clone(profile), secrets);
+            replaceProfile(saved);
+            if (!sameRouteLogin(profile, saved)) {
+                delete runtimeSecrets[profile.id];
+                notify(() => t('SSH 配置已更新，请为新服务器重新输入凭据'), true);
+                openCredentialDialog(saved);
+                return;
+            }
+        }
+        try {
+            await api!.connect(profile.id, secrets);
+        } catch (error) {
+            const current = profiles.value.find(p => p.id === profile.id);
+            if (current && !sameRouteLogin(profile, current)) {
+                delete runtimeSecrets[profile.id];
+                openCredentialDialog(current);
+            }
+            throw error;
+        }
+        const current = profiles.value.find(p => p.id === profile.id);
+        if (!current || sameRouteLogin(profile, current)) {
+            runtimeSecrets[profile.id] = secrets;
+        }
     });
 }
 
@@ -1373,15 +1379,26 @@ onMounted(() => {
             startupError.value = error.message;
             loading.value = true;
         });
+        removeProfile = api.onProfileUpdated?.(profile => {
+            const previous = profiles.value.find(p => p.id === profile.id);
+            if (!previous || !sameRouteLogin(previous, profile)) {
+                delete runtimeSecrets[profile.id];
+            }
+            replaceProfile(profile);
+            if (credentialProfile.value?.id === profile.id && !sameRouteLogin(credentialProfile.value, profile)) {
+                notify(() => t('SSH 配置已更新，请为新服务器重新输入凭据'), true);
+                openCredentialDialog(profile);
+            }
+            if (drawer.value === 'device' && deviceDraft.id === profile.id && deviceDraft.syncWithSshConfig) {
+                pending.queue(profile);
+                reconcileDrawer();
+            }
+        });
         removeState = api.onState(state => {
             initializingStates?.add(state.profileId);
             if (state.status !== 'awaiting-trust')
                 hostRequests.value = hostRequests.value.filter(request => request.profileId !== state.profileId);
             const previous = states[state.profileId];
-            if (state.codex && JSON.stringify(previous?.codex) !== JSON.stringify(state.codex)) {
-                codexRevisions[state.profileId] = (codexRevisions[state.profileId] || 0) + 1;
-                delete codexErrors[state.profileId];
-            }
             if (previous?.status !== state.status && (previous?.status === 'connected' || state.status === 'connected')) {
                 connectionGenerations[state.profileId] = (connectionGenerations[state.profileId] || 0) + 1;
             }
@@ -1404,7 +1421,7 @@ onMounted(() => {
     }
     void initialize();
 });
-onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clockId); removeState?.(); removeHost?.(); removeTheme?.(); removeLanguage?.(); removeShutdown?.(); removeDetachedWindows?.(); removeBackendError?.(); removeUpdate?.(); systemTheme.removeEventListener('change', systemThemeChanged); window.removeEventListener('languagechange', systemLanguageChanged); document.removeEventListener('keydown', keyHandler); });
+onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clockId); removeProfile?.(); removeState?.(); removeHost?.(); removeTheme?.(); removeLanguage?.(); removeShutdown?.(); removeDetachedWindows?.(); removeBackendError?.(); removeUpdate?.(); systemTheme.removeEventListener('change', systemThemeChanged); window.removeEventListener('languagechange', systemLanguageChanged); document.removeEventListener('keydown', keyHandler); });
 </script>
 
 <template>
@@ -1457,30 +1474,13 @@ onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clock
       <TerminalWorkspace v-if="terminalVisited" ref="terminalWorkspaceRef" v-show="page === 'terminal'" :visible="page === 'terminal'" :api="api" :profile-id="selectedId" :profiles="profiles" :states="states" :disabled="Boolean(shutdown) || handoffBusy" :detached-profile-ids="detachedTerminalIds" @back="backFromTerminal" @detach="detachTerminal" @connect="selected && requestConnection(selected)" />
       <TaskManagerWorkspace v-if="tasksVisited" ref="taskManagerWorkspaceRef" v-show="page === 'tasks'" :visible="page === 'tasks'" :api="api" :profile-id="selectedId" :profiles="profiles" :states="states" :disabled="Boolean(shutdown) || handoffBusy" :detached-profile-ids="detachedTaskIds" @back="backFromTasks" @detach="detachTasks" @connect="selected && requestConnection(selected)" />
 
-      <section v-if="page === 'codex'" class="codex-page" data-testid="codex-page">
-        <div class="tool-page-toolbar"><button class="button secondary small" data-testid="codex-back" @click="backFromCodex"><Icon name="back" :size="16" />{{ t('返回工作台') }}</button></div>
-        <template v-if="selected && currentState">
-          <section class="codex-summary card" :aria-busy="codexBusy">
-            <div class="codex-heading"><div class="codex-app-icon"><Icon name="chatgpt" :size="29" /></div><div class="codex-heading-text"><h2>Codex CLI</h2></div><span class="status-badge" :class="!connected ? 'neutral' : codexError ? 'negative' : codexBusy ? 'pending' : codex?.updateAvailable ? 'pending' : codex?.installed ? 'positive' : 'neutral'" data-testid="codex-status" role="status"><i class="status-dot" :class="!connected ? 'neutral' : codexError ? 'negative' : codexBusy || codex?.updateAvailable ? 'pending' : codex?.installed ? 'positive' : 'neutral'" />{{ codexStatusLabel }}</span></div>
-            <div class="codex-versions"><div><span>{{ t('服务器上的版本') }}</span><strong data-testid="codex-current-version">{{ codex?.currentVersion || (codex?.installed === false ? t("未安装") : t("尚未检测")) }}</strong><small>{{ codexMethodLabel(codex?.installMethod) }}</small></div><span class="codex-version-arrow" aria-hidden="true"><Icon name="arrow" :size="23" /></span><div><span>{{ t('最新稳定版') }}</span><strong data-testid="codex-latest-version">{{ codex?.latestVersion || t("尚未检测") }}</strong><small>{{ t('OpenAI 官方发布') }}</small></div></div>
-            <div v-if="codex?.executablePath" class="codex-executable"><Icon name="folder" :size="14" /><span :title="codex.executablePath">{{ codex.executablePath }}</span></div>
-            <div v-if="!connected" class="codex-note" data-testid="codex-connection-note" role="status"><Icon name="info" :size="17" /><div><strong>{{ t('连接服务器后即可检测和更新') }}</strong><p>{{ codex?.lastChecked ? t("当前显示上次检测结果。") : t("安装状态尚未确认。") }}</p></div><button v-if="!connectionActive" class="button secondary small" data-testid="codex-connect" :disabled="busy[`connect:${selected.id}`]" @click="requestConnection(selected)"><Icon name="link" :size="14" />{{ t('连接设备') }}</button><span v-else>{{ statusLabel(currentState.status) }}</span></div>
-            <div v-if="codexError" class="codex-note error" data-testid="codex-error" role="alert"><Icon name="alert" :size="17" /><div><strong>{{ t('操作未完成') }}</strong><p>{{ message(codexError) }}</p></div></div>
-            <div v-if="codex?.unsupportedReason" class="codex-note" data-testid="codex-unsupported"><Icon name="info" :size="17" /><p>{{ message(codex.unsupportedReason) }}</p></div>
-            <div class="codex-actions"><span>{{ codex?.lastChecked ? t("检测于 {0}", { "0": timeText(codex.lastChecked, true) }) : t("进入页面后自动检测版本") }}</span><div><button class="button secondary" data-testid="codex-refresh" :disabled="!connected || codexBusy" @click="refreshCodex"><Icon name="refresh" :size="16" :class="{ spinning: codexBusy && !codexInstalling }" />{{ codexBusy && !codexInstalling ? t("正在检测") : t("检查版本") }}</button><button class="button primary" data-testid="codex-install" :disabled="!codexCanInstall" @click="installCodex"><Icon :name="codexInstalling ? 'refresh' : 'download'" :size="16" :class="{ spinning: codexInstalling }" />{{ codexActionLabel }}</button></div></div>
-          </section>
-          <section v-if="codex?.lastResult || codex?.restartMessage || codex?.log?.length" class="codex-result card" data-testid="codex-result"><div class="section-heading"><div class="heading-label"><span class="section-icon blue"><Icon name="activity" :size="19" /></span><h2>{{ codexInstalling ? t("操作进度") : t("操作结果") }}</h2></div><Icon v-if="codexInstalling" name="refresh" :size="16" class="spinning" /></div><div class="codex-result-body"><p v-if="codex.lastResult">{{ message(codex.lastResult) }}</p><div v-if="codex.restartMessage" class="codex-restart" :class="{ warning: ['manual', 'failed'].includes(codex.restartStatus || '') }" data-testid="codex-restart"><Icon :name="codex.restartStatus === 'restarted' ? 'check' : 'info'" :size="16" /><span>{{ message(codex.restartMessage) }}</span></div><ol v-if="codex.log?.length" class="codex-log" data-testid="codex-log"><li v-for="(line, index) in codex.log" :key="index">{{ message(line) }}</li></ol></div></section>
-        </template>
-        <section v-else class="codex-no-server card"><Icon name="server" :size="28" /><h2>{{ t('先选择一台服务器') }}</h2><p>{{ t('从左侧选择设备，或添加你的第一台设备。') }}</p><button class="button secondary" @click="openDevice()"><Icon name="plus" :size="15" />{{ t('添加设备') }}</button></section>
-      </section>
-
       <template v-if="page === 'workspace' && selected && currentState">
         <section class="device-card card">
-          <div class="device-identity"><div class="device-avatar"><Icon name="server" :size="27" /></div><div class="device-title"><div class="device-title-line"><h2>{{ selected.name }}</h2><span class="status-badge" :class="statusClass(currentState.status)"><i class="status-dot" :class="statusClass(currentState.status)" />{{ statusLabel(currentState.status) }}</span></div><div class="device-address">{{ selected.username }}@{{ selected.host }}<span>:{{ selected.port }}</span><span class="divider">/</span><Icon :name="selected.authType === 'key' ? 'key' : 'lock'" :size="13" />{{ selected.authType === 'key' ? t("密钥认证") : t("密码认证") }}</div></div></div>
+          <div class="device-identity"><div class="device-avatar"><Icon name="server" :size="27" /></div><div class="device-title"><div class="device-title-line"><h2>{{ selected.name }}</h2><span class="status-badge" :class="statusClass(currentState.status)"><i class="status-dot" :class="statusClass(currentState.status)" />{{ statusLabel(currentState.status) }}</span></div><div class="device-address">{{ selected.username }}@{{ selected.host }}<span>:{{ selected.port }}</span><span class="divider">/</span><Icon :name="selected.authType === 'key' ? 'key' : 'lock'" :size="13" />{{ selected.authType === 'auto' ? t('自动 / Agent') : selected.authType === 'key' ? t("密钥认证") : t("密码认证") }}</div></div></div>
           <div class="device-actions"><button class="icon-button" data-testid="edit-device" :title="t('编辑设备')" :aria-label="t('编辑设备')" @click="openDevice(selected)"><Icon name="edit" :size="18" /></button><button class="icon-button danger-hover" :title="t('移除设备')" :aria-label="t('移除设备')" @click="deleting = { kind: 'device', id: selected.id, name: selected.name }"><Icon name="trash" :size="18" /></button><span class="action-divider" /><button v-if="connectionActive" class="button secondary disconnect-button" :disabled="busy[`disconnect:${selected.id}`] || currentState.status === 'disconnecting'" @click="disconnect(selected)"><Icon name="power" :size="16" />{{ currentState.status === 'disconnecting' ? t("正在关闭") : t("断开连接") }}</button><button v-else data-testid="connect-button" class="button primary" :disabled="busy[`connect:${selected.id}`]" @click="requestConnection(selected)"><Icon name="link" :size="17" />{{ t('连接设备') }}</button></div>
           <div v-if="!showGpuCard" data-testid="gpu-detect-note" class="gpu-detect-note" role="status"><Icon :name="gpuDetecting ? 'refresh' : gpuAvailability === 'absent' ? 'info' : 'chip'" :size="14" :class="{ spinning: gpuDetecting }" /><span>{{ gpuDetectionText }}</span><small v-if="gpuDetectionDetail" :title="message(gpuDetectionDetail)">{{ message(gpuDetectionDetail) }}</small><span v-if="gpuAvailability === 'unavailable' && connected && selected.gpu.enabled" class="gpu-recheck-schedule">{{ t('每 60 秒重新检测') }}</span><button v-if="connected" data-testid="gpu-recheck" class="text-button" :disabled="busy.refresh || gpuDetecting" @click="action('refresh', () => api!.refreshGpu(selected!.id))">{{ t('重新检测') }}</button></div>
           <div v-if="slurmDetectionError" class="slurm-detect-note" data-testid="slurm-detect-note" role="status"><Icon name="info" :size="14" /><span>{{ t('作业监测待确认') }}</span><small :title="message(slurmDetectionError)">{{ message(slurmDetectionError) }}</small><button v-if="connected" class="text-button" :disabled="busy[`slurmRefresh:${selected.id}`]" @click="action(`slurmRefresh:${selected!.id}`, () => api!.refreshSlurm(selected!.id))">{{ t('重新检测') }}</button></div>
-          <div v-if="currentState.error" class="inline-error"><Icon name="alert" :size="16" /><span>{{ message(currentState.error) }}</span><button v-if="selected.authType === 'key' && !connectionActive" class="text-button" @click="credentialProfile = selected; credentialPassphrase = ''; credentialPassword = ''; credentialRemember = false; focusFirst()">{{ t('填写密钥口令') }}</button></div>
+          <div v-if="currentState.error" class="inline-error"><Icon name="alert" :size="16" /><span>{{ message(currentState.error) }}</span><button v-if="selected.authType !== 'password' && !connectionActive" class="text-button" @click="openCredentialDialog(selected)">{{ t('填写密钥口令') }}</button></div>
         </section>
 
         <section v-if="showGpuCard" data-testid="gpu-card" class="gpu-card card">
@@ -1492,13 +1492,13 @@ onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clock
             {{ gpu?.effectiveScope === 'mine' ? t('个人') : t('全部') }}
             <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h12l-3-3M14 11H2l3 3" /></svg>
           </button></div><div class="monitor-controls"><span class="switch-label">{{ t('自动检测') }}</span><button class="switch" :class="{ on: selected.gpu.enabled }" role="switch" :aria-checked="selected.gpu.enabled" :aria-label="t('自动检测显卡')" :disabled="busy.gpuSettings" @click="applyGpu({ enabled: !selected.gpu.enabled })"><span /></button><span class="control-divider" /><label class="interval-control">{{ t('每') }} <input data-testid="gpu-interval" v-model.number="pollInterval" type="number" min="2" max="300" step="1" :aria-label="t('显卡检测间隔秒数')" :disabled="busy.gpuSettings" @change="applyGpu({ intervalSec: Math.round(pollInterval) })" /> {{ t('秒') }}</label><button class="icon-button" data-testid="gpu-refresh" :title="t('立即刷新显卡状态')" :aria-label="t('立即刷新显卡状态')" :disabled="!connected || busy.refresh || ['loading', 'polling'].includes(gpu?.status || '')" @click="action('refresh', () => api!.refreshGpu(selected!.id))"><Icon name="refresh" :size="18" :class="{ spinning: ['loading', 'polling'].includes(gpu?.status || '') }" /></button></div></div>
-          <div v-if="gpu?.partial && gpu.scopeMode === 'slurm-job'" class="gpu-warning">{{ t('作业显卡采样不完整，已检查 {done}/{total} 个作业', { done: gpu.probedJobCount || 0, total: gpu.totalJobCount || 0 }) }}</div>
+          <div v-if="!gpuDetecting && gpu?.partial && gpu.scopeMode === 'slurm-job' && (!gpu.error || gpu.probedJobCount)" class="gpu-warning">{{ t('作业显卡采样不完整，已检查 {done}/{total} 个作业', { done: gpu.probedJobCount || 0, total: gpu.totalJobCount || 0 }) }}</div>
           <div v-if="gpu?.scopeMode === 'user-process' && gpu.ownershipUnknown" class="gpu-warning">{{ t('无法读取进程归属，个人显卡结果未确认') }}</div>
           <div class="gpu-summary-row"><div class="gpu-count"><span class="gpu-count-label">{{ hasGpuSample ? (gpuFresh ? gpu?.initialConfirming ? t("正在确认空闲") : t("可用算力") : t("上次采样")) : t("等待采样") }}</span><div class="gpu-number"><strong>{{ hasGpuSample && !gpu?.initialConfirming ? gpu?.idleCount : '—' }}</strong><span>/ {{ hasGpuSample ? gpu?.total : '—' }} <small>{{ t('张空闲') }}</small></span></div><p v-if="gpuSampleNotice">{{ gpuSampleNotice }}</p></div><div class="poll-clock"><span class="clock-circle gpu-progress-ring" :class="{ paused: !gpuTimerActive, sampling: gpuTimerSampling }" data-testid="gpu-progress-ring" :data-progress="gpuTimerProgress.toFixed(4)" :data-sampling="gpuTimerSampling" aria-hidden="true">
                 <svg width="44" height="44" viewBox="0 0 44 44"><circle class="gpu-progress-track" cx="22" cy="22" r="18" pathLength="100" /><circle class="gpu-progress-value" cx="22" cy="22" r="18" pathLength="100" transform="rotate(-90 22 22)" :stroke-dasharray="gpuTimerSampling ? '25 100' : `${gpuTimerProgress * 100} 100`" :stroke-linecap="gpuTimerSampling || gpuTimerProgress > 0 ? 'round' : 'butt'" /></svg>
                 <Icon class="gpu-progress-center" name="clock" :size="19" />
               </span><div><span class="clock-label">{{ t('下一次检测') }}</span><strong data-testid="gpu-countdown">{{ countdown }}</strong><small>{{ t('更新于') }} {{ timeText(gpu?.lastUpdated) }}</small></div></div></div>
-          <div v-if="gpu?.error && !(showSlurmCard && (gpu.availability === 'absent' || gpu.availability === 'unavailable'))" class="gpu-warning"><Icon name="alert" :size="16" />{{ message(gpu.error) }}<span v-if="hasGpuSample"> {{ t('· 当前展示上次结果') }}</span></div>
+          <div v-if="gpu?.error && !(gpuDetecting && gpu.scopeMode === 'slurm-job') && !(showSlurmCard && (gpu.availability === 'absent' || gpu.availability === 'unavailable'))" class="gpu-warning"><Icon name="alert" :size="16" />{{ message(gpu.error) }}<span v-if="hasGpuSample && (!gpu.partial || !gpu.probedJobCount)"> {{ t('· 当前展示上次结果') }}</span></div>
           <div class="gpu-bottom"><div class="gpu-rule-note"><i class="status-dot" :class="gpuFresh ? 'positive' : 'neutral'" /><span>{{ gpuFresh ? t("采样正常") : hasGpuSample ? t("结果待更新") : t("尚无显卡数据") }}</span><span class="rule-divider">·</span><button class="text-button muted" @click="showGpuRules = !showGpuRules">{{ t('空闲判定规则') }}<Icon name="down" :size="12" :class="{ rotated: showGpuRules }" /></button></div><button class="text-button" :disabled="!gpu?.cards.length" @click="expandedGpu = !expandedGpu">{{ expandedGpu ? t("收起显卡详情") : t("查看显卡详情") }}<Icon name="down" :size="14" :class="{ rotated: expandedGpu }" /></button></div>
           <form v-if="showGpuRules" class="gpu-rules" @submit.prevent="applyGpu(gpuRules)"><label>{{ t('利用率 ≤') }}<span><input v-model.number="gpuRules.idleUtil" type="number" min="0" max="100" required /> %</span></label><label>{{ t('已用显存 ≤') }}<span><input v-model.number="gpuRules.idleMemoryMiB" type="number" min="0" max="131072" required /> MiB</span></label><label>{{ t('连续确认') }}<span><input v-model.number="gpuRules.stableSamples" type="number" min="1" max="10" required /> {{ t('次') }}</span></label><div class="rule-help">{{ t('同时要求没有计算进程。显示进程的少量占用允许存在。') }}</div><button class="button secondary small" type="submit" :disabled="busy.gpuSettings">{{ t('保存规则') }}</button></form>
           <div v-if="expandedGpu && gpu?.cards.length" class="gpu-detail-grid">
@@ -1593,7 +1593,7 @@ onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clock
           <div v-else class="tunnel-empty"><span class="empty-tunnel-icon"><Icon name="exchange" :size="25" /></span><div><strong>{{ t('为这台设备添加第一条隧道') }}</strong><p>{{ t('正向访问远端服务，或反向连接本机服务。') }}</p></div><button class="text-button" @click="openTunnel()">{{ t('添加隧道') }}<Icon name="arrow" :size="15" /></button></div>
         </section>
 
-        <section class="tools-card card" data-testid="tools-card"><div class="section-heading"><div class="heading-label"><span class="section-icon blue"><Icon name="tools" :size="19" /></span><h2>{{ t('小工具') }}</h2></div><span class="tools-caption">{{ selected.name }}</span></div><div class="tools-grid"><button class="tool-entry" data-testid="tool-codex" @click="openCodex"><span class="tool-entry-icon"><Icon name="chatgpt" :size="26" /></span><span class="tool-entry-text"><strong>{{ t('更新 Codex') }}</strong><small>{{ t('查看版本、安装与更新') }}</small></span><Icon name="chevron" :size="16" /></button><button class="tool-entry" data-testid="tool-terminal" @click="openTerminal"><span class="tool-entry-icon"><Icon name="terminal" :size="26" /></span><span class="tool-entry-text"><strong>{{ t('终端') }}</strong><small>{{ t('连接服务器、保留多个会话') }}</small></span><Icon name="chevron" :size="16" /></button><button class="tool-entry" data-testid="tool-files" @click="openFiles"><span class="tool-entry-icon"><Icon name="folder" :size="26" /></span><span class="tool-entry-text"><strong>{{ t('文件管理器') }}</strong><small>{{ t('浏览、编辑与传输远程文件') }}</small></span><Icon name="chevron" :size="16" /></button><button class="tool-entry" data-testid="tool-tasks" @click="openTasks"><span class="tool-entry-icon"><Icon name="gauge" :size="26" /></span><span class="tool-entry-text"><strong>{{ t('任务管理器') }}</strong><small>{{ t('查看进程与系统性能') }}</small></span><Icon name="chevron" :size="16" /></button></div></section>
+        <section class="tools-card card" data-testid="tools-card"><div class="section-heading"><div class="heading-label"><span class="section-icon blue"><Icon name="tools" :size="19" /></span><h2>{{ t('小工具') }}</h2></div><span class="tools-caption">{{ selected.name }}</span></div><div class="tools-grid"><button class="tool-entry" data-testid="tool-terminal" @click="openTerminal"><span class="tool-entry-icon"><Icon name="terminal" :size="26" /></span><span class="tool-entry-text"><strong>{{ t('终端') }}</strong><small>{{ t('连接服务器、保留多个会话') }}</small></span><Icon name="chevron" :size="16" /></button><button class="tool-entry" data-testid="tool-files" @click="openFiles"><span class="tool-entry-icon"><Icon name="folder" :size="26" /></span><span class="tool-entry-text"><strong>{{ t('文件管理器') }}</strong><small>{{ t('浏览、编辑与传输远程文件') }}</small></span><Icon name="chevron" :size="16" /></button><button class="tool-entry" data-testid="tool-tasks" @click="openTasks"><span class="tool-entry-icon"><Icon name="gauge" :size="26" /></span><span class="tool-entry-text"><strong>{{ t('任务管理器') }}</strong><small>{{ t('查看进程与系统性能') }}</small></span><Icon name="chevron" :size="16" /></button></div></section>
 
         <section class="events-card card"><div class="section-heading"><div class="heading-label"><span class="section-icon gray"><Icon name="activity" :size="19" /></span><h2>{{ t('系统日志') }}</h2><span class="light-tag">{{ selected.name }}</span></div></div><div v-if="recentEvents.length" class="event-list" role="log" :aria-label="t('系统日志')"><div v-for="event in recentEvents" :key="event.id" class="event-line"><time>{{ timeText(event.time) }}</time><span class="event-level" :class="['error', 'warn', 'warning'].includes(event.level) ? event.level === 'error' ? 'negative' : 'pending' : 'positive'"><Icon :name="event.level === 'error' ? 'alert' : ['warn', 'warning'].includes(event.level) ? 'info' : 'check'" :size="13" /></span><span>{{ message(event.message) }}</span></div></div><div v-else class="event-empty"><i class="status-dot neutral" />{{ t('暂无事件，连接设备后将在这里记录状态变化。') }}</div></section>
       </template>
@@ -1603,14 +1603,29 @@ onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clock
   </div>
 
   <Transition name="drawer"><div v-if="drawer" class="drawer-backdrop" @click.self="closeDrawer()"><section class="drawer" role="dialog" aria-modal="true" :aria-labelledby="drawer === 'device' ? 'device-form-title' : 'tunnel-form-title'"><div class="drawer-header"><div><span v-if="drawer === 'tunnel'" class="eyebrow">TUNNEL SETTINGS</span><h2 :id="drawer === 'device' ? 'device-form-title' : 'tunnel-form-title'">{{ t(editing ? drawer === 'device' ? '编辑设备' : '编辑隧道' : drawer === 'device' ? '添加设备' : '添加隧道') }}</h2></div><button class="icon-button" :aria-label="t('关闭设置')" @click="closeDrawer()"><Icon name="close" /></button></div>
-      <form v-if="drawer === 'device'" class="drawer-form" @submit.prevent="saveDevice"><div class="form-body"><JumpHostsEditor v-model="deviceDraft.jumpHosts!" :secrets="jumpSecrets" :disabled="Boolean(connectionTestId) || busy.save || !api" :testing="connectionTestTarget" :results="connectionTestResults" :pick-key="() => api!.pickKey()" @test="testConnection" @cancel="cancelConnectionTest" /><fieldset class="connection-fields" :disabled="Boolean(connectionTestId) || busy.save"><div class="form-section-title"><Icon name="server" :size="16" />{{ t('连接信息') }}</div><label class="field">{{ t('设备名称') }}<input v-model="deviceDraft.name" :placeholder="t('例如：训练服务器')" maxlength="80" required /></label><div class="form-row host-row"><label class="field">{{ t('服务器地址') }}<input v-model="deviceDraft.host" :placeholder="t('IP 地址或主机名')" maxlength="255" required /></label><label class="field">{{ t('端口') }}<input v-model.number="deviceDraft.port" type="number" min="1" max="65535" required /></label></div><label class="field">{{ t('用户名') }}<input v-model="deviceDraft.username" :placeholder="t('例如：user')" maxlength="128" required autocomplete="off" /></label><div class="form-section-title"><Icon name="shield" :size="16" />{{ t('认证方式') }}</div><div class="segmented-control"><button type="button" :class="{ active: deviceDraft.authType === 'key' }" @click="deviceDraft.authType = 'key'"><Icon name="key" :size="16" />{{ t('SSH 密钥') }}</button><button type="button" :class="{ active: deviceDraft.authType === 'password' }" @click="deviceDraft.authType = 'password'"><Icon name="lock" :size="16" />{{ t('密码') }}</button></div><template v-if="deviceDraft.authType === 'key'"><label class="field">{{ t('私钥文件') }}<div class="input-with-button"><input v-model="deviceDraft.keyPath" :placeholder="t('选择本机私钥文件')" required /><button type="button" class="icon-button" :title="t('选择私钥文件')" :aria-label="t('选择私钥文件')" @click="chooseKey()"><Icon name="folder" :size="18" /></button></div><small>{{ t('支持 OpenSSH 私钥，文件内容仅用于建立连接。') }}</small></label><label class="field">{{ t('密钥口令') }}<span class="field-optional">{{ t('可选') }}</span><input v-model="devicePassphrase" type="password" :placeholder="editing ? t('留空使用已有口令或未加密密钥') : t('私钥未加密时留空')" autocomplete="new-password" /></label></template><label v-else class="field">{{ t('连接密码') }}<div class="input-with-button"><input v-model="devicePassword" :type="passwordVisible ? 'text' : 'password'" :placeholder="editing ? t('留空保留已有密码') : t('可稍后在连接时输入')" autocomplete="new-password" /><button type="button" class="icon-button" :aria-label="passwordVisible ? t('隐藏密码') : t('显示密码')" @click="passwordVisible = !passwordVisible"><Icon name="eye" :size="17" /></button></div></label><label class="checkbox-row"><input v-model="rememberSecret" type="checkbox" /><span>{{ t(deviceDraft.authType === 'password' ? '记住密码' : '记住密钥口令') }}<small>{{ t('使用系统加密存储；不勾选则仅在本次运行中使用。') }}</small></span></label></fieldset><div class="target-connection-test"><button v-if="connectionTestTarget === 'target'" type="button" class="button secondary" @click="cancelConnectionTest">{{ t('取消测试') }}</button><button v-else type="button" class="button secondary" data-testid="test-target-connection" :disabled="Boolean(connectionTestId) || busy.save || !api" @click="testConnection()"><Icon name="link" :size="15" />{{ t('测试连接') }}</button><span v-if="connectionTestTarget === 'target'" role="status">{{ t('正在测试连接…') }}</span><small v-else-if="deviceDraft.jumpHosts?.length">{{ t('通过全部跳板机测试目标服务器。') }}</small></div><p v-if="connectionTestResults.target" class="connection-test-result" :class="{ error: connectionTestResults.target.error }" role="status">{{ message(connectionTestResults.target.text) }}</p><div class="form-section-title"><Icon name="activity" :size="16" />{{ t('连接与监测') }}</div><label class="checkbox-row"><input v-model="deviceDraft.autoReconnect" type="checkbox" /><span>{{ t('断线后自动重连') }}<small>{{ t('保留配置，关闭旧会话后按递增间隔恢复。') }}</small></span></label><label class="checkbox-row"><input v-model="deviceDraft.gpu.enabled" type="checkbox" /><span>{{ t('自动监测 NVIDIA 显卡') }}<small>{{ t('读取 nvidia-smi 与进程信息。') }}</small></span></label><label class="field inline-field">{{ t('检测间隔') }}<div><input v-model.number="deviceDraft.gpu.intervalSec" type="number" min="2" max="300" required /><span>{{ t('秒') }}</span></div></label><div class="form-note"><Icon name="info" :size="17" /><span>{{ t('首次连接需要确认服务器指纹。连接后，隧道和显卡监测会随设备独立运行。') }}</span></div><div v-if="formError" class="form-error" role="alert">{{ message(formError) }}</div></div><div class="drawer-footer"><button type="button" class="button secondary" @click="closeDrawer()">{{ t('取消') }}</button><button type="submit" data-testid="device-save" class="button primary" :disabled="busy.save || Boolean(connectionTestId)">{{ busy.save ? t("正在保存") : t("保存设备") }}<Icon name="check" :size="16" /></button></div></form>
+      <form v-if="drawer === 'device'" class="drawer-form" @submit.prevent="saveDevice"><div class="form-body"><fieldset class="quick-import" :disabled="Boolean(connectionTestId) || busy.save || !api">
+          <div class="ssh-actions"><strong>{{ t('快速导入') }}</strong><button type="button" class="text-button" @click="openSettings($event)">{{ t('SSH 配置文件') }}</button></div>
+          <select :value="selectedImportAlias" :aria-label="t('从本地导入')" @change="importAlias">
+            <option value="">{{ configHosts.length ? t('从本地导入') : t('未检测到本地主机') }}</option>
+            <option v-if="selectedImportAlias && !configHosts.some(h => h.alias === selectedImportAlias)" :value="selectedImportAlias">{{ selectedImportAlias }}</option>
+            <option v-for="entry in configHosts" :key="entry.alias" :value="entry.alias">{{ entry.alias }} · {{ entry.error ? message(entry.error) : entry.username + '@' + entry.host + ':' + entry.port }}</option>
+          </select>
+          <label v-if="deviceDraft.sshConfigAlias" class="checkbox-row"><input type="checkbox" v-model="deviceDraft.syncWithSshConfig" /><span>{{ t('与本地文件同步') }} <b class="light-tag">{{ deviceDraft.sshConfigAlias }}</b><small v-if="deviceDraft.syncWithSshConfig">{{ t('基础连接信息与本地 SSH Config 单向同步，如需手动修改请先取消勾选') }}</small></span></label>
+          <small v-if="importError" role="alert" class="form-error">{{ message(importError) }}</small>
+        </fieldset>
+        <JumpHostsEditor :locked="deviceDraft.syncWithSshConfig" v-model="deviceDraft.jumpHosts!" :secrets="jumpSecrets" :disabled="Boolean(connectionTestId) || busy.save || !api" :testing="connectionTestTarget" :results="connectionTestResults" :pick-key="() => api!.pickKey()" @test="testConnection" @cancel="cancelConnectionTest" /><fieldset class="connection-fields" :disabled="Boolean(connectionTestId) || busy.save"><div class="form-section-title"><Icon name="server" :size="16" />{{ t('连接信息') }}</div><label class="field">{{ t('设备名称') }}<input v-model="deviceDraft.name" @input="nameEdited = true" :placeholder="t('例如：训练服务器')" maxlength="80" required /></label>
+        <fieldset class="ssh-fields" :disabled="deviceDraft.syncWithSshConfig"><div class="form-row host-row"><label class="field">{{ t('服务器地址') }}<input v-model="deviceDraft.host" :placeholder="t('IP 地址或主机名')" maxlength="255" required /></label><label class="field">{{ t('端口') }}<input v-model.number="deviceDraft.port" type="number" min="1" max="65535" required /></label></div><label class="field">{{ t('用户名') }}<input v-model="deviceDraft.username" :placeholder="t('例如：user')" maxlength="128" required autocomplete="off" /></label><div class="form-section-title"><Icon name="shield" :size="16" />{{ t('认证方式') }}</div><div class="segmented-control"><button type="button" :class="{ active: deviceDraft.authType === 'key' }" @click="deviceDraft.authType = 'key'"><Icon name="key" :size="16" />{{ t('SSH 密钥') }}</button><button type="button" :class="{ active: deviceDraft.authType === 'password' }" @click="deviceDraft.authType = 'password'"><Icon name="lock" :size="16" />{{ t('密码') }}</button><button type="button" :class="{ active: deviceDraft.authType === 'auto' }" @click="deviceDraft.authType = 'auto'">{{ t('自动 / Agent') }}</button></div>
+        <p v-if="deviceDraft.authType === 'auto'" class="form-note">{{ t('自动尝试 SSH Agent、证书和本地密钥。') }}</p>
+        <HostKeyPolicy :endpoint="deviceDraft" />
+        <template v-if="deviceDraft.authType !== 'password'"><label class="field">{{ t('私钥文件') }}<div class="input-with-button"><input v-model="deviceDraft.keyPath" @input="deviceDraft.identityFiles = undefined" :placeholder="t('选择本机私钥文件')" :required="deviceDraft.authType === 'key'" /><button type="button" class="icon-button" :title="t('选择私钥文件')" :aria-label="t('选择私钥文件')" @click="chooseKey()"><Icon name="folder" :size="18" /></button></div><small>{{ t('支持 OpenSSH 私钥，文件内容仅用于建立连接。') }}</small></label></template></fieldset>
+        <template v-if="deviceDraft.authType !== 'password'"><label class="field">{{ t('密钥口令') }}<span class="field-optional">{{ t('可选') }}</span><input v-model="devicePassphrase" type="password" :placeholder="editing ? t('留空使用已有口令或未加密密钥') : t('私钥未加密时留空')" autocomplete="new-password" /></label></template><label v-if="deviceDraft.authType !== 'key'" class="field">{{ t('连接密码') }}<div class="input-with-button"><input v-model="devicePassword" :type="passwordVisible ? 'text' : 'password'" :placeholder="editing ? t('留空保留已有密码') : t('可稍后在连接时输入')" autocomplete="new-password" /><button type="button" class="icon-button" :aria-label="passwordVisible ? t('隐藏密码') : t('显示密码')" @click="passwordVisible = !passwordVisible"><Icon name="eye" :size="17" /></button></div></label><label class="checkbox-row"><input v-model="rememberSecret" type="checkbox" /><span>{{ t(deviceDraft.authType === 'auto' ? '使用系统加密记住凭据' : deviceDraft.authType === 'password' ? '记住密码' : '记住密钥口令') }}<small>{{ t('使用系统加密存储；不勾选则仅在本次运行中使用。') }}</small></span></label></fieldset><div class="target-connection-test"><button v-if="connectionTestTarget === 'target'" type="button" class="button secondary" @click="cancelConnectionTest">{{ t('取消测试') }}</button><button v-else type="button" class="button secondary" data-testid="test-target-connection" :disabled="Boolean(connectionTestId) || busy.save || !api" @click="testConnection()"><Icon name="link" :size="15" />{{ t('测试连接') }}</button><span v-if="connectionTestTarget === 'target'" role="status">{{ t('正在测试连接…') }}</span><small v-else-if="deviceDraft.jumpHosts?.length">{{ t('通过全部跳板机测试目标服务器。') }}</small></div><p v-if="connectionTestResults.target" class="connection-test-result" :class="{ error: connectionTestResults.target.error }" role="status">{{ message(connectionTestResults.target.text) }}</p><div class="form-section-title"><Icon name="activity" :size="16" />{{ t('连接与监测') }}</div><label class="checkbox-row"><input v-model="deviceDraft.autoReconnect" type="checkbox" /><span>{{ t('断线后自动重连') }}<small>{{ t('保留配置，关闭旧会话后按递增间隔恢复。') }}</small></span></label><label class="checkbox-row"><input v-model="deviceDraft.gpu.enabled" type="checkbox" /><span>{{ t('自动监测 NVIDIA 显卡') }}<small>{{ t('读取 nvidia-smi 与进程信息。') }}</small></span></label><label class="field inline-field">{{ t('检测间隔') }}<div><input v-model.number="deviceDraft.gpu.intervalSec" type="number" min="2" max="300" required /><span>{{ t('秒') }}</span></div></label><div v-if="!deviceDraft.strictHostKeyChecking || deviceDraft.strictHostKeyChecking === 'ask'" class="form-note"><Icon name="info" :size="17" /><span>{{ t('首次连接需要确认服务器指纹。连接后，隧道和显卡监测会随设备独立运行。') }}</span></div><div v-if="formError" class="form-error" role="alert">{{ message(formError) }}</div></div><div class="drawer-footer"><button type="button" class="button secondary" @click="closeDrawer()">{{ t('取消') }}</button><button type="submit" data-testid="device-save" class="button primary" :disabled="busy.save || Boolean(connectionTestId)">{{ busy.save ? t("正在保存") : t("保存设备") }}<Icon name="check" :size="16" /></button></div></form>
       <form v-else class="drawer-form" @submit.prevent="saveTunnel"><div class="form-body"><div class="form-context"><Icon name="server" :size="16" />{{ selected?.name }}<span>{{ selected?.host }}</span></div><label class="field">{{ t('隧道名称') }}<span class="field-optional">{{ t('可选') }}</span><input v-model="tunnelDraft.name" :placeholder="t('例如：TensorBoard')" maxlength="80" /></label><label class="field">{{ t('转发方向') }}</label><div class="segmented-control"><button type="button" :class="{ active: tunnelDraft.direction === 'local' }" @click="tunnelDraft.direction = 'local'"><Icon name="arrow" :size="16" />{{ t('正向隧道') }}</button><button type="button" :class="{ active: tunnelDraft.direction === 'remote' }" @click="tunnelDraft.direction = 'remote'"><Icon name="exchange" :size="16" />{{ t('反向隧道') }}</button></div><div class="direction-explanation"><span>{{ tunnelDraft.direction === 'local' ? t("本机端口") : t("服务器端口") }}</span><Icon name="arrow" :size="16" /><span>SSH</span><Icon name="arrow" :size="16" /><span>{{ tunnelDraft.direction === 'local' ? t("远端服务") : t("本机侧服务") }}</span></div><div class="form-section-title"><Icon name="link" :size="16" />{{ tunnelDraft.direction === 'local' ? t("本机监听") : t("服务器监听") }}</div><div class="form-row host-row"><label class="field">{{ t('监听地址') }}<input v-model="tunnelDraft.bindHost" placeholder="127.0.0.1" required maxlength="255" /></label><label class="field">{{ t('监听端口') }}<input v-model.number="tunnelDraft.bindPort" type="number" min="1" max="65535" required /></label></div><div class="form-section-title"><Icon name="arrow" :size="16" />{{ tunnelDraft.direction === 'local' ? t("远端目标") : t("本机侧目标") }}</div><div class="form-row host-row"><label class="field">{{ t('目标地址') }}<input v-model="tunnelDraft.targetHost" placeholder="127.0.0.1" required maxlength="255" /></label><label class="field">{{ t('目标端口') }}<input v-model.number="tunnelDraft.targetPort" type="number" min="1" max="65535" required /></label></div><label class="field inline-field">{{ t('连通性检测间隔') }}<div><input v-model.number="tunnelDraft.healthIntervalSec" type="number" min="5" max="300" required /><span>{{ t('秒') }}</span></div></label><label class="checkbox-row"><input v-model="tunnelDraft.enabled" type="checkbox" /><span>{{ t('启用这条隧道') }}<small>{{ t('设备连接后自动建立；手动暂停后不会自动重启。') }}</small></span></label><div class="form-note"><Icon name="info" :size="17" /><span>{{ tunnelDraft.direction === 'remote' ? t("远端监听地址能否对外访问取决于服务器的转发权限。无法探测完整路径时，状态会显示未验证。") : t("目标地址从服务器一侧访问。目标服务未启动时会提示不可用，并继续检测。") }}</span></div><div v-if="formError" class="form-error" role="alert">{{ message(formError) }}</div></div><div class="drawer-footer"><button type="button" class="button secondary" @click="closeDrawer()">{{ t('取消') }}</button><button type="submit" data-testid="tunnel-save" class="button primary" :disabled="busy.save">{{ busy.save ? t("正在保存") : t("保存隧道") }}<Icon name="check" :size="16" /></button></div></form>
     </section></div></Transition>
 
   <SlurmLogDialog v-if="jobLog && api" :api="api" :profile-id="jobLog.profileId" :initial-job-id="jobLog.jobId" :jobs="slurmLogJobs" @close="closeJobLog()" />
   <SlurmResourceDialog v-if="jobResources && api" :inert="Boolean(hostRequest || shutdown)" :api="api" :profile-id="jobResources.profileId" :job="jobResources.job" @close="closeJobResources()" />
   <SettingsDialog
-    v-if="settingsOpen"
+    v-if="settingsOpen" :api="api"
     :inert="Boolean(hostRequest || deleting || jobCancellation || jobLog || jobResources || tmpCleanup || credentialProfile)"
     :theme="theme"
     :theme-options="themeOptions"
@@ -1636,7 +1651,7 @@ onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clock
     @commit-blur="appearance.commitBlur"
   />
 
-  <div v-if="credentialProfile" class="modal-backdrop" @click.self="credentialProfile = null"><form class="modal credential-modal" role="dialog" aria-modal="true" aria-labelledby="credential-title" @submit.prevent="submitCredentials"><div class="modal-top"><span class="modal-icon blue"><Icon name="key" :size="25" /></span><button class="icon-button" type="button" :aria-label="t('关闭认证')" @click="credentialProfile = null"><Icon name="close" :size="19" /></button></div><h2 id="credential-title">{{ t('连接') }} {{ credentialProfile.name }}</h2><p>{{ credentialProfile.username }}@{{ credentialProfile.host }}:{{ credentialProfile.port }}</p><label v-if="credentialProfile.authType === 'password'" class="field">{{ t('连接密码') }}<input v-model="credentialPassword" type="password" :placeholder="t('输入密码，或留空使用已记住的密码')" autocomplete="current-password" /></label><label v-else class="field">{{ t('密钥口令') }}<input v-model="credentialPassphrase" type="password" :placeholder="t('未加密私钥可留空')" autocomplete="current-password" /></label><label class="checkbox-row"><input v-model="credentialRemember" type="checkbox" /><span>{{ t('使用系统加密记住凭据') }}</span></label><div v-for="(hop, index) in credentialProfile.jumpHosts || []" :key="hop.id" class="credential-hop"><strong>{{ t('跳板机 {n}', { n: index + 1 }) }} · {{ hop.username }}@{{ hop.host }}</strong><label class="field">{{ t(hop.authType === 'password' ? '连接密码' : '密钥口令') }}<input v-if="hop.authType === 'password'" v-model="credentialJumpSecrets[hop.id]!.password" type="password" :placeholder="t('输入密码，或留空使用已记住的密码')" autocomplete="current-password" /><input v-else v-model="credentialJumpSecrets[hop.id]!.passphrase" type="password" :placeholder="t('未加密私钥可留空')" autocomplete="current-password" /></label><label class="checkbox-row"><input v-model="credentialJumpSecrets[hop.id]!.remember" type="checkbox" /><span>{{ t('使用系统加密记住凭据') }}</span></label></div><div class="modal-actions"><button type="button" class="button secondary" @click="credentialProfile = null">{{ t('取消') }}</button><button type="submit" class="button primary"><Icon name="link" :size="16" />{{ t('连接') }}</button></div></form></div>
+  <div v-if="credentialProfile" class="modal-backdrop" @click.self="credentialProfile = null"><form class="modal credential-modal" role="dialog" aria-modal="true" aria-labelledby="credential-title" @submit.prevent="submitCredentials"><div class="modal-top"><span class="modal-icon blue"><Icon name="key" :size="25" /></span><button class="icon-button" type="button" :aria-label="t('关闭认证')" @click="credentialProfile = null"><Icon name="close" :size="19" /></button></div><h2 id="credential-title">{{ t('连接') }} {{ credentialProfile.name }}</h2><p>{{ credentialProfile.username }}@{{ credentialProfile.host }}:{{ credentialProfile.port }}</p><label v-if="credentialProfile.authType !== 'key'" class="field">{{ t('连接密码') }}<input v-model="credentialPassword" type="password" :placeholder="t('输入密码，或留空使用已记住的密码')" autocomplete="current-password" /></label><label v-if="credentialProfile.authType !== 'password'" class="field">{{ t('密钥口令') }}<input v-model="credentialPassphrase" type="password" :placeholder="t('未加密私钥可留空')" autocomplete="current-password" /></label><label class="checkbox-row"><input v-model="credentialRemember" type="checkbox" /><span>{{ t('使用系统加密记住凭据') }}</span></label><div v-for="(hop, index) in credentialProfile.jumpHosts || []" :key="hop.id" class="credential-hop"><strong>{{ t('跳板机 {n}', { n: index + 1 }) }} · {{ hop.username }}@{{ hop.host }}</strong><label class="field">{{ t(hop.authType === 'password' ? '连接密码' : '密钥口令') }}<input v-if="hop.authType === 'password'" v-model="credentialJumpSecrets[hop.id]!.password" type="password" :placeholder="t('输入密码，或留空使用已记住的密码')" autocomplete="current-password" /><input v-else v-model="credentialJumpSecrets[hop.id]!.passphrase" type="password" :placeholder="t('未加密私钥可留空')" autocomplete="current-password" /></label><label v-if="hop.authType === 'auto'" class="field">{{ t('连接密码') }}<input v-model="credentialJumpSecrets[hop.id]!.password" type="password" autocomplete="current-password" /></label><label class="checkbox-row"><input v-model="credentialJumpSecrets[hop.id]!.remember" type="checkbox" /><span>{{ t('使用系统加密记住凭据') }}</span></label></div><div class="modal-actions"><button type="button" class="button secondary" @click="credentialProfile = null">{{ t('取消') }}</button><button type="submit" class="button primary"><Icon name="link" :size="16" />{{ t('连接') }}</button></div></form></div>
   <div v-if="deleting" class="modal-backdrop" @click.self="!busy.delete && (deleting = null)"><section class="modal confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="delete-title"><span class="modal-icon red"><Icon name="trash" :size="25" /></span><h2 id="delete-title">{{ t(deleting.kind === 'device' ? '移除设备？' : '移除隧道？') }}</h2><p>{{ t(deleting.kind === 'device' ? '「{name}」的连接会先关闭，然后移除设备配置。' : '「{name}」的转发会先停止，然后移除隧道配置。', { name: deleting.name }) }}</p><div class="modal-actions"><button class="button secondary" :disabled="busy.delete" @click="deleting = null">{{ t('取消') }}</button><button class="button danger" :disabled="busy.delete" @click="deleteConfirmed()">{{ busy.delete ? t("正在移除") : t("确认移除") }}</button></div></section></div>
   <div v-if="jobCancellation" class="modal-backdrop" @click.self="!busy.cancelJob && (jobCancellation = null)"><section class="modal confirm-modal" data-testid="job-cancel-confirmation" role="alertdialog" aria-modal="true" aria-labelledby="job-cancel-title"><span class="modal-icon red"><Icon name="trash" :size="25" /></span><h2 id="job-cancel-title">{{ t('删除自己的作业？') }}</h2><p>{{ t('将取消排队中的作业，或终止正在运行的作业。') }}</p><dl class="confirmation-details"><div><dt>{{ t('服务器') }}</dt><dd>{{ jobCancellation.profileName }}</dd></div><div><dt>{{ t('作业编号') }}</dt><dd>{{ jobCancellation.preview.jobId }}</dd></div><div><dt>{{ t('作业名称') }}</dt><dd>{{ jobCancellation.jobName || '—' }}</dd></div><div><dt>{{ t('所属用户') }}</dt><dd>{{ jobCancellation.preview.owner }}</dd></div></dl><div v-if="confirmationExpired" class="confirmation-warning" role="status">{{ t('确认已过期，请取消后重新检查作业。') }}</div><div class="modal-actions"><button class="button secondary" data-testid="job-cancel-dismiss" :disabled="busy.cancelJob" @click="jobCancellation = null">{{ t('取消') }}</button><button class="button danger" data-testid="job-cancel-approve" :disabled="busy.cancelJob || confirmationExpired" @click="cancelJobConfirmed()">{{ busy.cancelJob ? t("正在删除") : t("确认删除作业") }}</button></div></section></div>
   <div v-if="tmpCleanup" class="modal-backdrop" @click.self="!busy.cleanupTmp && (tmpCleanup = null)"><section class="modal confirm-modal cleanup-modal" data-testid="tmp-cleanup-confirmation" role="alertdialog" aria-modal="true" aria-labelledby="tmp-cleanup-title"><span class="modal-icon red"><Icon name="trash" :size="25" /></span><h2 id="tmp-cleanup-title">{{ t('清理自己的临时文件？') }}</h2><p>{{ t('将删除 /tmp 内属于你的文件及可移除的空目录，可能影响正在使用这些文件的程序。此操作无法撤销。') }}</p><dl class="confirmation-details"><div><dt>{{ t('服务器') }}</dt><dd>{{ tmpCleanup.profileName }}</dd></div><div><dt>{{ t('目录') }}</dt><dd>{{ tmpCleanup.preview.root }}</dd></div><div><dt>{{ t('所属用户') }}</dt><dd>{{ t('{user}（UID {uid}）', { user: tmpCleanup.preview.username, uid: tmpCleanup.preview.uid }) }}</dd></div><div><dt>{{ t('文件及链接') }}</dt><dd>{{ tmpCleanup.preview.fileCount.toLocaleString() }} {{ t('项') }}<small>{{ t('另清理可移除的本人空目录') }}</small></dd></div><div><dt>{{ t('我的空间占用') }}</dt><dd>{{ bytesText(tmpCleanup.preview.bytes) }}</dd></div></dl><div v-if="tmpCleanup.preview.warnings?.length" class="confirmation-warning"><div v-for="warning in tmpCleanup.preview.warnings" :key="warning">{{ message(warning) }}</div></div><div v-if="confirmationExpired" class="confirmation-warning" role="status">{{ t('确认已过期，请取消后重新统计文件。') }}</div><div class="modal-actions"><button class="button secondary" data-testid="tmp-cleanup-dismiss" :disabled="busy.cleanupTmp" @click="tmpCleanup = null">{{ t('取消') }}</button><button class="button danger" data-testid="tmp-cleanup-approve" :disabled="busy.cleanupTmp || confirmationExpired || !tmpCleanup.preview.fileCount" @click="cleanupTmpConfirmed()">{{ busy.cleanupTmp ? t("正在清理") : t("确认清理 /tmp") }}</button></div></section></div>

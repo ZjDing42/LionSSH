@@ -279,12 +279,6 @@ async function main() {
     report.storage = { totalBytes: state.storage.totalBytes };
     assert.equal(await app.page.locator('.page-header').getByRole('button', { name: '添加设备', exact: true }).count(), 0);
     await app.page.getByTestId('tools-card').waitFor();
-    assert.equal(await app.page.getByTestId('tool-codex').count(), 1);
-    assert.equal(state.codex.status, 'unknown');
-    assert.equal(state.codex.installed, null);
-    await assert.rejects(app.invoke('refresh-codex', id, 'arbitrary command'), /只接受设备标识/);
-    assert.equal(ssh.stats.allCommands.some(command => command.includes('# Lion Codex')), false);
-    report.codexToolEntry = true;
     report.topbarAddRemoved = true;
     await app.page.evaluate(() => {
       window.terminalCspViolations = [];

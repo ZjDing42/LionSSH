@@ -108,6 +108,7 @@ async function localSshServer(options = {}) {
   // the same SSH session. NVIDIA and Slurm replies stay independent.
   let nvidiaResponse = options.response;
   let squeueResponse = options.squeueResponse ?? { stderr: 'squeue: command not found\n', exitCode: 127 };
+  stats.gpuStreams = [];
   let jobResponse = options.jobResponse;
   let storageResponse = options.storageResponse;
 
@@ -220,6 +221,43 @@ async function localSshServer(options = {}) {
             const stream = acceptExec();
             stream.on('error', () => {});
             writeResponse(stream, options.gpuProcessResponse(info.command, stats));
+            return;
+          }
+          if (info.command.startsWith('# Lion GPU stream v1\n')) {
+            const match = /srun --jobid=([1-9]\d*(?:[_+]\d+)?) --overlap -N([1-9]\d*) -n\2 --ntasks-per-node=1 --label --input=all /.exec(info.command);
+            const marker = /__LION_[0-9a-f]{32}_END__/.exec(info.command)?.[0];
+            if (!match || !marker || Number(match[2]) > 4096) {
+              stats.rejectedCommands.push(info.command);
+              return reject();
+            }
+            stats.slurmCommands.push(info.command);
+            const stream = acceptExec();
+            const record = { job: match[1], samples: 0, closed: false };
+            stats.gpuStreams.push(record);
+            stream.on('error', () => {});
+            stream.on('close', () => { record.closed = true; });
+            stream.on('end', () => { if (!stream.destroyed) stream.end(); });
+            let input = '';
+            stream.on('data', chunk => {
+              input += chunk.toString();
+              while (input.includes('\n')) {
+                const line = input.slice(0, input.indexOf('\n'));
+                input = input.slice(line.length + 1);
+                if (line !== 'sample') return stream.end();
+                record.samples++;
+                const n = Number(match[2]);
+                const response = options.streamResponse?.(record, info.command);
+                if (response?.hang) return;
+                if (response?.fail) return writeResponse(stream, { stderr: 'step terminated', exitCode: 1 });
+                const data = response?.stdout ?? summaryFixture.trimEnd().split('\n')
+                  .flatMap(s => Array.from({length:n}, (_, rank) => rank + ': ' + s)).join('\n');
+                stream.write(data + '\n');
+                for (let rank = 0; rank < n; rank++) {
+                  stream.write(rank + ': ' + marker.slice(0, 8));
+                  stream.write(marker.slice(8) + ' ' + (response?.codes?.[rank] ?? 0) + '\n');
+                }
+              }
+            });
             return;
           }
           if (info.command.startsWith('# Lion job gpu batch v1\n')) {

@@ -38,8 +38,9 @@ async function dataDirectory(t) {
 async function fixture(t, options = {}, backendOptions = {}) {
   const dir = await dataDirectory(t);
   const ssh = await localSshServer({ squeueResponse: command => command === queueCommand ? allQueue : mineQueue, storageResponse, ...options });
-  const backend = new ServiceHarness(dir, backendOptions);
-  t.after(async () => { await backend.stop(); await ssh.close(); });
+  let backend;
+  t.after(async () => { try { await backend?.stop(); } finally { await ssh.close(); } });
+  backend = new ServiceHarness(dir, backendOptions);
   await backend.invoke('initial');
   return { dir, ssh, backend };
 }
@@ -537,17 +538,140 @@ for (const empty of [true, false]) {
     assert.equal(gpu.effectiveScope, 'mine');
     assert.equal(gpu.probedJobCount, empty ? 0 : 1);
     const probes = ssh.stats.slurmCommands.filter(c => c.startsWith('srun '));
-    if (empty) assert.deepEqual(probes, []);
+    assert.deepEqual(probes, []);
+    if (empty) assert.deepEqual(ssh.stats.gpuStreams, []);
     else {
       assert.equal(gpu.cards.length, 16);
       assert.ok(gpu.cards.every(c => c.jobId === '4201' && c.source === 'slurm-job'));
       assert.deepEqual(new Set(gpu.cards.map(c => c.nodeName)), new Set(['gpu01', 'gpu02']));
       assert.equal(new Set(gpu.cards.map(c => c.uuid)).size, 16);
-      assert.deepEqual(probes, ['srun --jobid=4201 --overlap -N2 -n2 --ntasks-per-node=1 --label /usr/bin/env nvidia-smi']);
+      const commands = ssh.stats.allCommands.length;
+      await backend.invoke('refresh-gpu', input.id);
+      assert.deepEqual(ssh.stats.gpuStreams, [{job:'4201', samples:2, closed:false}]);
+      assert.equal(ssh.stats.allCommands.length, commands);
+      ssh.setSqueueResponse(mineQueue.replace('|R|', '|CG|'));
+      await backend.invoke('refresh-slurm', input.id);
+      await backend.state(input.id, s => s.gpu.jobGpuStatus === 'no-running-jobs');
+      await backend.waitFor(() => ssh.stats.gpuStreams[0].closed, 'completing step closes stdin');
+      assert.equal(ssh.stats.gpuStreams[0].samples, 2);
     }
     assert.deepEqual(ssh.stats.rejectedCommands, []);
   });
 }
+
+test('Slurm stream follows timer, pause, scope and disconnect without issuing cancellation commands', integration, async t => {
+  const { backend, ssh } = await fixture(t, {response:{stderr:'nvidia-smi: command not found',exitCode:127}});
+  const input = profile(ssh, {gpu:{enabled:true,intervalSec:2}});
+  await connect(backend, input);
+  const {gpu} = await monitors(backend, input.id, s => s.gpu.jobGpuStatus === 'ready');
+  await backend.state(input.id, s => s.gpu.lastUpdated >= gpu.nextPollAt && s.gpu.status === 'ready');
+  assert.deepEqual(ssh.stats.gpuStreams, [{job:'4201',samples:2,closed:false}]);
+  await backend.invoke('update-gpu', input.id, {...input.gpu, enabled:false});
+  await backend.waitFor(() => ssh.stats.gpuStreams[0].closed);
+  await backend.invoke('update-gpu', input.id, input.gpu);
+  await backend.waitFor(() => ssh.stats.gpuStreams[1]?.samples);
+  await backend.invoke('set-gpu-scope', input.id, 'all');
+  await backend.waitFor(() => ssh.stats.gpuStreams[1].closed);
+  await backend.state(input.id, s => s.gpu.status === 'ready' && s.gpu.effectiveScope === 'all');
+  await backend.invoke('set-gpu-scope', input.id, 'mine');
+  await backend.waitFor(() => ssh.stats.gpuStreams[2]?.samples);
+  await backend.invoke('disconnect', input.id);
+  await backend.waitFor(() => ssh.stats.gpuStreams[2].closed);
+  assert.ok(!ssh.stats.allCommands.some(c => c.includes('scancel')));
+});
+
+test('Slurm job disappearance interrupts an in-flight GPU step', integration, async t => {
+  const { backend, ssh } = await fixture(t, {
+    response:{stdout:'No devices were found',exitCode:6}, streamResponse: () => ({hang:true}),
+  });
+  const input = profile(ssh, {gpu:{enabled:true,intervalSec:30}});
+  await connect(backend, input);
+  await backend.waitFor(() => ssh.stats.gpuStreams[0]?.samples);
+  ssh.setSqueueResponse(mineQueue.split('\n')[0] + '\n');
+  await backend.invoke('refresh-slurm', input.id);
+  await backend.waitFor(() => ssh.stats.gpuStreams[0].closed, 'cancel blocked sampler', 3000);
+  const {gpu} = await backend.state(input.id, s => s.gpu.jobGpuStatus === 'no-running-jobs');
+  assert.equal(gpu.total, 0);
+  assert.ok(!gpu.error);
+});
+
+test('Slurm stream pauses on failed queue query and resumes only with a confirmed allocation', integration, async t => {
+  const { backend, ssh } = await fixture(t, {response:{stdout:'No devices were found',exitCode:6}});
+  const input = profile(ssh, {gpu:{enabled:true,intervalSec:30}});
+  await connect(backend, input);
+  const {gpu} = await monitors(backend, input.id, s => s.gpu.jobGpuStatus === 'ready');
+  ssh.setSqueueResponse({stderr:'squeue: slurmctld unavailable',exitCode:1});
+  await backend.invoke('refresh-slurm', input.id);
+  await backend.waitFor(() => ssh.stats.gpuStreams[0].closed);
+  const failed = await backend.state(input.id, s => s.gpu.status === 'error');
+  assert.equal(failed.gpu.lastUpdated, gpu.lastUpdated);
+  await backend.invoke('refresh-gpu', input.id);
+  assert.equal(ssh.stats.gpuStreams.length, 1);
+  ssh.setSqueueResponse(mineQueue);
+  await backend.invoke('refresh-slurm', input.id);
+  await backend.invoke('refresh-gpu', input.id);
+  await backend.state(input.id, s => s.gpu.status === 'ready' && s.gpu.lastUpdated > gpu.lastUpdated);
+  assert.equal(ssh.stats.gpuStreams.length, 2);
+});
+
+test('Slurm stream interruption retains good sample and falls back to finite probe', integration, async t => {
+  const { backend, ssh } = await fixture(t, {
+    response:{stdout:'No devices were found',exitCode:6}, streamResponse: r => r.samples > 1 ? {fail:true} : null,
+  });
+  const input = profile(ssh, {gpu:{enabled:true,intervalSec:30}});
+  await connect(backend, input);
+  const {gpu} = await monitors(backend, input.id, s => s.gpu.jobGpuStatus === 'ready');
+  await backend.invoke('refresh-gpu', input.id);
+  const failed = await backend.state(input.id, s => s.gpu.status === 'error');
+  assert.equal(failed.gpu.lastUpdated, gpu.lastUpdated);
+  assert.deepEqual(failed.gpu.cards, gpu.cards);
+  await backend.invoke('refresh-gpu', input.id);
+  await backend.state(input.id, s => s.gpu.status === 'ready' && s.gpu.lastUpdated > gpu.lastUpdated);
+  assert.equal(ssh.stats.gpuStreams.length, 1);
+  assert.ok(ssh.stats.slurmCommands.some(c => c.startsWith('srun --jobid=4201 ')));
+});
+
+test('Slurm stream ignores complete-looking output from a timed-out rank', integration, async t => {
+  const { backend, ssh } = await fixture(t, {
+    response:{stdout:'No devices were found',exitCode:6},
+    streamResponse: r => ({codes:r.samples === 1 ? [0,124] : [124,124]}),
+  });
+  const input = profile(ssh, {gpu:{enabled:true,intervalSec:30}});
+  await connect(backend, input);
+  const {gpu} = await monitors(backend, input.id, s => s.gpu.partial && s.gpu.total === 8);
+  assert.ok(gpu.cards.every(c => c.nodeName === 'gpu01'));
+  await backend.invoke('refresh-gpu', input.id);
+  const {gpu:failed} = await backend.state(input.id, s => s.gpu.status === 'error');
+  assert.equal(failed.error, '远程指令执行超时');
+  assert.equal(failed.lastUpdated, gpu.lastUpdated);
+});
+
+test('Slurm streams isolate failed steps and discard departed job cards before GRES metadata', integration, async t => {
+  let slow = false;
+  const { backend, ssh } = await fixture(t, {
+    response:{stdout:'No devices were found',exitCode:6},
+    squeueResponse:mineQueue + '3426|4209|gpu|tester|R|0:10:00|1|gpu03|train\n',
+    squeueGpuResponse: () => ({stdout:'{"jobs":[]}',delayMs:slow ? 2000 : 0}),
+    streamResponse: r => r.job === '4209' ? {fail:true} : null,
+    jobGpuResponse: () => ({stderr:'step failed',exitCode:1}),
+  });
+  const input = profile(ssh, {gpu:{enabled:true,intervalSec:30}});
+  await connect(backend, input);
+  await monitors(backend, input.id, s => s.gpu.partial && s.gpu.total === 16);
+  await backend.invoke('refresh-gpu', input.id);
+  const healthy = ssh.stats.gpuStreams.find(c => c.job === '4201');
+  assert.equal(healthy.samples, 2);
+  assert.equal(healthy.closed, false);
+  slow = true;
+  ssh.setSqueueResponse(mineQueue.replace('|R|', '|CG|') + '3426|4209|gpu|tester|R|0:10:00|1|gpu03|train\n');
+  const refresh = backend.invoke('refresh-slurm', input.id);
+  await backend.waitFor(() => healthy.closed, 'close CG before slow metadata', 1500);
+  await refresh;
+  const {gpu} = await backend.state(input.id, s => s.gpu.status === 'error');
+  assert.equal(gpu.total, 0);
+  assert.equal(gpu.lastUpdated, null);
+  assert.deepEqual(gpu.cards, []);
+});
 
 test('Slurm single-node and multi-node partial-rank GPU probes demultiplex --label cleanly', integration, async t => {
   const rank0Summary = makeSummary({
@@ -559,6 +683,7 @@ test('Slurm single-node and multi-node partial-rank GPU probes demultiplex --lab
     response: { stdout: 'No devices were found\n', exitCode: 6 },
     squeueResponse: 'PRIORITY|JOBID|PARTITION|USER|ST|TIME|NODES|NODELIST(REASON)|NAME\n3427|4201|gpu|tester|R|1:02:03|1|gpu05|train_single\n3426|4209|gpu|tester|R|0:10:00|2|gpu[10-11]|train_multi\n',
     runningQueue: '4201|train_single|1|gpu05\n4209|train_multi|2|gpu[10-11]\n',
+    streamResponse: () => ({fail:true}),
     jobGpuResponse: command => {
       if (command.includes('--jobid=4201 ')) {
         return label(0, rank0Summary);
@@ -575,6 +700,9 @@ test('Slurm single-node and multi-node partial-rank GPU probes demultiplex --lab
   });
   const input = profile(ssh, { gpu: { enabled: true, intervalSec: 5 } });
   await connect(backend, input);
+  const failed = await monitors(backend, input.id, s => s.gpu.status === 'error' && s.gpu.totalJobCount === 2);
+  assert.equal(failed.gpu.lastUpdated, null);
+  await backend.invoke('refresh-gpu', input.id);
   const { gpu } = await monitors(backend, input.id, s => s.gpu.totalJobCount === 2 && s.gpu.cards.length === 2);
   assert.equal(gpu.partial, true);
   assert.equal(gpu.probedJobCount, 1);
@@ -634,25 +762,27 @@ test('Slurm multi-job GPU probing batches 8 running jobs into one SSH channel', 
   assert.deepEqual(ssh.stats.rejectedCommands, []);
 });
 
-test('Codex RPC stays profile-scoped and connecting never starts a remote installation', integration, async t => {
-  const { backend, ssh } = await fixture(t);
-  const input = profile(ssh, { autoReconnect: false });
-  await backend.invoke('save-profile', input);
-  for (const method of ['refresh-codex', 'install-codex']) {
-    await assert.rejects(backend.invoke(method, input.id), /请先连接设备/);
-    await assert.rejects(backend.invoke(method, input.id, 'curl arbitrary-command'), /只接受设备标识/);
-  }
-  assert.equal(ssh.stats.allCommands.some(command => command.includes('# Lion Codex')), false);
-  await connect(backend, input);
-  const state = await monitors(backend, input.id);
-  assert.equal(state.codex.status, 'unknown');
-  assert.equal(state.codex.installed, null);
-  for (const method of ['refresh-codex', 'install-codex']) {
-    await assert.rejects(backend.invoke(method, input.id, 'curl arbitrary-command'), /只接受设备标识/);
-  }
-  assert.equal(ssh.stats.allCommands.some(command => command.includes('# Lion Codex')), false);
-  await backend.invoke('disconnect', input.id);
-  await assert.rejects(backend.invoke('install-codex', input.id), /请先连接设备/);
-  assert.equal(ssh.stats.allCommands.some(command => command.includes('# Lion Codex')), false);
-  assert.deepEqual(ssh.stats.rejectedCommands, []);
+test('sync retires active transport and NUL leaves host pins untouched', integration, async t => {
+  const { dir, backend, ssh } = await fixture(t);
+  const config = path.join(dir, 'fixture-config');
+  const known = path.join(dir, 'known-hosts.json');
+  const before = await fs.stat(known);
+  const contents = await fs.readFile(known);
+  const setHost = async host => {
+    await fs.writeFile(config, ['Host fixture', 'HostName ' + host, 'Port ' + ssh.port,
+      'User tester', 'IdentityAgent none', 'IdentityFile none', 'IdentitiesOnly yes',
+      'StrictHostKeyChecking accept-new', 'UserKnownHostsFile NUL'].join('\n'));
+    await backend.invoke('set-ssh-config-path', config);
+  };
+  await setHost('127.0.0.1');
+  const hosts = await backend.invoke('list-ssh-config-hosts');
+  const { draft } = hosts.find(h => h.alias === 'fixture');
+  await backend.invoke('save-profile', draft);
+  await backend.invoke('connect', draft.id, {password:'test-password'});
+  await backend.state(draft.id, s => s.status === 'connected', 'auto password');
+  await setHost('localhost');
+  await backend.state(draft.id, s => s.status === 'disconnected', 'retired old endpoint');
+  assert.equal((await backend.invoke('initial')).profiles[0].host, 'localhost');
+  assert.equal((await fs.stat(known)).mtimeMs, before.mtimeMs);
+  assert.deepEqual(await fs.readFile(known), contents);
 });

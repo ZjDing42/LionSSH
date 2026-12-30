@@ -193,7 +193,6 @@ function generate(options = {}) {
     '',
     'Dependency source archives are available from the package links below.',
     'The Lion SSH application license is distributed separately as LICENSE.txt.',
-    'The ChatGPT icon source and license are in ChatGPT-logo-LICENSE.txt.',
     'The file icon source and license are in Material-Icon-Theme-LICENSE.txt.',
     '',
   ];
@@ -237,7 +236,6 @@ function generate(options = {}) {
     [NOTICE_FILE, `${lines.join('\n')}\n`],
     [TEXT_FILE, `${fullTexts.join('\n')}\n`],
     [MANIFEST_FILE, `${JSON.stringify(manifest, null, 2)}\n`],
-    ['ChatGPT-logo-LICENSE.txt', readText(path.join(root, 'assets', 'chatgpt-logo-LICENSE.txt'))],
     ['Material-Icon-Theme-LICENSE.txt', readText(path.join(root, 'assets', 'material-icon-theme-LICENSE.txt'))],
   ]);
   if (options.check) {

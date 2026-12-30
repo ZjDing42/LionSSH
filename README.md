@@ -14,7 +14,8 @@
 
 | Feature | What it does |
 | --- | --- |
-| Multiple SSH connections | Connect to servers independently using passwords, keyboard-interactive authentication, or private keys with optional passphrases. Confirm host fingerprints on first connection. |
+| Multiple SSH connections | Use passwords, keyboard-interactive authentication, private keys or an SSH agent. Configure host key checks for destinations and jump hosts. |
+| SSH config import | Select hosts from a local SSH config file and optionally enable one-way sync. Turn off sync before editing connection settings manually. |
 | Multi-hop SSH | Add and reorder jump hosts, configure credentials for each hop, and test each hop or the target before saving. |
 | Port tunnels | Manage forward and reverse tunnels with multiple rules, failure detection, and automatic recovery. |
 | NVIDIA GPU monitoring | See GPU usage, idle counts, process owners and per-GPU process details; confirm before ending your own processes. Supports scheduled checks, pause, and manual refresh. |
@@ -41,6 +42,8 @@ Terminals, SFTP, monitoring and port tunnels use the target connection through t
 
 ## GPU processes
 
+Click All or Mine beside the GPU monitoring heading to switch views. Switching to Mine keeps the current countdown when a sample is available. Switching back to All refreshes immediately. On Slurm, Mine can reuse sampling channels within running jobs. Pausing automatic checks closes those channels.
+
 On Linux NVIDIA servers, GPU cards show unique process owners, excluding Xorg. The user with the highest PID appears first; a `+N` badge indicates additional users. Hover over the badge to see only those other users in a custom list. A single-user badge has no popup.
 
 Click a GPU card to open its process table, showing PID, process name, user, elapsed time, GPU memory and process type. It follows the GPU monitoring interval and also supports manual refresh. Only your own processes have a stop action: choose **Cancel**, **Terminate** or **Force stop** in the confirmation dialog. The backend rechecks ownership and process identity before signaling that PID. Ending a process does not actively cancel a Slurm job that launched it.
@@ -48,14 +51,6 @@ Click a GPU card to open its process table, showing PID, process name, user, ela
 The panel opens and closes with a Gaussian blur transition. Clicking outside, clicking `×` and pressing Escape all return the panel to its GPU card. The card and table crossfade at the same intermediate size in both directions, so the table appears while the panel is still expanding. Text follows the app theme, the page keeps its scrollbar space, and reduced-motion preferences are respected.
 
 ## Tools
-
-### Codex update
-
-Install or update Codex CLI on the selected server with one click. See the installed and latest stable versions; the tool detects the official installer or npm and preserves the installation method.
-
-Native packages are downloaded from official sources and verified on your computer, then transferred over SSH to work around restricted server downloads.
-
-It updates running official managed daemons or restarts verified native systemd user services, then reports version verification and restart results. Reopen ordinary interactive Codex sessions to use the new version. Operations preserve the current SSH user and original installation directories, without `sudo`.
 
 ### Command line (Terminal)
 
@@ -85,7 +80,7 @@ Tool panels use the available window width with fixed side margins. Personal sto
 
 ## Download
 
-**[Download the latest release](https://github.com/ZjDing42/LionSSH/releases/latest)** · [v1.15.0 release notes](.github/release-notes/v1.15.0.md)
+**[Download the latest release](https://github.com/ZjDing42/LionSSH/releases/latest)** · [v1.16.0 release notes](.github/release-notes/v1.16.0.md)
 
 | Platform | Package |
 | --- | --- |

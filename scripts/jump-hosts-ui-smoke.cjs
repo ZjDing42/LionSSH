@@ -26,6 +26,10 @@ const { pathToFileURL } = require('node:url');
         setTheme: async preference => { const result = { preference, resolved: preference }; onTheme(result); return result; },
         setLanguage: async preference => { const result = { preference, resolved: preference }; onLanguage(result); return result; },
         pickKey: async () => 'C:\\fixture\\id_ed25519',
+        listSshConfigHosts: async () => ['alpha', 'beta'].map(alias => {
+          const draft = { name: alias, host: alias + '.test', port: 22, username: 'tester', authType: 'auto', keyPath: '', jumpHosts: [] };
+          return { ...draft, alias, draft };
+        }),
         saveProfile: async (profile, secrets) => {
           mock.calls.push({ method: 'save', profile: clone(profile), secrets: clone(secrets) });
           const result = clone(profile); result.hasSavedSecret = !!secrets.remember;
@@ -56,6 +60,21 @@ const { pathToFileURL } = require('node:url');
       function assertPending() { if (!mock.pending) throw Error('Missing probe'); }
     });
     await page.goto(pathToFileURL(path.resolve('dist/index.html')).href);
+    await page.getByTestId('add-device').click();
+    const aliases = page.locator('.quick-import select');
+    const deviceName = page.getByPlaceholder('例如：训练服务器');
+    await aliases.selectOption('alpha');
+    assert.equal(await deviceName.inputValue(), 'alpha');
+    await aliases.selectOption('beta');
+    assert.equal(await deviceName.inputValue(), 'beta');
+    await aliases.selectOption('');
+    assert.equal(await aliases.inputValue(), 'beta');
+    assert.equal(await page.locator('.quick-import input').isChecked(), true);
+    await deviceName.fill('自定义');
+    await aliases.selectOption('alpha');
+    assert.equal(await deviceName.inputValue(), '自定义');
+    await page.locator('.drawer-header button').click();
+    await page.locator('.drawer').waitFor({ state: 'hidden' });
     await page.getByTestId('add-device').click();
     assert.equal(await page.locator('.brand small').count(), 0);
     assert.equal(await page.getByText('DEVICE SETTINGS', { exact: true }).count(), 0);
@@ -135,6 +154,10 @@ const { pathToFileURL } = require('node:url');
     await page.getByTestId('device-save').click();
     await page.locator('.drawer').waitFor({ state: 'hidden' });
     assert.deepEqual(await page.evaluate(() => window.mock.saved.jumpHosts), []);
+    await page.evaluate(() => window.lion.setLanguage('zh'));
+    await page.getByRole('button', { name: '编辑设备', exact: true }).click();
+    await aliases.selectOption('beta');
+    assert.equal(await deviceName.inputValue(), '多级跳转测试');
     assert.deepEqual(errors, []);
     console.log('Jump host UI passed: add/reorder/remove, credential identity, prefix/target tests, sequential trust, cancel, save/reopen, dark/light and Chinese/English.');
   } catch (error) {

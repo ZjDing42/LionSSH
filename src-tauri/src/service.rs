@@ -1,7 +1,6 @@
 mod connection_test;
 
 use crate::{
-    codex::CodexTool,
     locale, model,
     monitor::Monitor,
     ssh::{self, Connection, HostDecision},
@@ -29,6 +28,9 @@ type Reply = Result<Value, String>;
 pub const PUBLIC_METHODS: &[&str] = &[
     "files",
     "initial",
+    "get-ssh-config-settings",
+    "set-ssh-config-path",
+    "list-ssh-config-hosts",
     "set-gpu-scope",
     "set-theme",
     "set-skin",
@@ -50,8 +52,6 @@ pub const PUBLIC_METHODS: &[&str] = &[
     "stop-gpu-process",
     "refresh-slurm",
     "refresh-storage",
-    "refresh-codex",
-    "install-codex",
     "task-manager-sample",
     "task-manager-prepare-stop",
     "task-manager-stop",
@@ -170,8 +170,6 @@ struct Device {
     trust: Mutex<Option<ssh::TrustSender>>,
     connection: Mutex<Option<Arc<Connection>>>,
     monitor: Mutex<Option<Arc<Monitor>>>,
-    codex: Mutex<Option<Arc<CodexTool>>>,
-    codex_generation: Mutex<u64>,
     task_manager: Mutex<Option<Arc<TaskManager>>>,
     task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -206,6 +204,57 @@ fn string_argument<'a>(args: &'a [Value], index: usize, label: &str) -> Result<&
     argument(args, index, label)?
         .as_str()
         .ok_or_else(|| format!("{label}格式不正确"))
+}
+// A config edit must not send cached or draft credentials to a different login.
+fn same_connection(a: &Value, b: &Value) -> bool {
+    model::same_login(a, b)
+        && ["strictHostKeyChecking", "userKnownHostsFile", "jumpHosts"]
+            .iter()
+            .all(|k| a[k] == b[k])
+}
+fn same_route_logins(before: &Value, after: &Value) -> bool {
+    if !model::same_login(before, after) {
+        return false;
+    }
+    let left = model::jump_hosts(before);
+    let right = model::jump_hosts(after);
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right.iter())
+            .all(|(a, b)| a["id"] == b["id"] && model::same_login(a, b))
+}
+fn has_secret_values(clean: &Value) -> bool {
+    clean["password"].as_str().is_some_and(|s| !s.is_empty())
+        || clean["passphrase"].as_str().is_some_and(|s| !s.is_empty())
+        || clean["jumpHosts"].as_object().is_some_and(|hops| {
+            hops.values().any(|hop| {
+                hop["password"].as_str().is_some_and(|s| !s.is_empty())
+                    || hop["passphrase"].as_str().is_some_and(|s| !s.is_empty())
+            })
+        })
+}
+fn matching_secrets(before: &Value, after: &Value, secrets: &Value) -> Value {
+    if !secrets.is_object() {
+        return secrets.clone();
+    }
+    let mut result = if model::same_login(before, after) {
+        secrets.clone()
+    } else {
+        json!({})
+    };
+    result.as_object_mut().unwrap().remove("jumpHosts");
+    for hop in model::jump_hosts(after) {
+        let id = hop["id"].as_str().unwrap_or("");
+        if !secrets["jumpHosts"][id].is_null()
+            && model::jump_hosts(before)
+                .iter()
+                .any(|old| old["id"] == id && model::same_login(old, hop))
+        {
+            result["jumpHosts"][id] = secrets["jumpHosts"][id].clone();
+        }
+    }
+    result
 }
 fn clean_secrets(input: Option<&Value>) -> Reply {
     let mut result = json!({});
@@ -268,6 +317,9 @@ impl Service {
                 crate::apply_language(&app, &payload);
             }
             if let Some(detached) = app.try_state::<Arc<crate::detached::DetachedManager>>() {
+                if event == "lion:profile-updated" {
+                    detached.emit_profile_updated(&app, &payload)
+                }
                 detached.emit_scoped(&app, event, payload);
             } else {
                 let _ = app.emit_to(EventTarget::webview_window("main"), event, payload);
@@ -341,6 +393,78 @@ impl Service {
         }
         Ok(())
     }
+    fn pin(self: &Arc<Self>) -> ssh::PinHost {
+        let service = Arc::downgrade(self);
+        Arc::new(move |endpoint, fingerprint| {
+            let service = service.clone();
+            Box::pin(async move {
+                let owner = service.upgrade().ok_or("连接已关闭")?;
+                let mut guard = owner.store.lock().await;
+                let store = guard.as_mut().unwrap();
+                let known = store.fingerprints(&endpoint)?;
+                if known.is_empty() {
+                    store.trust(&endpoint, &fingerprint)
+                } else if known.contains(&fingerprint) {
+                    Ok(())
+                } else {
+                    Err("已拒绝未知或变更的服务器指纹".into())
+                }
+            })
+        })
+    }
+    async fn sync_one(&self, id: &str, worker: bool) -> Reply {
+        let mut guard = self.store.lock().await;
+        let store = guard.as_mut().unwrap();
+        let old = store.get(id)?;
+        if let Some(public) = store.sync_profile(id)? {
+            let new = store.get(id)?;
+            drop(guard);
+            if !same_connection(&old, &new) {
+                if !worker && self.devices.lock().unwrap().contains_key(id) {
+                    let forgotten = self.forget_connection(id).await;
+                    self.disconnect(id).await?;
+                    self.update_disconnected_profile(&new, true);
+                    forgotten?;
+                } else if !worker {
+                    self.update_disconnected_profile(&new, true);
+                }
+
+                if let Some(cached) = self.secrets.lock().unwrap().get_mut(id) {
+                    *cached = matching_secrets(&old, &new, cached)
+                }
+            }
+            if new["syncWithSshConfig"] != true {
+                self.event(
+                    id,
+                    "info",
+                    "SSH 配置文件或别名已移除，已保留连接参数并停止同步",
+                )
+            }
+            (self.sink)("lion:profile-updated", public);
+            return Ok(new);
+        }
+        Ok(old)
+    }
+    async fn sync_all(&self) {
+        let ids: Vec<_> = self
+            .store
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .profiles
+            .iter()
+            .filter(|p| p["syncWithSshConfig"] == true)
+            .map(|p| p["id"].as_str().unwrap().to_owned())
+            .collect();
+        for id in ids {
+            let lock = self.operation_lock(&id);
+            let _guard = lock.lock().await;
+            if let Err(e) = self.sync_one(&id, false).await {
+                self.event(&id, "warning", &e)
+            }
+        }
+    }
     async fn profile(&self, id: &str) -> Reply {
         self.store
             .lock()
@@ -404,7 +528,7 @@ impl Service {
                 let store = store.as_ref().unwrap();
                 store.connected_profile_ids().contains(&id)
                     && store.get(&id).is_ok_and(|profile| {
-                        profile["authType"] == "key"
+                        profile["authType"] != "password"
                             || store.read_secret(&id).map_or(true, |secret| {
                                 secret["password"]
                                     .as_str()
@@ -441,13 +565,20 @@ impl Service {
         id: &str,
         supplied: Option<&Value>,
     ) -> Result<(), String> {
+        let before = self.profile(id).await?;
+        let profile = self.sync_one(id, false).await?;
         let existing = self.devices.lock().unwrap().get(id).cloned();
         if existing.is_some_and(|device| device.desired.load(Ordering::SeqCst)) {
             return Ok(());
         }
+        let supplied = clean_secrets(supplied)?;
+        if !same_route_logins(&before, &profile) && has_secret_values(&supplied) {
+            return Err("SSH 配置已更新，请为新服务器重新输入凭据".into());
+        }
         self.disconnect(id).await?;
-        let profile = self.profile(id).await?;
-        let secrets = self.credentials(&profile, supplied).await?;
+        self.route_fingerprints(&profile).await?;
+        let supplied = Some(matching_secrets(&before, &profile, &supplied));
+        let secrets = self.credentials(&profile, supplied.as_ref()).await?;
         if self.quitting.load(Ordering::SeqCst) {
             return Err("应用正在关闭".into());
         }
@@ -460,8 +591,6 @@ impl Service {
             trust: Mutex::new(None),
             connection: Mutex::new(None),
             monitor: Mutex::new(None),
-            codex: Mutex::new(None),
-            codex_generation: Mutex::new(0),
             task_manager: Mutex::new(None),
             task: Mutex::new(None),
         });
@@ -500,11 +629,6 @@ impl Service {
                     state[kind]["status"] = json!("unknown");
                     state[kind]["nextPollAt"] = Value::Null;
                 }
-                // Keep the previous read-only result visible as a dated
-                // snapshot; a new connection must probe before any action.
-                state["codex"]["status"] = json!("unknown");
-                state["codex"]["canInstall"] = json!(false);
-                state["codex"]["updateAvailable"] = json!(false);
             }
         });
     }
@@ -525,7 +649,7 @@ impl Service {
             return;
         }
         match event {
-            "gpu" | "slurm" | "storage" | "codex" => self.update_state(&device.id, |state| {
+            "gpu" | "slurm" | "storage" => self.update_state(&device.id, |state| {
                 state[event] = payload;
             }),
             "event" => self.event(
@@ -582,25 +706,31 @@ impl Service {
         })
     }
 
-    fn codex_sink_for(self: &Arc<Self>, device: &Arc<Device>, generation: u64) -> Sink {
-        let owner = Arc::downgrade(self);
-        let device = Arc::downgrade(device);
-        Arc::new(move |event, payload| {
-            if let (Some(owner), Some(device)) = (owner.upgrade(), device.upgrade()) {
-                let current_generation = device.codex_generation.lock().unwrap();
-                if *current_generation == generation {
-                    owner.receive(&device, event, payload);
-                }
-            }
-        })
-    }
-
     async fn run_device(self: Arc<Self>, device: Arc<Device>) {
         let mut attempt = 0u32;
         while self.current(&device) && !device.cancel.is_cancelled() {
-            let profile = device.profile.lock().unwrap().clone();
-            let secrets = device.secrets.lock().unwrap().clone();
-            let trusted = self.route_fingerprints(&profile).await;
+            let lock = self.operation_lock(&device.id);
+            let operation =
+                tokio::select! {biased;_=device.cancel.cancelled()=>break,guard=lock.lock()=>guard};
+            let attempt_data = async {
+                let profile = self.sync_one(&device.id, true).await?;
+                let trusted = self.route_fingerprints(&profile).await?;
+                let secrets = self.credentials(&profile, None).await?;
+                Ok::<_, String>((profile, secrets, trusted))
+            }
+            .await;
+            let (profile, secrets, trusted) = match attempt_data {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.status(&device.id, "error", Some(&e));
+                    device.desired.store(false, Ordering::SeqCst);
+                    break;
+                }
+            };
+            *device.profile.lock().unwrap() = profile.clone();
+            *device.secrets.lock().unwrap() = secrets.clone();
+
+            drop(operation);
             let (sender, receiver) = ssh::trust_channel();
             *device.trust.lock().unwrap() = Some(sender);
             self.status(
@@ -612,7 +742,7 @@ impl Service {
                 },
                 None,
             );
-            let connection = tokio::select! { _ = device.cancel.cancelled() => break, result = Connection::connect_route(profile.clone(),secrets,trusted,self.sink_for(&device),receiver) => result };
+            let connection = tokio::select! { _ = device.cancel.cancelled() => break, result = Connection::connect_route(profile.clone(),secrets,trusted,self.sink_for(&device),receiver,Some(self.pin())) => result };
             let failure = match connection {
                 Ok(connection) => {
                     let remembered = {
@@ -632,23 +762,6 @@ impl Service {
                         self.event(&device.id, "warning", &error);
                     }
                     *device.connection.lock().unwrap() = Some(connection.clone());
-                    let generation = {
-                        let mut generation = device.codex_generation.lock().unwrap();
-                        *generation += 1;
-                        *generation
-                    };
-                    let previous = self
-                        .states
-                        .lock()
-                        .unwrap()
-                        .get(&device.id)
-                        .map(|state| state["codex"].clone())
-                        .unwrap_or_else(crate::codex::blank_state);
-                    *device.codex.lock().unwrap() = Some(CodexTool::new(
-                        connection.clone(),
-                        self.codex_sink_for(&device, generation),
-                        previous,
-                    ));
                     *device.task_manager.lock().unwrap() =
                         Some(TaskManager::new(connection.clone()));
                     *device.trust.lock().unwrap() = None;
@@ -681,10 +794,6 @@ impl Service {
                     *device.monitor.lock().unwrap() = Some(monitor.clone());
                     monitor.start();
                     let reason = tokio::select! { _ = device.cancel.cancelled() => "连接已关闭".to_string(), reason = connection.closed() => reason };
-                    *device.codex_generation.lock().unwrap() += 1;
-                    if let Some(codex) = device.codex.lock().unwrap().take() {
-                        codex.stop();
-                    }
                     if let Some(tm) = device.task_manager.lock().unwrap().take() {
                         tm.stop();
                     }
@@ -738,10 +847,6 @@ impl Service {
         if let Some(device) = device {
             device.desired.store(false, Ordering::SeqCst);
             device.cancel.cancel();
-            *device.codex_generation.lock().unwrap() += 1;
-            if let Some(codex) = device.codex.lock().unwrap().take() {
-                codex.stop();
-            }
             if let Some(tm) = device.task_manager.lock().unwrap().take() {
                 tm.stop();
             }
@@ -870,7 +975,10 @@ impl Service {
             {
                 Some("请先输入 SSH 密码")
             } else if endpoint["authType"] == "key"
-                && !Path::new(endpoint["keyPath"].as_str().unwrap_or("")).is_file()
+                && !Path::new(&crate::ssh_config::expand(
+                    endpoint["keyPath"].as_str().unwrap_or(""),
+                ))
+                .is_file()
             {
                 Some("密钥文件不存在或无法读取，请检查路径")
             } else {
@@ -903,17 +1011,11 @@ impl Service {
         Ok(result)
     }
 
-    async fn route_fingerprints(&self, profile: &Value) -> Vec<Vec<String>> {
+    async fn route_fingerprints(&self, profile: &Value) -> Result<Vec<Vec<String>>, String> {
         let store = self.store.lock().await;
         model::connection_endpoints(profile)
             .iter()
-            .map(|endpoint| {
-                store
-                    .as_ref()
-                    .unwrap()
-                    .fingerprints(endpoint)
-                    .unwrap_or_default()
-            })
+            .map(|endpoint| store.as_ref().unwrap().fingerprints(endpoint))
             .collect()
     }
     async fn theme_state(&self) -> Value {
@@ -1077,7 +1179,30 @@ impl Service {
         if method == "trust-host" {
             return self.trust_connection_host(&args).await;
         }
+        if method == "set-ssh-config-path" {
+            self.store
+                .lock()
+                .await
+                .as_mut()
+                .unwrap()
+                .set_config(argument(&args, 0, "SSH 配置路径")?)?;
+            self.sync_all().await;
+        }
+        if matches!(
+            method,
+            "get-ssh-config-settings" | "set-ssh-config-path" | "list-ssh-config-hosts"
+        ) {
+            let settings = self.store.lock().await.as_ref().unwrap().settings.clone();
+            let path = crate::ssh_config::path(&settings);
+            return match method {
+                "list-ssh-config-hosts" => Ok(crate::ssh_config::Config::load(&path)?.list()),
+                _ => Ok(crate::ssh_config::settings(&settings)),
+            };
+        }
         if method == "initial" {
+            self.sync_all().await;
+            let config =
+                crate::ssh_config::settings(&self.store.lock().await.as_ref().unwrap().settings);
             self.restore_connections().await;
             let (profiles, appearance) = {
                 let store = self.store.lock().await;
@@ -1087,7 +1212,7 @@ impl Service {
             let states: Vec<_> = self.states.lock().unwrap().values().cloned().collect();
             let keys: Vec<_> = self.host_keys.lock().unwrap().values().cloned().collect();
             return Ok(
-                json!({"profiles":profiles,"states":states,"version":env!("CARGO_PKG_VERSION"),"theme":self.theme_state().await,"appearance":appearance,"language":self.language_state(),"shutdown":Value::Null,"pendingHostKeys":keys}),
+                json!({"sshConfig":config,"profiles":profiles,"states":states,"version":env!("CARGO_PKG_VERSION"),"theme":self.theme_state().await,"appearance":appearance,"language":self.language_state(),"shutdown":Value::Null,"pendingHostKeys":keys}),
             );
         }
         match (method, args.as_slice()) {
@@ -1178,7 +1303,7 @@ impl Service {
         if method == "save-profile" {
             let input = model::normalize_profile(argument(&args, 0, "设备配置")?)?;
             let supplied = args.get(1).filter(|v| !v.is_null());
-            let clean = clean_secrets(supplied)?;
+            clean_secrets(supplied)?;
             let id = input["id"].as_str().unwrap().to_string();
             let lock = self
                 .operations
@@ -1192,18 +1317,26 @@ impl Service {
                 return Err("应用正在关闭".into());
             }
             let old = self.profile(&id).await.ok();
-            let changed = old.as_ref().is_some_and(|old| {
-                [
-                    "host",
-                    "port",
-                    "username",
-                    "authType",
-                    "keyPath",
-                    "jumpHosts",
-                ]
-                .iter()
-                .any(|key| old[key] != input[key])
-            });
+            let mut resolved = self.store.lock().await.as_ref().unwrap().synced(&input)?;
+            if input["syncWithSshConfig"] == true && resolved["syncWithSshConfig"] != true {
+                if let Some(saved) = old.as_ref().filter(|p| {
+                    p["sshConfigAlias"] == input["sshConfigAlias"] || p["sshConfigAlias"].is_null()
+                }) {
+                    resolved = saved.clone();
+                    for field in ["name", "gpu", "tunnels", "autoReconnect"] {
+                        resolved[field] = input[field].clone()
+                    }
+                    resolved.as_object_mut().unwrap().remove("sshConfigAlias");
+                    resolved["syncWithSshConfig"] = json!(false);
+                }
+            }
+            let filtered = supplied.map(|v| matching_secrets(&input, &resolved, v));
+            let supplied = filtered.as_ref();
+            let clean = clean_secrets(supplied)?;
+            let input = resolved;
+            let changed = old
+                .as_ref()
+                .is_some_and(|old| !same_connection(old, &input));
             let endpoint_changed = old.as_ref().is_some_and(|old| {
                 ["host", "port", "username"]
                     .iter()
@@ -1373,23 +1506,6 @@ impl Service {
         // Read-only queries and confirmations may execute while one another is
         // awaiting a remote response; lifecycle/config changes are serialized.
         match method {
-            "refresh-codex" | "install-codex" => {
-                if args.len() != 1 {
-                    return Err("Codex 操作只接受设备标识".into());
-                }
-                let device = self.connected(&id)?;
-                let codex = device
-                    .codex
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .ok_or("Codex 工具尚未就绪，请稍后重试")?;
-                return if method == "refresh-codex" {
-                    codex.refresh().await
-                } else {
-                    codex.install().await
-                };
-            }
             "task-manager-sample" | "task-manager-prepare-stop" | "task-manager-stop" => {
                 let expected = match method {
                     "task-manager-sample" => 1,
@@ -1408,10 +1524,13 @@ impl Service {
                     .ok_or("任务管理器尚未就绪，请稍后重试")?;
                 return match method {
                     "task-manager-sample" => tm.sample().await,
-                    "task-manager-prepare-stop" => tm.prepare_stop(
-                        argument(&args, 1, "进程编号")?,
-                        string_argument(&args, 2, "进程启动时间")?,
-                    ).await,
+                    "task-manager-prepare-stop" => {
+                        tm.prepare_stop(
+                            argument(&args, 1, "进程编号")?,
+                            string_argument(&args, 2, "进程启动时间")?,
+                        )
+                        .await
+                    }
                     "task-manager-stop" => {
                         let token = string_argument(&args, 1, "结束确认凭证")?;
                         let mode = string_argument(&args, 2, "结束进程方式")?;
@@ -1596,7 +1715,7 @@ impl Service {
         let mut state = model::blank_state(profile);
         if !reset {
             if let Some(previous) = self.states.lock().unwrap().get(id).cloned() {
-                for key in ["events", "gpu", "slurm", "storage", "codex"] {
+                for key in ["events", "gpu", "slurm", "storage"] {
                     state[key] = previous[key].clone();
                 }
                 if state["gpu"]["scope"] != crate::monitor::normalize_gpu(&profile["gpu"])["scope"]
@@ -1634,10 +1753,6 @@ impl Service {
         for (_, device) in self.devices.lock().unwrap().drain() {
             device.desired.store(false, Ordering::SeqCst);
             device.cancel.cancel();
-            *device.codex_generation.lock().unwrap() += 1;
-            if let Some(codex) = device.codex.lock().unwrap().take() {
-                codex.stop();
-            }
             if let Some(tm) = device.task_manager.lock().unwrap().take() {
                 tm.stop();
             }
@@ -1845,78 +1960,6 @@ mod tests {
     }
 
     #[test]
-    fn codex_results_from_old_connections_cannot_overwrite_reconnected_or_removed_devices() {
-        let temporary = tempfile::tempdir().unwrap();
-        let service = Service::open(temporary.path().to_path_buf(), "light", Arc::new(|_, _| {}));
-        let profile = json!({"id":"codex-fixture","username":"fixture","gpu":{},"tunnels":[]});
-        service
-            .states
-            .lock()
-            .unwrap()
-            .insert("codex-fixture".into(), model::blank_state(&profile));
-        let device = Arc::new(Device {
-            id: "codex-fixture".into(),
-            profile: Mutex::new(profile),
-            secrets: Mutex::new(json!({})),
-            desired: AtomicBool::new(true),
-            cancel: CancellationToken::new(),
-            trust: Mutex::new(None),
-            connection: Mutex::new(None),
-            monitor: Mutex::new(None),
-            codex: Mutex::new(None),
-            codex_generation: Mutex::new(1),
-            task_manager: Mutex::new(None),
-            task: Mutex::new(None),
-        });
-        service
-            .devices
-            .lock()
-            .unwrap()
-            .insert(device.id.clone(), device.clone());
-        let old = service.codex_sink_for(&device, 1);
-        old(
-            "codex",
-            json!({"status":"installing","currentVersion":"0.2.0","canInstall":true,"updateAvailable":true}),
-        );
-        assert_eq!(
-            service.states.lock().unwrap()[&device.id]["codex"]["status"],
-            "installing"
-        );
-        *device.codex_generation.lock().unwrap() = 2;
-        service.status(&device.id, "reconnecting", None);
-        old(
-            "codex",
-            json!({"status":"ready","currentVersion":"unexpected-old-response"}),
-        );
-        assert_eq!(
-            service.states.lock().unwrap()[&device.id]["codex"]["currentVersion"],
-            "0.2.0"
-        );
-        assert_eq!(
-            service.states.lock().unwrap()[&device.id]["codex"]["status"],
-            "unknown"
-        );
-        assert_eq!(
-            service.states.lock().unwrap()[&device.id]["codex"]["canInstall"],
-            false
-        );
-        let new = service.codex_sink_for(&device, 2);
-        new("codex", json!({"status":"ready","currentVersion":"0.3.0"}));
-        assert_eq!(
-            service.states.lock().unwrap()[&device.id]["codex"]["currentVersion"],
-            "0.3.0"
-        );
-        service.devices.lock().unwrap().remove(&device.id);
-        new(
-            "codex",
-            json!({"status":"ready","currentVersion":"unexpected-removed-response"}),
-        );
-        assert_eq!(
-            service.states.lock().unwrap()[&device.id]["codex"]["currentVersion"],
-            "0.3.0"
-        );
-    }
-    #[test]
     fn windows_data_defaults_keep_existing_development_and_portable_layouts() {
         let manifest = Path::new("workspace/src-tauri");
         let executable = Path::new("installed/Lion SSH.exe");
@@ -2020,6 +2063,115 @@ mod tests {
         (directory, service, profile)
     }
 
+    #[tokio::test]
+    async fn sync_retires_active_route_and_stale_save_detaches() {
+        let temporary = tempfile::tempdir().unwrap();
+        let service = Service::open(temporary.path().into(), "light", Arc::new(|_, _| {}));
+        let file = temporary.path().join("config");
+        std::fs::write(&file, "Host x\n HostName first\n User test").unwrap();
+        service
+            .request("set-ssh-config-path", vec![json!(file)])
+            .await
+            .unwrap();
+        let mut draft = service
+            .request("list-ssh-config-hosts", vec![])
+            .await
+            .unwrap()[0]["draft"]
+            .clone();
+        draft["id"] = json!("sync-fixture");
+        service
+            .request("save-profile", vec![draft.clone()])
+            .await
+            .unwrap();
+        let profile = service.profile("sync-fixture").await.unwrap();
+        let device = Arc::new(Device {
+            id: "sync-fixture".into(),
+            profile: Mutex::new(profile),
+            secrets: Mutex::new(json!({})),
+            desired: AtomicBool::new(true),
+            cancel: CancellationToken::new(),
+            trust: Mutex::new(None),
+            connection: Mutex::new(None),
+            monitor: Mutex::new(None),
+            task_manager: Mutex::new(None),
+            task: Mutex::new(None),
+        });
+        service
+            .devices
+            .lock()
+            .unwrap()
+            .insert(device.id.clone(), device.clone());
+
+        service.status(&device.id, "connected", None);
+        std::fs::write(&file, "Host x\n HostName second\n User test").unwrap();
+        tokio::time::timeout(Duration::from_secs(2), service.sync_all())
+            .await
+            .unwrap();
+        assert!(device.cancel.is_cancelled());
+        assert!(service.devices.lock().unwrap().is_empty());
+        assert_eq!(
+            service.states.lock().unwrap()[&device.id]["status"],
+            "disconnected"
+        );
+        assert_eq!(service.profile(&device.id).await.unwrap()["host"], "second");
+        std::fs::remove_file(&file).unwrap();
+        let saved = service.request("save-profile", vec![draft]).await.unwrap();
+        assert_eq!(saved["host"], "second");
+        assert_eq!(saved["syncWithSshConfig"], false);
+        assert!(saved["sshConfigAlias"].is_null());
+        let mut broken = saved;
+        broken["strictHostKeyChecking"] = json!("accept-new");
+        broken["userKnownHostsFile"] = json!(temporary.path());
+        assert!(service.route_fingerprints(&broken).await.is_err());
+    }
+    #[tokio::test]
+    async fn config_ipc_syncs_before_restore_and_rejects_custom_proxy() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Service::open(dir.path().into(), "light", Arc::new(|_, _| {}));
+        let file = dir.path().join("config");
+        std::fs::write(&file, "Host leonardo\nHostName one\nUser user").unwrap();
+        let status = service
+            .request("set-ssh-config-path", vec![json!(file)])
+            .await
+            .unwrap();
+        assert_eq!(status["hostCount"], 1);
+        let listed = service
+            .request("list-ssh-config-hosts", vec![])
+            .await
+            .unwrap();
+        let draft = listed[0]["draft"].clone();
+        let id = draft["id"].clone();
+        service
+            .request("save-profile", vec![draft.clone()])
+            .await
+            .unwrap();
+        service
+            .request("set-gpu-scope", vec![id.clone(), json!("mine")])
+            .await
+            .unwrap();
+        std::fs::write(&file, "Host leonardo\nHostName two\nUser user").unwrap();
+        let snapshot = service.request("initial", vec![]).await.unwrap();
+        assert_eq!(snapshot["profiles"][0]["host"], "two");
+        assert_eq!(snapshot["profiles"][0]["gpu"]["scope"], "mine");
+        std::fs::write(&file, "Host leonardo\nProxyCommand nc %h %p").unwrap();
+        assert!(service
+            .request("connect", vec![id])
+            .await
+            .unwrap_err()
+            .contains("ProxyCommand"));
+        assert!(service
+            .request(
+                "test-connection",
+                vec![json!(format!("probe:{}", uuid::Uuid::new_v4())), draft]
+            )
+            .await
+            .unwrap_err()
+            .contains("ProxyCommand"));
+        assert_eq!(
+            std::fs::read_to_string(file).unwrap(),
+            "Host leonardo\nProxyCommand nc %h %p"
+        );
+    }
     #[tokio::test]
     async fn queued_connect_uses_the_profile_committed_before_its_turn() {
         let (directory, service, mut profile) = fixture();
@@ -2157,6 +2309,172 @@ mod tests {
                 .unwrap();
         assert_eq!(stored[0]["id"], "b");
         assert_eq!(stored[1]["id"], "a");
+        service.shutdown().await;
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_stale_supplied_secrets_when_ssh_config_sync_changes_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let updated_events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&updated_events);
+        let service = Service::open(
+            dir.path().into(),
+            "light",
+            Arc::new(move |event, payload| {
+                if event == "lion:profile-updated" {
+                    recorded.lock().unwrap().push(payload);
+                }
+            }),
+        );
+        let config = dir.path().join("config");
+        std::fs::write(
+            &config,
+            "Host target\n HostName server-a.example\n User alice\n ProxyJump gate\nHost gate\n HostName jump-a.example\n User jumpuser\n",
+        )
+        .unwrap();
+        service
+            .request("set-ssh-config-path", vec![json!(config)])
+            .await
+            .unwrap();
+        let mut draft = service
+            .request("list-ssh-config-hosts", vec![])
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["alias"] == "target")
+            .unwrap()["draft"]
+            .clone();
+        draft["id"] = json!("synced-device");
+        let saved = service
+            .request("save-profile", vec![draft])
+            .await
+            .unwrap();
+        assert_eq!(saved["host"], "server-a.example");
+        let hop_id = saved["jumpHosts"][0]["id"].as_str().unwrap().to_owned();
+
+        // Target host changes in SSH config right before connecting with remember=false password.
+        std::fs::write(
+            &config,
+            "Host target\n HostName server-b.example\n User alice\n ProxyJump gate\nHost gate\n HostName jump-a.example\n User jumpuser\n",
+        )
+        .unwrap();
+        let err = service
+            .request(
+                "connect",
+                vec![json!("synced-device"), json!({"password": "secret-for-server-a"})],
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("SSH 配置已更新"));
+        assert!(service.devices.lock().unwrap().is_empty());
+        assert!(service
+            .secrets
+            .lock()
+            .unwrap()
+            .get("synced-device")
+            .is_none_or(|v| v["password"].is_null()));
+        assert_eq!(
+            service.profile("synced-device").await.unwrap()["host"],
+            "server-b.example"
+        );
+        assert_eq!(updated_events.lock().unwrap().len(), 1);
+
+        // Jump host login changes right before connecting with a supplied jump-host passphrase.
+        std::fs::write(
+            &config,
+            "Host target\n HostName server-b.example\n User alice\n ProxyJump gate\nHost gate\n HostName jump-b.example\n User jumpuser\n",
+        )
+        .unwrap();
+        let err = service
+            .request(
+                "connect",
+                vec![
+                    json!("synced-device"),
+                    json!({"jumpHosts": { hop_id: {"passphrase": "secret-for-jump-a"} }}),
+                ],
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("SSH 配置已更新"));
+        assert!(service.devices.lock().unwrap().is_empty());
+        assert_eq!(
+            service.profile("synced-device").await.unwrap()["jumpHosts"][0]["host"],
+            "jump-b.example"
+        );
+        service.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn set_gpu_scope_all_on_slurm_without_node_gpu_persists_auto_with_session_override() {
+        struct SlurmNoGpuExec;
+        #[async_trait::async_trait]
+        impl ssh::Executor for SlurmNoGpuExec {
+            async fn exec(
+                &self,
+                command: &str,
+                _timeout: Duration,
+                _max_output: usize,
+            ) -> Result<ssh::CommandOutput, String> {
+                if command.starts_with("squeue") {
+                    return Ok(ssh::CommandOutput {
+                        stdout: "PRIORITY|JOBID|PARTITION|USER|ST|TIME|NODES|NODELIST(REASON)|NAME\n".into(),
+                        stderr: String::new(),
+                        exit_code: Some(0),
+                    });
+                }
+                if command.starts_with("nvidia-smi") {
+                    return Ok(ssh::CommandOutput {
+                        stdout: String::new(),
+                        stderr: "bash: nvidia-smi: command not found\n".into(),
+                        exit_code: Some(127),
+                    });
+                }
+                Err(format!("Unexpected command: {command}"))
+            }
+        }
+
+        let (directory, service, mut profile) = fixture();
+        profile["gpu"] = json!({"scope": "all", "enabled": true, "intervalSec": 5});
+        service
+            .request("save-profile", vec![profile.clone()])
+            .await
+            .unwrap();
+        let saved = service.profile("queued-device").await.unwrap();
+        let monitor = Monitor::new(saved.clone(), Arc::new(SlurmNoGpuExec), Arc::new(|_, _| {}));
+        monitor.refresh_slurm().await;
+        monitor.refresh_gpu().await;
+        assert!(monitor.slurm_without_node_gpu().await);
+
+        let device = Arc::new(Device {
+            id: "queued-device".into(),
+            profile: Mutex::new(saved),
+            secrets: Mutex::new(json!({})),
+            desired: AtomicBool::new(true),
+            cancel: CancellationToken::new(),
+            trust: Mutex::new(None),
+            connection: Mutex::new(None),
+            monitor: Mutex::new(Some(monitor)),
+            task_manager: Mutex::new(None),
+            task: Mutex::new(None),
+        });
+        service
+            .devices
+            .lock()
+            .unwrap()
+            .insert("queued-device".into(), device);
+
+        let updated = service
+            .request("set-gpu-scope", vec![json!("queued-device"), json!("all")])
+            .await
+            .unwrap();
+        assert_eq!(updated["gpu"]["scope"], "auto");
+        let stored: Value =
+            serde_json::from_slice(&std::fs::read(directory.join("profiles.json")).unwrap())
+                .unwrap();
+        assert_eq!(stored[0]["gpu"]["scope"], "auto");
         service.shutdown().await;
         std::fs::remove_dir_all(directory).unwrap();
     }

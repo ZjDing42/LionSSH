@@ -57,6 +57,21 @@ impl Service {
             .filter(|v| !v.is_null())
             .map(|v| v.as_str().ok_or("跳板机标识格式不正确"))
             .transpose()?;
+        let synced = if input["syncWithSshConfig"] == true {
+            if let Some(key) = input["id"].as_str() {
+                if self.profile(key).await.is_ok() {
+                    let lock = self.operation_lock(key);
+                    let _operation = lock.lock().await;
+                    self.sync_one(key, false).await?;
+                }
+            }
+            self.store.lock().await.as_ref().unwrap().synced(input)?
+        } else {
+            input.clone()
+        };
+        let secrets = super::clean_secrets(args.get(2))?;
+        let supplied = Some(super::matching_secrets(input, &synced, &secrets));
+        let input = &synced;
         let mut draft = input.clone();
         if let Some(hop_id) = through {
             let hops = model::jump_hosts(input);
@@ -104,9 +119,9 @@ impl Service {
             id: id.clone(),
         };
         let credentials = self
-            .route_credentials(&profile, args.get(2), through, false)
+            .route_credentials(&profile, supplied.as_ref(), through, false)
             .await?;
-        let trusted = self.route_fingerprints(&profile).await;
+        let trusted = self.route_fingerprints(&profile).await?;
         let owner = Arc::downgrade(self);
         let test_id = id.clone();
         let sink: Sink = Arc::new(move |_, mut payload| {
@@ -133,7 +148,7 @@ impl Service {
         let started = std::time::Instant::now();
         let connection = tokio::select! {
             _ = cancel.cancelled() => return Err("连接测试已取消".into()),
-            result = Connection::connect_route(profile.clone(), credentials, trusted, sink, receiver) => result?,
+            result = Connection::connect_route(profile.clone(), credentials, trusted, sink, receiver,Some(self.pin())) => result?,
         };
         let elapsed = started.elapsed().as_millis();
         connection.close().await;

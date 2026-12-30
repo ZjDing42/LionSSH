@@ -1,7 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod background;
-mod codex;
 mod crypto;
 mod detached;
 mod file_drag;
@@ -11,15 +10,17 @@ mod gpu_process;
 mod locale;
 mod model;
 mod monitor;
-mod native_payload;
 mod service;
 mod ssh;
+mod ssh_config;
 mod store;
 mod task_manager;
 mod terminal;
 mod transfers;
 mod updater;
 mod verification;
+#[cfg(windows)]
+mod webview_memory;
 
 use serde_json::Value;
 use service::Service;
@@ -254,6 +255,13 @@ async fn lion_request(
             Some(file) => state.stage_background(file.path().to_path_buf()).await,
             None => Ok(Value::Null),
         };
+    }
+    if method == "pick-ssh-config-file" && args.is_empty() {
+        return Ok(rfd::AsyncFileDialog::new()
+            .pick_file()
+            .await
+            .map(|f| serde_json::json!(f.path()))
+            .unwrap_or(Value::Null));
     }
     if method == "pick-key" {
         if !args.is_empty() {
@@ -565,6 +573,8 @@ fn main() {
                             && url.port() == Some(1420))
                 })
                 .build()?;
+            #[cfg(windows)]
+            webview_memory::install(&window);
             app.manage(std::sync::Arc::new(file_drop::DropState::default()));
             app.manage(detached::DetachedManager::new());
             file_drop::install(&window).map_err(std::io::Error::other)?;

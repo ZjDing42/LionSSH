@@ -366,6 +366,8 @@ impl DetachedManager {
                 return Err(error.to_string());
             }
         };
+        #[cfg(windows)]
+        crate::webview_memory::install(&window);
         let native_theme = match service.theme_preference_value().as_deref() {
             Some("dark") => Some(tauri::Theme::Dark),
             Some("light") => Some(tauri::Theme::Light),

@@ -219,6 +219,9 @@ async function verifyDenseQueueEnd(page, description) {
 
 async function verifySparseGrid(page, expectedRows, description, baseline) {
   await page.waitForFunction(count => document.querySelectorAll('[data-testid="slurm-table"] tbody tr').length === count, expectedRows);
+  // Vue updates the rows before ResizeObserver sizes the filler. Allow a full
+  // rendering cycle between seeing the new row count and reading geometry.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   const layout = await page.evaluate(() => {
     const card = document.querySelector('[data-testid="slurm-card"]');
     const wrap = card.querySelector('.slurm-table-wrap');

@@ -26,12 +26,21 @@ export interface JumpHost {
   host: string;
   port: number;
   username: string;
-  authType: 'key' | 'password';
+  authType: 'key' | 'password' | 'auto';
+  identityFiles?: string[];
+  certificateFile?: string;
+  certificateFiles?: string[];
+  identitiesOnly?: boolean;
+  identityAgent?: string;
+  strictHostKeyChecking?: 'ask' | 'accept-new' | 'no' | 'yes';
+  userKnownHostsFile?: string;
   keyPath: string;
   hasSavedSecret?: boolean;
 }
 
 export interface Profile extends JumpHost {
+  sshConfigAlias?: string;
+  syncWithSshConfig?: boolean;
   autoReconnect: boolean;
   jumpHosts?: JumpHost[];
   gpu: GpuSettings;
@@ -142,24 +151,6 @@ export interface TmpCleanupPreview {
   fileCount: number;
   bytes: number | null;
   warnings?: string[];
-}
-
-export interface CodexState {
-  status: 'unknown' | 'checking' | 'ready' | 'installing' | 'restarting' | 'error';
-  installed: boolean | null;
-  currentVersion: string | null;
-  latestVersion: string | null;
-  updateAvailable: boolean;
-  installMethod: 'npm' | 'native' | 'unknown' | null;
-  executablePath: string | null;
-  canInstall: boolean;
-  unsupportedReason: string | null;
-  lastChecked: number | null;
-  lastResult: string | null;
-  error: string | null;
-  restartStatus: 'not-running' | 'restarted' | 'already-current' | 'manual' | 'failed' | null;
-  restartMessage: string | null;
-  log: string[];
 }
 
 export interface TerminalSession {
@@ -385,7 +376,6 @@ export interface ServerState {
   };
   slurm?: SlurmState;
   storage?: StorageState;
-  codex?: CodexState;
   tunnels: { id: string; status: string; error?: string; lastChecked?: number | string; healthVerified?: boolean; healthStatus?: 'pending' | 'tcp-ok' | 'probe-restricted' | 'unverified' | 'target-unavailable'; healthDetail?: string }[];
   events: { id: string; time: number | string; level: string; message: string }[];
 }
@@ -437,7 +427,25 @@ export interface UpdateState {
   releaseUrl?: string;
 }
 
+export interface SshConfigSettings {
+  path: string | null;
+  defaultPath: string;
+  resolvedPath: string;
+  exists: boolean;
+  hostCount: number;
+  error: string | null;
+}
+export interface SshConfigHost extends Partial<JumpHost> {
+  alias: string;
+  jumpCount?: number;
+  draft: Profile | null;
+  error?: string;
+}
 export interface LionApi {
+  getSshConfigSettings(): Promise<SshConfigSettings>;
+  setSshConfigPath(path: string | null): Promise<SshConfigSettings>;
+  pickSshConfigFile(): Promise<string | null>;
+  listSshConfigHosts(): Promise<SshConfigHost[]>;
   setGpuScope(id: string, scope: GpuScope): Promise<Profile>;
   fileRequest?<T = unknown>(action: string, args: Record<string, unknown>): Promise<T>;
   fileDialog?(kind: 'upload-files' | 'upload-folder' | 'download'): Promise<string[] | null>;
@@ -447,7 +455,7 @@ export interface LionApi {
   setFileDropRegion?(region: import('./file-types').FileDropRegion | null): Promise<void>;
   readonly initialTheme?: ThemeState;
   readonly initialLanguage?: LanguageState;
-  getInitial(): Promise<{ profiles: Profile[]; states: ServerState[]; version: string; theme?: ThemeState; appearance?: AppearanceState; language?: LanguageState; shutdown?: ShutdownNotice | null; pendingHostKeys?: HostKeyRequest[]; update?: UpdateState; detachedWindows?: DetachedWindowEntry[] }>;
+  getInitial(): Promise<{ sshConfig?: SshConfigSettings; profiles: Profile[]; states: ServerState[]; version: string; theme?: ThemeState; appearance?: AppearanceState; language?: LanguageState; shutdown?: ShutdownNotice | null; pendingHostKeys?: HostKeyRequest[]; update?: UpdateState; detachedWindows?: DetachedWindowEntry[] }>;
   setSkin(skin: AppearanceState['skin']): Promise<AppearanceState>;
   pickBackgroundImage(): Promise<StagedBackground | null>;
   getStagedBackgroundImage(token: string): Promise<Uint8Array<ArrayBuffer>>;
@@ -496,8 +504,6 @@ export interface LionApi {
   prepareJobCancel(id: string, jobId: string): Promise<JobCancelPreview>;
   cancelJob(id: string, jobId: string, token: string): Promise<{ jobId: string; cancelled: true }>;
   refreshStorage(id: string): Promise<void>;
-  refreshCodex(id: string): Promise<CodexState>;
-  installCodex(id: string): Promise<CodexState>;
   sampleTaskManager?(id: string): Promise<TaskManagerSnapshot>;
   prepareTaskProcessStop?(id: string, pid: number, startTicks: string): Promise<TaskProcessStopPreview>;
   stopTaskProcess?(id: string, token: string, mode: 'terminate' | 'kill'): Promise<{ pid: number; signalled: true }>;

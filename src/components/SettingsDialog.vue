@@ -2,12 +2,13 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import Icon from './Icon.vue';
 import SkinPreview from './SkinPreview.vue';
-import { t } from '../i18n';
+import { t, message } from '../i18n';
 import { skins, type SkinId } from '../themes/registry';
 import { clampOpacity } from '../useAppearance';
 import type { LanguagePreference, LanguageState, ThemePreference, ThemeState } from '../types';
 
 const props = defineProps<{
+  api?: import('../types').LionApi;
   theme: ThemeState;
   themeOptions: { value: ThemePreference; label: string; icon: string; title: string }[];
   themeBusy: boolean;
@@ -34,6 +35,25 @@ const emit = defineEmits<{
   previewBlur: [blur: number];
   commitBlur: [blur: number];
 }>();
+
+const config = ref<import('../types').SshConfigSettings>();
+const configPath = ref('');
+const configError = ref('');
+const configBusy = ref(false);
+async function changeConfig(mode: 'load' | 'pick' | 'reset' | 'apply') {
+  if (!props.api?.getSshConfigSettings || configBusy.value) return;
+  configBusy.value = true;
+  configError.value = '';
+  try {
+    const path = mode === 'pick' ? await props.api.pickSshConfigFile() : configPath.value;
+    if (path === null) return;
+    config.value = mode === 'load' ? await props.api.getSshConfigSettings()
+      : await props.api.setSshConfigPath(mode === 'reset' ? null : path);
+    configPath.value = config.value.path || '';
+  } catch (error) { configError.value = error instanceof Error ? error.message : String(error); }
+  finally { configBusy.value = false; }
+}
+onMounted(() => changeConfig('load'));
 
 const categories = [
   { id: 'general', labelKey: '通用', icon: 'settings' },
@@ -333,6 +353,28 @@ function onLanguageChange(event: Event) {
               <option value="zh">中文</option>
               <option value="en">English</option>
             </select>
+          </div>
+          <div v-if="props.api?.getSshConfigSettings" class="settings-row ssh-config-row">
+            <label class="settings-row-label" for="settings-ssh-config-input">{{ t('SSH 配置文件') }}</label>
+            <div class="ssh-config-control">
+              <div class="ssh-config-input-row">
+                <input
+                  id="settings-ssh-config-input"
+                  v-model="configPath"
+                  class="settings-input"
+                  maxlength="2048"
+                  :placeholder="config?.defaultPath"
+                  :disabled="configBusy"
+                  @keydown.enter.prevent="changeConfig('apply')"
+                />
+                <button type="button" class="button primary small" :disabled="configBusy" @click="changeConfig('apply')">{{ t('应用路径') }}</button>
+              </div>
+              <div class="ssh-config-actions-row">
+                <button type="button" class="button secondary small" :disabled="configBusy" @click="changeConfig('pick')">{{ t('浏览') }}</button>
+                <button type="button" class="text-button" :disabled="configBusy" @click="changeConfig('reset')">{{ t('恢复默认') }}</button>
+                <small class="ssh-config-status" :class="{ error: Boolean(configError || config?.error) }" role="status" :title="config?.resolvedPath">{{ configError || config?.error ? message(configError || config?.error || '') : config?.exists ? t('检测到 {count} 个主机', { count: config.hostCount }) : t('未找到 SSH 配置文件') }}</small>
+              </div>
+            </div>
           </div>
         </div>
       </div>

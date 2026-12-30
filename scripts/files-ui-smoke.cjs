@@ -68,7 +68,7 @@ const root = path.resolve(__dirname, '..');
       cursor = backend.messages.length;
     }, 40);
     await page.goto('https://lion-files.test');
-    assert.deepEqual(await page.locator('.tools-grid .tool-entry').evaluateAll(es => es.map(e => e.dataset.testid)), ['tool-codex', 'tool-terminal', 'tool-files', 'tool-tasks']);
+    assert.deepEqual(await page.locator('.tools-grid .tool-entry').evaluateAll(es => es.map(e => e.dataset.testid)), ['tool-terminal', 'tool-files', 'tool-tasks']);
     await page.getByTestId('tool-files').click();
     await page.waitForFunction(() => document.querySelector('[data-testid="files-path"]')?.value === '/home/tester');
     await page.getByTestId('files-path').fill('/data1');

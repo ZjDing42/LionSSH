@@ -20,8 +20,6 @@ test('known native errors and nested app errors switch while arbitrary remote de
   const remote = '远端原文 $1 {0}；中文数据 /home/用户';
   assert.equal(message(remote, 'en'), remote);
   assert.equal(message(`目标不可用：${remote}`, 'en'), `Target unavailable: ${remote}`);
-  assert.equal(message(`Codex CLI 已更新，但 daemon 更新失败：官方 daemon 更新命令失败（退出码 1）：${remote}`, 'en'),
-    `Codex CLI updated, but the daemon update failed: The official daemon update command failed (exit code 1): ${remote}`);
   assert.equal(message('SSH 连接已关闭', 'zh'), 'SSH 连接已关闭');
 });
 
@@ -45,4 +43,20 @@ test('Slurm resource quota families and combined reasons translate without chang
   assert.equal(message('所需节点已停机、排空或已被高优先级分区预留', 'en'), 'Required nodes are down, drained, or reserved by higher-priority partitions');
   assert.equal(message('未知状态', 'en'), 'Unknown state');
   assert.equal(message('排队中', 'en'), 'Pending');
+});
+
+test('SSH and scoped GPU failures retain bilingual diagnostics', () => {
+  for (const [zh,en] of Object.entries({
+    '无法读取 SSH 主机指纹文件':'Cannot read the SSH known hosts file',
+    '已拒绝未知或变更的服务器指纹':'Unknown or changed server fingerprint rejected',
+    '无法读取 SSH 配置文件':'Cannot read the SSH config file',
+    '显卡范围应为个人或全部':'GPU scope must be Mine or All',
+    '不支持包含连接路由指令的 SSH Match 条件':'Unsupported SSH Match condition with routing directives',
+    '不支持包含连接路由或安全指令的 SSH Match 条件':'Unsupported SSH Match condition with routing or security directives',
+    'SSH 配置已更新，请为新服务器重新输入凭据':'SSH config changed. Re-enter credentials for the updated server.',
+    'SSH 会话通道已达服务器上限，请关闭部分终端或稍后重试':'The server\'s SSH session channel limit was reached; close some terminals or retry shortly'
+  })) {
+    assert.equal(message(zh,'en'), en);
+    assert.equal(message(zh,'zh'), zh);
+  }
 });

@@ -1,7 +1,19 @@
 // Translate only app-authored presentation fields. Never pass terminal output,
 // user remarks, server names, paths, or raw command output through this helper.
 const exact = new Map<string, string>(`
+无法读取 SSH 主机指纹文件|Cannot read the SSH known hosts file
+不支持包含连接路由指令的 SSH Match 条件|Unsupported SSH Match condition with routing directives
+不支持包含连接路由或安全指令的 SSH Match 条件|Unsupported SSH Match condition with routing or security directives
+SSH 配置已更新，请为新服务器重新输入凭据|SSH config changed. Re-enter credentials for the updated server.
+SSH 配置路径|SSH config path
 显卡范围|GPU scope
+SSH 配置格式不正确|Invalid SSH configuration
+SSH 配置路径格式不正确|Invalid SSH config path
+无法读取 SSH 配置文件|Cannot read the SSH config file
+不支持此 ProxyCommand，仅支持 ProxyJump 和 ssh -W %h:%p 跳板命令|Unsupported ProxyCommand. Only ProxyJump and ssh -W %h:%p jump commands are supported.
+SSH 配置存在循环或嵌套超过 8 层|SSH config cycle detected or nesting exceeds 8 levels
+已拒绝未知或变更的服务器指纹|Unknown or changed server fingerprint rejected
+SSH 配置文件或别名已移除，已保留连接参数并停止同步|SSH config file or alias removed. Sync stopped and connection settings retained.
 显卡范围应为个人或全部|GPU scope must be Mine or All
 登录节点没有显卡，已自动切换到个人作业显卡|No login node GPUs detected. Switched to your job GPUs.
 Slurm 作业信息格式不正确|Invalid Slurm job information
@@ -16,6 +28,7 @@ SSH 认证失败，请检查用户名和登录凭据|SSH authentication failed; 
 SSH 交互认证次数超过限制|Too many SSH authentication attempts
 SSH 私钥文件格式不正确|Invalid SSH private key format
 SSH 通道建立超时|SSH channel creation timed out
+SSH 会话通道已达服务器上限，请关闭部分终端或稍后重试|The server's SSH session channel limit was reached; close some terminals or retry shortly
 SSH 未连接|SSH is not connected
 连接已关闭|Connection closed
 连接配置不完整|Connection settings are incomplete
@@ -365,114 +378,6 @@ SSH 端口|SSH port
 用户名|Username
 启用状态格式不正确|Invalid enabled state
 确认结果格式不正确|Invalid confirmation result
-Codex 工具尚未就绪，请稍后重试|The Codex tool is not ready; retry shortly
-Codex 操作只接受设备标识|Codex operations accept only a server ID
-Codex 返回了无法识别的版本号|Codex returned an unrecognized version
-Codex 安装失败|Codex installation failed
-Codex 更新失败|Codex update failed
-Codex 检测结果格式不正确|Invalid Codex detection output format
-Codex 检测结果超出限制|Codex detection output exceeded the limit
-Codex 路径不是有效的 UTF-8|The Codex path is not valid UTF-8
-Codex 检测结果包含无效字段|Codex detection output contains invalid fields
-服务器未返回有效的 Codex 检测结果（需要 POSIX shell）|The server returned no valid Codex detection result (a POSIX shell is required)
-发现多个未加入登录 PATH 的 Codex 安装，请先在服务器中选择要使用的 Node/Codex 版本|Multiple Codex installations are outside the login PATH; choose the Node/Codex version on the server first
-Codex 安装检测结果不完整|Incomplete Codex installation detection result
-Codex 安装方式检测结果不正确|Invalid Codex installation method detection result
-Codex 安装目录不是有效的绝对路径|The Codex installation directory is not a valid absolute path
-Codex 可执行文件路径无效|Invalid Codex executable path
-npm 安装目录检测不完整|Incomplete npm installation directory detection
-已发现 Codex，但无法读取其版本，请先在服务器中修复 Codex 运行环境|Codex was found but its version could not be read; repair the Codex environment on the server first
-该服务器系统或处理器暂不支持官方 Codex 原生安装包|The server OS or CPU is not supported by official native Codex packages
-该服务器系统或处理器暂不支持自动安装|Automatic installation is not supported for the server OS or CPU
-当前 SSH 用户没有 Codex 安装目录的写入权限|The SSH user cannot write to the Codex installation directory
-当前 SSH 用户没有 npm 全局安装目录的写入权限；请在服务器中调整权限后重试|The SSH user cannot write to the global npm directory; adjust its permissions on the server and retry
-Codex 版本信息过大|Codex version information is too large
-Codex 版本服务返回了无效数据|The Codex version service returned invalid data
-Codex 版本服务返回了错误的软件包|The Codex version service returned an incorrect package
-Codex 最新版本缺失|The latest Codex version is missing
-Codex 最新稳定版信息不正确|Invalid latest stable Codex version information
-Codex daemon 未返回版本信息|The Codex daemon returned no version information
-Codex daemon 版本信息格式不正确|Invalid Codex daemon version information
-没有确认到运行中的 Codex 自管 daemon|No running Codex-managed daemon was confirmed
-Codex daemon 管理路径缺失|The Codex daemon management path is missing
-Codex daemon 未归属于当前用户的 Codex 管理目录|The Codex daemon does not belong to the current user's Codex management directory
-Codex daemon 运行版本缺失|The running Codex daemon version is missing
-Codex daemon 未返回更新结果|The Codex daemon returned no update result
-Codex daemon 更新结果格式不正确|Invalid Codex daemon update result
-该服务器上的 Codex daemon 暂不支持官方自动更新，请在服务器中手动处理|This server's Codex daemon does not support official automatic updates; update it manually on the server
-Codex daemon 返回了未知的更新状态|The Codex daemon returned an unknown update status
-Codex 运行状态检测结果无效|Invalid Codex runtime detection result
-Codex 服务 PID 无效|Invalid Codex service PID
-Codex 服务启动时间无效|Invalid Codex service start time
-Codex 服务标识无效|Invalid Codex service identity
-Codex 运行状态检测结果格式不正确|Invalid Codex runtime detection output format
-当前 Codex 安装方式不支持自动更新|The current Codex installation method does not support automatic updates
-npm 安装目录已变化，请重新检查|The npm installation directory changed; check again
-Codex 完整安装包传输不完整，请重试|The complete Codex package transfer was incomplete; retry
-无法确认 Codex 安装方式，已避免覆盖|The Codex installation method could not be confirmed; existing files were preserved
-服务进程已变化，请手动重启|The service process changed; restart it manually
-服务启动命令已变化，请手动重启|The service start command changed; restart it manually
-服务未返回有效的新进程|The service returned no valid new process
-服务未使用本次更新的 Codex，请手动检查服务配置|The service is not using the updated Codex; check its configuration manually
-Codex 完整安装包大小超出限制|The complete Codex package exceeds the size limit
-Codex 完整安装包长度发生变化，请重试|The complete Codex package length changed; retry
-SSH 连接已断开，Codex 操作已取消|SSH disconnected; the Codex operation was cancelled
-正在通过本机下载并校验官方 Codex 完整安装包…|Downloading and verifying the complete official Codex package on this computer…
-检测服务器 Codex 失败|Failed to detect Codex on the server
-Codex 操作正在进行，请稍后重试|A Codex operation is in progress; retry shortly
-当前 Codex 已是最新版本，无需更新|Codex is already up to date
-正在按已识别的安装方式更新 Codex…|Updating Codex using the detected installation method…
-正在使用官方安装脚本安装 Codex…|Installing Codex using the official installation script…
-安装结束后无法读取 Codex 版本，请检查服务器环境|Cannot read the Codex version after installation; check the server environment
-安装后的 Codex 版本未达到最新版本，请检查服务器网络或安装目录|The installed Codex version is outdated; check the server network or installation directory
-安装后的 Codex 路径或管理方式发生变化，请在服务器中检查 PATH|The Codex path or management method changed after installation; check PATH on the server
-Codex CLI 已更新；原 daemon 已停止或管理路径已变化，请在服务器中确认后重启|Codex CLI updated; the previous daemon stopped or its management path changed; verify and restart it on the server
-Codex CLI 已更新，但 daemon 的运行版本未达到最新版本，请检查服务器中的 daemon 更新状态|Codex CLI updated but the running daemon is outdated; check the daemon update on the server
-Codex CLI 已更新，但 daemon 更新后未确认恢复运行，请在服务器中检查|Codex CLI updated but the daemon was not confirmed running after updating; check it on the server
-未发现当前用户运行中的 Codex；下次启动将使用新版本|No running Codex was found for the current user; the next launch will use the new version
-Codex 已更新。交互式 Codex 请在原终端退出后重新打开；未确认可安全自动重启的用户服务|Codex updated. Exit and reopen interactive Codex in its terminal; no user service was confirmed safe to restart automatically
-官方 daemon 更新命令失败|The official daemon update command failed
-请检查服务|Check the service
-：当前 SSH 用户的写入权限不足，请检查所选安装目录或 npm 缓存权限|: the SSH user lacks write permission; check the installation directory or npm cache permissions
-：服务器访问官方下载地址失败，请检查服务器外网、DNS或代理配置后重试|: the server could not reach the official download URL; check its internet access, DNS, or proxy and retry
-：下载安装脚本失败，请根据详细错误修复后重试|: downloading or running the installation script failed; resolve the detailed error and retry
-Codex 上传文件大小超过限制|The Codex upload file exceeds the size limit
-Codex 原生更新仅支持正式发布版本|Native Codex updates support stable releases only
-Codex 发布包下载地址不属于所选官方版本|The Codex package URL does not belong to the selected official version
-Codex 官方发布信息过大|Official Codex release information is too large
-Codex 官方发布包大小无效或超过限制|The official Codex package size is invalid or exceeds the limit
-Codex 官方发布版本与请求版本不一致|The official Codex release version does not match the requested version
-Codex 官方校验文件格式无效|Invalid official Codex checksum file format
-Codex 更新包 SHA256 校验失败，已停止安装|Codex package SHA256 verification failed; installation stopped
-Codex 更新包下载不完整，请重试|The Codex package download is incomplete; retry
-Codex 更新包下载数据超过官方声明大小|The Codex download exceeds its official declared size
-Codex 更新包准备任务失败|Preparing the Codex package failed
-Codex 更新包大小与官方发布信息不一致|The Codex package size does not match the official release information
-Codex 更新包校验清单与官方 SHA256 不一致|The Codex package manifest does not match the official SHA256
-下载 Codex 官方更新包超时，请检查本机网络后重试|The official Codex package download timed out; check this computer's network and retry
-不支持该服务器的 Codex 原生安装平台|The server platform is not supported by native Codex packages
-保存 Codex 官方发布信息失败|Failed to save official Codex release information
-保存 Codex 更新包失败|Failed to save the Codex package
-准备 Codex 更新包超时，请检查本机网络后重试|Preparing the Codex package timed out; check this computer's network and retry
-完成 Codex 更新文件打包失败|Failed to finish packaging the Codex update
-官方发布信息包含重复文件|Official release information contains duplicate files
-官方发布信息缺少文件列表|Official release information is missing its file list
-官方发布包的 SHA256 校验信息无效|Invalid official release package SHA256 information
-官方发布包缺少有效的 SHA256 校验信息|The official release package has no valid SHA256 information
-官方发布包重定向次数过多|Too many redirects for the official release package
-官方发布文件名无效|Invalid official release filename
-打包 Codex 更新文件失败|Failed to package the Codex update files
-拒绝非官方 HTTPS 下载地址|Unofficial HTTPS download URL rejected
-无法写入 Codex 更新包，请检查本机磁盘空间|Cannot write the Codex package; check this computer's disk space
-无法创建 Codex 上传文件|Cannot create the Codex upload file
-无法创建 Codex 更新临时文件，请检查本机临时目录空间和权限|Cannot create a temporary Codex update file; check the local temporary directory space and permissions
-无法创建 Codex 更新临时目录|Cannot create the temporary Codex update directory
-无法初始化 Codex 更新包下载|Cannot initialize the Codex package download
-无法解析 Codex 官方发布信息|Cannot parse official Codex release information
-读取 Codex 上传文件大小失败|Failed to read the Codex upload file size
-读取 Codex 官方校验文件失败|Failed to read the official Codex checksum file
-读取 Codex 更新文件大小失败|Failed to read the Codex update file size
-读取 Codex 更新文件失败|Failed to read the Codex update file
 当前没有可安装的新版本|There is no new version to install
 正在准备软件更新|Preparing the application update
 此构建尚未配置自动更新签名公钥|This build has no automatic update signature public key configured
@@ -562,25 +467,6 @@ const templates: [string, string, number[]?][] = [
   ['无法读取配置 {0}：{1}', 'Cannot read configuration {0}: {1}', [1]],
   ['无法保存配置 {0}：{1}', 'Cannot save configuration {0}: {1}', [1]],
   ['{0}；恢复原配置失败：{1}', '{0}; failed to restore the original configuration: {1}', [0]],
-  ['无法初始化版本检查：{0}', 'Cannot initialize version checks: {0}'],
-  ['无法检查 Codex 最新版本：{0}', 'Cannot check the latest Codex version: {0}'],
-  ['Codex 版本服务暂时不可用：{0}', 'The Codex version service is temporarily unavailable: {0}'],
-  ['读取 Codex 版本信息失败：{0}', 'Failed to read Codex version information: {0}'],
-  ['读取已校验的 Codex 完整安装包失败：{0}', 'Failed to read the verified complete Codex package: {0}'],
-  ['完整安装包已校验（{0} MiB），正在通过 SSH 传送并安装…', 'Complete package verified ({0} MiB); transferring and installing over SSH…'],
-  ['正在更新并重启运行中的 Codex daemon {0}…', 'Updating and restarting running Codex daemon {0}…'],
-  ['Codex CLI 已更新，运行中的 daemon 已更新至 {0} 并确认可用', 'Codex CLI updated; the running daemon was updated to {0} and verified'],
-  ['Codex CLI 已更新；daemon 已是 {0} 最新版并保持运行', 'Codex CLI updated; daemon {0} is already current and remains running'],
-  ['Codex CLI 已更新，但 daemon 更新失败：{0}', 'Codex CLI updated, but the daemon update failed: {0}', [0]],
-  ['Codex CLI 已更新；{0}', 'Codex CLI updated; {0}', [0]],
-  ['正在重启已确认的用户服务 {0}…', 'Restarting verified user service {0}…'],
-  ['已更新并重启用户服务 {0}', 'Updated and restarted user service {0}'],
-  ['Codex 已更新，但用户服务重启未验证成功：{0}', 'Codex updated, but the user service restart could not be verified: {0}', [0]],
-  ['Codex 已更新，服务重启失败：{0}', 'Codex updated, but the service restart failed: {0}', [0]],
-  ['Codex 更新成功：{0}', 'Codex updated successfully: {0}'],
-  ['Codex 安装成功：{0}', 'Codex installed successfully: {0}'],
-  ['下载 Codex 官方更新包失败：{0}', 'Failed to download the official Codex package: {0}'],
-  ['官方发布缺少 {0}', 'The official release is missing {0}'],
   ['便携更新包缺少 {0}', 'The portable update package is missing {0}'],
   ['便携更新文件校验失败：{0}', 'Portable update file verification failed: {0}'],
   ['程序文件 {0} 已被修改，请先备份后手动更新', 'Application file {0} was modified; back it up and update manually'],
@@ -661,8 +547,6 @@ export function backendMessage(source: string | null | undefined, language: 'zh'
   if (missing && exact.has(missing[1])) return `${exact.get(missing[1])} is required`;
   const range = /^(.+?)应在 (\d+)–(\d+) 之间$/.exec(source);
   if (range && exact.has(range[1])) return `${exact.get(range[1])} must be between ${range[2]} and ${range[3]}`;
-  const failure = /^(Codex 安装失败|Codex 更新失败|检测服务器 Codex 失败|官方 daemon 更新命令失败|请检查服务)(.*?)（退出码 ([^）]+)）：([\s\S]*)$/.exec(source);
-  if (failure) return `${exact.get(failure[1])}${exact.get(failure[2]) || failure[2]} (exit code ${exact.get(failure[3]) || failure[3]}): ${failure[4]}`;
   for (const { regex, translation, indices, nested } of patterns) {
     const match = regex.exec(source);
     if (match) return translation.replace(/\{(\d+)\}/g, (_, index: string) => {

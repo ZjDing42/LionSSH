@@ -2,6 +2,7 @@
 //!
 //! Renderer input can select an operation, a validated job ID, or a one-use
 //! confirmation token. It can never supply a remote command or shell fragment.
+mod resident;
 use crate::gpu_process::{self, StopTicket};
 use crate::ssh::Executor;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -1944,6 +1945,13 @@ struct Confirmation {
     epoch: u64,
 }
 
+fn running_for_user(jobs: &[Value], user: &str) -> Vec<Value> {
+    jobs.iter()
+        .filter(|j| j["user"] == user && matches!(j["stateCode"].as_str(), Some("R" | "RUNNING")))
+        .cloned()
+        .collect()
+}
+
 fn has_no_node_gpu(node: &Value) -> bool {
     matches!(
         node["availability"].as_str(),
@@ -2558,6 +2566,8 @@ fn job_probes(jobs: &[Value]) -> Result<Vec<JobProbe>, String> {
 }
 
 pub struct Monitor {
+    streams: Mutex<HashMap<String, resident::Session>>,
+    stream_retry_at: Mutex<HashMap<String, u64>>,
     node_gpu: Mutex<Value>,
     running: Mutex<Option<(u64, Vec<Value>)>>,
     profile: Mutex<Value>,
@@ -2599,6 +2609,8 @@ impl Monitor {
         let username = profile["username"].as_str().unwrap_or("");
         let slurm_enabled = std::env::var("LION_SLURM_DISABLED").ok().as_deref() != Some("1");
         Arc::new(Self {
+            streams: Mutex::new(HashMap::new()),
+            stream_retry_at: Mutex::new(HashMap::new()),
             node_gpu: Mutex::new(Value::Null),
             running: Mutex::new(None),
             gpu: Mutex::new(blank_gpu(&options)),
@@ -2692,6 +2704,7 @@ impl Monitor {
     pub async fn stop(&self) {
         self.cancel.cancel();
         self.gpu_epoch.fetch_add(1, Ordering::SeqCst);
+        self.streams.lock().await.clear();
         self.slurm_epoch.fetch_add(1, Ordering::SeqCst);
         self.tokens.lock().await.clear();
     }
@@ -2784,6 +2797,7 @@ impl Monitor {
         }
         self.gpu_epoch.fetch_add(1, Ordering::SeqCst);
         self.gpu_probe.lock().await.cancel();
+        self.streams.lock().await.clear();
         self.initial_remaining.store(0, Ordering::SeqCst);
         let mut cache = self.node_gpu.lock().await;
         let mut state = self.gpu.lock().await;
@@ -2901,6 +2915,23 @@ impl Monitor {
         Ok(())
     }
     async fn running_jobs(&self, user: &str) -> Result<Vec<Value>, String> {
+        // The queue worker already polls all our running jobs. Never add
+        // another controller RPC per GPU tick or keep a failed snapshot alive.
+        if self.executor.supports_streams() {
+            let cache = self.running.lock().await;
+            if let Some((at, jobs)) = cache.as_ref() {
+                if now().saturating_sub(*at) < 90_000 {
+                    return Ok(jobs.clone());
+                }
+            }
+            drop(cache);
+            self.streams.lock().await.clear();
+            let queue = self.slurm.lock().await;
+            return Err(queue["error"]
+                .as_str()
+                .unwrap_or("监测服务尚未就绪，请稍后重试")
+                .to_owned());
+        }
         let snapshot = self.running.lock().await.clone();
         if let Some((time, jobs)) = &snapshot {
             if now().saturating_sub(*time) < 15000 {
@@ -2954,6 +2985,9 @@ impl Monitor {
         deadline: tokio::time::Instant,
     ) -> Result<Value, String> {
         let jobs = self.running_jobs(user).await?;
+        if jobs.is_empty() || jobs.len() > resident::LIMIT {
+            self.streams.lock().await.clear();
+        }
         let mut collected: Vec<(usize, Vec<Value>, Vec<Value>)> = vec![];
         let mut error = None;
         let mut completed = 0;
@@ -2983,6 +3017,24 @@ impl Monitor {
             // No running jobs to probe.
         } else if tokio::time::Instant::now() >= deadline {
             timed_out = true;
+        } else if options["enabled"] == true
+            && self.executor.supports_streams()
+            && batch.len() <= resident::LIMIT
+            && self.use_streams(&batch).await
+        {
+            let interval = options["intervalSec"].as_u64().unwrap_or(5);
+            for (order, sample) in self
+                .stream_samples(batch, user, interval, epoch, deadline)
+                .await?
+            {
+                match sample {
+                    Ok((rows, processes, incomplete)) => {
+                        collected.push((order, rows, processes));
+                        completed += usize::from(!incomplete);
+                    }
+                    Err(message) => error = Some(message),
+                }
+            }
         } else if batch.len() == 1 {
             if epoch != self.gpu_epoch.load(Ordering::SeqCst) {
                 return Err("连接已关闭".into());
@@ -3099,8 +3151,11 @@ impl Monitor {
             processes.extend(p);
         }
         let partial = completed != jobs.len();
-        if error.is_some() {
+        if error.is_some() && !self.executor.supports_streams() {
             self.running.lock().await.take();
+        }
+        if timed_out && error.is_none() {
+            error = Some("远程指令执行超时".into());
         }
         let mut summary = summarize_gpu(
             &rows,
@@ -3142,6 +3197,7 @@ impl Monitor {
             json!({"availability":"available","availabilityCheckedAt":now(),"status":"loading"}),
         );
         if previous["scopeMode"] != "slurm-job" {
+            *self.gpu.lock().await = state.clone();
             self.emit("gpu", &state)
         }
         drop(publication);
@@ -3152,7 +3208,20 @@ impl Monitor {
                 json!({"jobGpuStatus":"error","status":"error","error":e}),
             ),
         }
-        state["lastUpdated"] = json!(now());
+        if state["status"] == "error" {
+            // A failed probe is not an empty sample. Only reuse real data
+            // from the same scope, never the login node's previous cards.
+            if previous["scopeMode"] == "slurm-job"
+                && previous["lastUpdated"].is_u64()
+                && previous["total"].as_u64().is_some_and(|n| n > 0)
+            {
+                for field in ["lastUpdated", "cards", "idleCount", "total"] {
+                    state[field] = previous[field].clone();
+                }
+            }
+        } else {
+            state["lastUpdated"] = json!(now());
+        }
         if options["enabled"] == true {
             state["nextPollAt"] = json!(now() + options["intervalSec"].as_u64().unwrap() * 1000)
         }
@@ -3182,6 +3251,9 @@ impl Monitor {
         {
             let mut state = self.gpu.lock().await;
             state["status"] = json!("loading");
+            if state["scopeMode"] == "slurm-job" {
+                state["nodeProjection"] = json!(false);
+            }
             state["nextPollAt"] = Value::Null;
             self.emit("gpu", &state);
         }
@@ -3466,6 +3538,86 @@ impl Monitor {
             }
         }
     }
+    // Stop a departed allocation as soon as the primary queue response arrives.
+    // Optional GRES metadata can take another complete scheduler timeout.
+    async fn reconcile_streams(
+        &self,
+        result: &Result<Vec<Value>, QueryError>,
+        user: &str,
+        epoch: u64,
+    ) {
+        let profile = self.profile.lock().await;
+        let queue = self.slurm.lock().await;
+        if self.cancel.is_cancelled() || epoch != self.slurm_epoch.load(Ordering::SeqCst) {
+            return;
+        }
+        let own = result
+            .as_ref()
+            .ok()
+            .map(|jobs| running_for_user(jobs, user));
+        let mut cache = self.running.lock().await;
+        let previous = cache.take();
+        let departed: HashSet<String> = previous
+            .iter()
+            .flat_map(|(_, old)| old.iter())
+            .filter(|j| {
+                !own.as_ref().is_some_and(|jobs| {
+                    jobs.iter().any(|v| {
+                        j["id"] == v["id"]
+                            && j["nodeList"] == v["nodeList"]
+                            && j["nodes"] == v["nodes"]
+                    })
+                })
+            })
+            .map(|j| text(j, "id"))
+            .collect();
+        let removed = !departed.is_empty();
+        let recovered = previous.is_none() && own.is_some();
+        let changed = removed
+            || recovered
+            || previous.as_ref().map(|(_, v)| v.len()) != own.as_ref().map(Vec::len);
+        *cache = own.map(|jobs| (now(), jobs));
+        drop(cache);
+        drop(queue);
+        self.stream_retry_at
+            .lock()
+            .await
+            .retain(|id, _| !departed.contains(id));
+        let mut current = self.gpu.lock().await;
+        if current["scopeMode"] != "slurm-job" || current["nodeProjection"] == true {
+            return;
+        }
+        if result.is_err() || removed || recovered {
+            self.gpu_epoch.fetch_add(1, Ordering::SeqCst);
+            self.gpu_probe.lock().await.cancel();
+            self.streams
+                .lock()
+                .await
+                .retain(|id, _| result.is_ok() && !departed.contains(id));
+            if result.is_ok() {
+                // Never carry stale cards across a change of allocation.
+                if let Some(cards) = current["cards"].as_array_mut() {
+                    cards.retain(|c| !recovered && !departed.contains(&text(c, "jobId")));
+                    let idle = cards.iter().filter(|c| c["idle"] == true).count();
+                    let total = cards.len();
+                    current["idleCount"] = json!(idle);
+                    current["total"] = json!(total);
+                    if total == 0 {
+                        current["lastUpdated"] = Value::Null;
+                    }
+                }
+            }
+            if profile["gpu"]["enabled"] == false {
+                current["status"] = json!("paused");
+                current["nextPollAt"] = Value::Null;
+                self.emit("gpu", &current);
+            }
+        }
+        if profile["gpu"]["enabled"] != false && (changed || result.is_err()) {
+            current["nextPollAt"] = json!(now());
+            self.gpu_notify.notify_one();
+        }
+    }
     async fn poll_slurm(&self) {
         let _gate = self.slurm_gate.lock().await;
         if self.connected().is_err() || !self.slurm_enabled {
@@ -3493,6 +3645,10 @@ impl Monitor {
             },
             Err(e) => Err(QueryError::new(e)),
         };
+        let queue_checked_at = now();
+        if self.executor.supports_streams() {
+            self.reconcile_streams(&result, &username, epoch).await;
+        }
         if let Ok(jobs) = &mut result {
             if jobs.iter().any(has_slurm_allocation) {
                 let gpu_command = slurm_queue_command(SQUEUE_GPU_COMMAND, &username, &scope);
@@ -3554,27 +3710,23 @@ impl Monitor {
         );
         self.emit("slurm", &state);
         let available = state["availability"] == "available";
-        let own = state["jobs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|j| {
-                j["user"] == username && matches!(j["stateCode"].as_str(), Some("R" | "RUNNING"))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+        let own = running_for_user(state["jobs"].as_array().unwrap(), &username);
         let ready = state["status"] == "ready";
         drop(state);
-        drop(_gate);
+        let profile = self.profile.lock().await;
         let mut finished = false;
         if ready {
             let mut cache = self.running.lock().await;
             finished = cache.as_ref().is_some_and(|(_, old)| {
                 old.iter().any(|j| !own.iter().any(|v| j["id"] == v["id"]))
             });
-            *cache = if finished { None } else { Some((now(), own)) };
+            // GRES enrichment does not reconfirm that a job is still running.
+            *cache = if finished {
+                None
+            } else {
+                Some((queue_checked_at, own))
+            };
         }
-        let profile = self.profile.lock().await;
         let options = normalize_gpu(&profile["gpu"]);
         let node = self.node_gpu.lock().await;
         let mode = gpu_scope(

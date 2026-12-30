@@ -68,3 +68,14 @@ test('appearance settings and preset names are available in Chinese and English'
   i18n.applyLanguage({ preference: 'zh', resolved: 'zh' });
   for (const source of Object.keys(labels)) assert.equal(i18n.t(source), source);
 });
+
+test('SSH import, Agent, host policy and GPU scope use both languages', () => {
+  const i18n = loadI18n('en-US');
+  const values = { '自动尝试 SSH Agent、证书和本地密钥。': 'Try SSH Agent, certificates and local keys automatically.', 'SSH 配置文件': 'SSH config file', '自动 / Agent': 'Auto / Agent',
+    '主机指纹策略': 'Host key policy', '与本地文件同步': 'Sync with local file',
+    '个人进程': 'My processes', '作业显卡': 'Job GPUs' };
+  for (const [zh,en] of Object.entries(values)) assert.equal(i18n.t(zh),en);
+  assert.equal(i18n.t('作业显卡采样不完整，已检查 {done}/{total} 个作业', { done: 9, total: 10 }), 'Incomplete GPU sample. Checked 9/10 jobs.');
+  i18n.applyLanguage({ preference:'zh', resolved:'zh' });
+  for (const zh of Object.keys(values)) assert.equal(i18n.t(zh),zh);
+});
