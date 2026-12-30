@@ -7,7 +7,7 @@ const path = require('node:path');
 const { generateKeyPairSync, createHash } = require('node:crypto');
 const { Server, utils } = require('ssh2');
 const { summaryFixture } = require('./nvidia-summary.cjs');
-const { queueCommand, gpuQueueCommand } = require('./slurm-output.cjs');
+const { queueCommand, gpuQueueCommand, runningQueueCommand, runningQueue } = require('./slurm-output.cjs');
 const commandFixtures = require('../fixtures/commands.json');
 const allowedStorageCommands = new Set(Object.values(commandFixtures.storage));
 const allowedJobCommands = new Set(Object.values(commandFixtures.jobs).flatMap(Object.values));
@@ -222,6 +222,43 @@ async function localSshServer(options = {}) {
             writeResponse(stream, options.gpuProcessResponse(info.command, stats));
             return;
           }
+          if (info.command.startsWith('# Lion job gpu batch v1\n')) {
+            const nonceMatch = /__LION_JOB_([0-9a-fA-F]+)_START__/.exec(info.command);
+            const hasFixedRunJob = info.command.includes('srun --jobid="$1" --overlap -N"$2" -n"$2" --ntasks-per-node=1 --label /usr/bin/env nvidia-smi');
+            const jobEntries = [...info.command.matchAll(/\( run_job ([1-9]\d*(?:[_+]\d+)?) ([1-9]\d*) >"\$d\/(\d+)\.out"/g)];
+            const validIndices = jobEntries.length > 0 && jobEntries.every((m, idx) => Number(m[3]) === idx && Number(m[2]) <= 4096);
+            if (!nonceMatch || !hasFixedRunJob || !validIndices) {
+              stats.rejectedCommands.push(info.command);
+              return reject();
+            }
+            const nonce = nonceMatch[1];
+            stats.slurmCommands.push(info.command);
+            const stream = acceptExec();
+            stream.on('error', () => {});
+            let combined = '';
+            for (const match of jobEntries) {
+              const jobId = match[1];
+              const count = Number(match[2]);
+              const idx = match[3];
+              const singleCmd = `srun --jobid=${jobId} --overlap -N${count} -n${count} --ntasks-per-node=1 --label /usr/bin/env nvidia-smi`;
+              let result;
+              if (typeof options.jobGpuResponse === 'function') {
+                result = options.jobGpuResponse(singleCmd, stats);
+              } else if (options.jobGpuResponse !== undefined) {
+                result = options.jobGpuResponse;
+              } else {
+                const lines = summaryFixture.trimEnd().split('\n');
+                result = lines.flatMap(line => Array.from({ length: count }, (_, rank) => `${rank}: ${line}`)).join('\n') + '\n';
+              }
+              const normalized = typeof result === 'string' ? { stdout: result, stderr: '', exitCode: 0 } : result;
+              const stdout = normalized.stdout || '';
+              const stderr = normalized.stderr || '';
+              const exitCode = normalized.exitCode ?? 0;
+              combined += `__LION_JOB_${nonce}_START__ ${idx}\n${stdout}\n__LION_JOB_${nonce}_ERR__ ${idx}\n${stderr}\n__LION_JOB_${nonce}_END__ ${idx} ${exitCode}\n`;
+            }
+            writeResponse(stream, { stdout: combined, stderr: '', exitCode: 0 });
+            return;
+          }
           if (info.command.startsWith('# Lion ')) {
             if (!allowedStorageCommands.has(info.command)) {
               stats.rejectedCommands.push(info.command);
@@ -255,6 +292,26 @@ async function localSshServer(options = {}) {
             stream.once('close', () => stats.lifecycle.push({ type: 'job-command-close', command: info.command }));
             const response = typeof jobResponse === 'function' ? jobResponse(info.command, stats) : jobResponse;
             writeResponse(stream, response ?? { stderr: 'slurm fixture: job action unavailable\n', exitCode: 1 });
+            return;
+          }
+          const srunMatch = /^srun --jobid=[1-9]\d*(?:[_+]\d+)? --overlap -N([1-9]\d*) -n([1-9]\d*) --ntasks-per-node=1 --label (?:\/usr\/bin\/env )?nvidia-smi$/.exec(info.command);
+          if (info.command === runningQueueCommand || (srunMatch && srunMatch[1] === srunMatch[2] && Number(srunMatch[1]) <= 4096)) {
+            stats.slurmCommands.push(info.command);
+            const stream = acceptExec();
+            stream.on('error', () => {});
+            let response;
+            if (info.command === runningQueueCommand) {
+              response = options.runningQueue ?? runningQueue;
+            } else if (typeof options.jobGpuResponse === 'function') {
+              response = options.jobGpuResponse(info.command, stats);
+            } else if (options.jobGpuResponse !== undefined) {
+              response = options.jobGpuResponse;
+            } else {
+              const count = Number(srunMatch[1]);
+              const lines = summaryFixture.trimEnd().split('\n');
+              response = lines.flatMap(line => Array.from({ length: count }, (_, rank) => `${rank}: ${line}`)).join('\n') + '\n';
+            }
+            writeResponse(stream, response);
             return;
           }
           if (/^squeue(?:\s|$)/.test(info.command)) {

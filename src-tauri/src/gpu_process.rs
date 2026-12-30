@@ -83,7 +83,7 @@ pub fn parse(output: &str, requested: &[u32]) -> Result<HashMap<u32, Value>, Str
         }
         result.insert(
             pid,
-            json!({"uid":owner,"username":fields[3],"elapsedSeconds":elapsed,
+            json!({"isOwn":owner==uid,"uid":owner,"username":fields[3],"elapsedSeconds":elapsed,
             "startTicks":started.to_string(),"canStop":owner==uid && started>0}),
         );
     }

@@ -164,11 +164,12 @@ onUnmounted(() => {
         <p v-else-if="notice" class="gpu-process-message" role="status">{{ t(notice) }}</p>
         <div class="gpu-process-table-wrap" tabindex="0" :aria-label="t('GPU 进程列表')">
           <table class="gpu-process-table"><thead><tr><th>PID</th><th>{{ t('进程名') }}</th><th>{{ t('用户') }}</th><th>{{ t('运行时长') }}</th><th>{{ t('显存占用') }}</th><th>{{ t('类型') }}</th><th>{{ t('操作') }}</th></tr></thead>
-            <tbody><tr v-for="process in processes" :key="`${process.pid}:${process.startTicks || ''}`"><td>{{ process.pid }}</td><td class="gpu-process-name" :title="process.name">{{ process.name }}</td><td :title="process.username">{{ process.username || t('未知') }}</td><td>{{ processElapsed(process.elapsedSeconds) }}</td><td>{{ process.memoryUsedMiB == null ? '—' : `${process.memoryUsedMiB.toLocaleString()} MiB` }}</td><td>{{ process.type || 'C' }}</td><td><button v-if="process.canStop" class="icon-button gpu-stop-button" :title="t('结束进程')" :aria-label="t('结束进程 {pid}', { pid: process.pid })" :disabled="!connected || preparing !== null || stopping || Boolean(state.gpu.error)" @click="prepare(process)"><Icon :name="preparing === process.pid ? 'refresh' : 'trash'" :class="{ spinning: preparing === process.pid }" :size="16" /></button></td></tr>
+            <tbody><tr v-for="process in processes" :key="`${process.pid}:${process.startTicks || ''}`"><td>{{ process.pid }}</td><td class="gpu-process-name" :title="process.name">{{ process.name }}</td><td :title="process.username">{{ process.username || t('未知') }}</td><td>{{ processElapsed(process.elapsedSeconds) }}</td><td>{{ process.memoryUsedMiB == null ? '—' : `${process.memoryUsedMiB.toLocaleString()} MiB` }}</td><td>{{ process.type || 'C' }}</td><td><button v-if="card.source !== 'slurm-job' && process.canStop" class="icon-button gpu-stop-button" :title="t('结束进程')" :aria-label="t('结束进程 {pid}', { pid: process.pid })" :disabled="!connected || preparing !== null || stopping || Boolean(state.gpu.error)" @click="prepare(process)"><Icon :name="preparing === process.pid ? 'refresh' : 'trash'" :class="{ spinning: preparing === process.pid }" :size="16" /></button></td></tr>
               <tr v-if="!processes.length"><td colspan="7" class="gpu-process-empty">{{ sampling ? t('正在读取进程…') : t('当前 GPU 没有进程') }}</td></tr>
             </tbody>
           </table>
         </div>
+        <p v-if="card.source === 'slurm-job'" class="gpu-process-message">{{ t('请通过取消 Slurm 作业来结束作业进程。') }}</p>
         <footer class="gpu-process-footer"><span>{{ t('{count} 个进程', { count: processes.length }) }}</span><span>{{ profile.gpu.enabled ? t('跟随 GPU 检测，每 {seconds} 秒刷新', { seconds: profile.gpu.intervalSec }) : t('自动检测已暂停，可手动刷新') }}</span></footer>
         </div>
       </section>

@@ -30,6 +30,12 @@ export function applyLanguage(state: LanguageState) {
 }
 
 const translations: Record<string, string> = {
+  '个人进程': 'My processes',
+  '无法读取进程归属，个人显卡结果未确认': 'Process ownership unavailable. Personal GPU results are unverified.',
+  '作业显卡采样不完整，已检查 {done}/{total} 个作业': 'Incomplete GPU sample. Checked {done}/{total} jobs.',
+  '作业显卡': 'Job GPUs',
+  '显卡查看范围': 'GPU scope',
+  '请通过取消 Slurm 作业来结束作业进程。': 'Cancel the Slurm job to stop its processes.',
   '查看其他 GPU 用户': 'View other GPU users',
   '其他用户': 'Other users',
   '查看 GPU {index} 进程': 'View GPU {index} processes',

@@ -29,6 +29,7 @@ type Reply = Result<Value, String>;
 pub const PUBLIC_METHODS: &[&str] = &[
     "files",
     "initial",
+    "set-gpu-scope",
     "set-theme",
     "set-skin",
     "commit-background-image",
@@ -1486,10 +1487,34 @@ impl Service {
                 self.secrets.lock().unwrap().remove(&id);
                 self.states.lock().unwrap().remove(&id);
             }
-            "update-gpu" | "set-tunnel" => {
+            "update-gpu" | "set-gpu-scope" | "set-tunnel" => {
                 let mut updated = self.profile(&id).await?;
-                if method == "update-gpu" {
-                    updated["gpu"] = model::gpu_settings(argument(&args, 1, "显卡设置")?)?;
+                let mut requested_scope: Option<String> = None;
+                if method != "set-tunnel" {
+                    if method == "set-gpu-scope" {
+                        let scope = string_argument(&args, 1, "显卡范围")?;
+                        if !matches!(scope, "mine" | "all") {
+                            return Err("显卡范围应为个人或全部".into());
+                        }
+                        requested_scope = Some(scope.to_owned());
+                        let live_monitor = self
+                            .devices
+                            .lock()
+                            .unwrap()
+                            .get(&id)
+                            .and_then(|d| d.monitor.lock().unwrap().clone());
+                        let slurm_no_node_gpu = match live_monitor {
+                            Some(monitor) => monitor.slurm_without_node_gpu().await,
+                            None => false,
+                        };
+                        updated["gpu"]["scope"] = if scope == "all" && slurm_no_node_gpu {
+                            json!("auto")
+                        } else {
+                            json!(scope)
+                        };
+                    } else {
+                        updated["gpu"] = model::gpu_settings(argument(&args, 1, "显卡设置")?)?;
+                    }
                 } else {
                     let tunnel_id = string_argument(&args, 1, "隧道标识")?;
                     let enabled = argument(&args, 2, "启用状态")?
@@ -1513,10 +1538,16 @@ impl Service {
                 let device = self.devices.lock().unwrap().get(&id).cloned();
                 if let Some(device) = device {
                     *device.profile.lock().unwrap() = updated.clone();
-                    if method == "update-gpu" {
+                    if method != "set-tunnel" {
                         let monitor = device.monitor.lock().unwrap().clone();
                         if let Some(monitor) = monitor {
-                            monitor.update_gpu(updated["gpu"].clone()).await?;
+                            if let Some(scope) = requested_scope.as_deref() {
+                                monitor
+                                    .set_gpu_scope(scope, updated["gpu"].clone())
+                                    .await?;
+                            } else {
+                                monitor.update_gpu(updated["gpu"].clone()).await?;
+                            }
                         }
                     } else {
                         let connection = device.connection.lock().unwrap().clone();
@@ -1532,7 +1563,7 @@ impl Service {
                 } else {
                     self.update_disconnected_profile(&updated, false);
                 }
-                return Ok(if method == "update-gpu" {
+                return Ok(if method != "set-tunnel" {
                     result
                 } else {
                     Value::Null
@@ -1567,6 +1598,10 @@ impl Service {
             if let Some(previous) = self.states.lock().unwrap().get(id).cloned() {
                 for key in ["events", "gpu", "slurm", "storage", "codex"] {
                     state[key] = previous[key].clone();
+                }
+                if state["gpu"]["scope"] != crate::monitor::normalize_gpu(&profile["gpu"])["scope"]
+                {
+                    state["gpu"] = crate::monitor::blank_gpu(&profile["gpu"]);
                 }
                 state["gpu"]["intervalSec"] = profile["gpu"]["intervalSec"].clone();
             }

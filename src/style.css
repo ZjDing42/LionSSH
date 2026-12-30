@@ -1270,8 +1270,21 @@ html.reordering-servers * {
 }
 .poll-clock small { display: block; font-size: 11px; color: var(--text-subtle); margin-top: 3px; white-space: nowrap; }
 
+.gpu-scope-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--blue);
+  background: var(--accent-soft);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+}
+.gpu-scope-toggle:hover:not(:disabled) { background: var(--blue); color: white; }
 .gpu-bottom {
-  border-top: 1px solid var(--line);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1296,6 +1309,9 @@ html.reordering-servers * {
   gap: 8px;
   overflow-wrap: anywhere;
 }
+.gpu-card > .section-heading + .gpu-warning {
+  margin-top: 14px;
+}
 .gpu-rules {
   background: var(--surface-soft);
   display: flex;
@@ -1303,7 +1319,6 @@ html.reordering-servers * {
   gap: 16px;
   flex-wrap: wrap;
   padding: 15px 22px;
-  border-top: 1px solid var(--line);
 }
 .gpu-rules label { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--text-secondary); }
 .gpu-rules label > span { font-size: 12px; color: var(--text-subtle); }
@@ -1322,7 +1337,7 @@ html.reordering-servers * {
 .gpu-rules .button { margin-left: auto; }
 
 /* GPU Detail Grid — Clean Verge Cards + Plump 6px Blue / Warm Orange Meters */
-.gpu-detail-grid { padding: 16px 22px 20px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 11px; border-top: 1px solid var(--line); }
+.gpu-detail-grid { padding: 16px 22px 20px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 11px; }
 .gpu-detail {
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
@@ -2335,3 +2350,6 @@ html.reordering-servers * {
   .terminal-surface .xterm-cursor { animation: none !important; }
   .server-drop-slot, .server-item.is-reordering-sibling, .server-item.is-dragging, .server-item.is-settling { transition: none !important; }
 }
+
+.gpu-detail-heading .job-gpu { max-width: 52%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; position: relative; z-index: 2; }
+.gpu-card .monitor-controls, .gpu-card .section-heading { flex-wrap: wrap; }

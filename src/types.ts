@@ -1,4 +1,6 @@
+export type GpuScope = 'mine' | 'all';
 export interface GpuSettings {
+  scope?: 'auto' | GpuScope;
   enabled: boolean;
   intervalSec: number;
   idleUtil: number;
@@ -45,6 +47,7 @@ export interface GpuProcess {
   uid?: number;
   elapsedSeconds?: number;
   startTicks?: string;
+  isOwn?: boolean;
   canStop?: boolean;
 }
 export interface GpuProcessStopPreview {
@@ -55,6 +58,10 @@ export interface GpuProcessStopPreview {
   expiresAt: number;
 }
 export interface GpuCard {
+  source?: 'slurm-job';
+  jobId?: string;
+  jobName?: string;
+  nodeName?: string;
   index: number;
   uuid: string;
   name: string;
@@ -352,6 +359,16 @@ export interface ServerState {
   status: string;
   error?: string;
   gpu: {
+    scope?: GpuSettings['scope'];
+    effectiveScope?: GpuScope;
+    scopeMode?: 'node' | 'slurm-job' | 'user-process';
+    autoSwitchedToMine?: boolean;
+    jobGpuStatus?: 'ready' | 'no-running-jobs' | 'no-job-gpus' | 'error' | null;
+    jobCount?: number;
+    probedJobCount?: number;
+    totalJobCount?: number;
+    partial?: boolean;
+    ownershipUnknown?: boolean;
     status: string;
     availability?: 'unknown' | 'available' | 'absent' | 'unavailable';
     availabilityReason?: string | null;
@@ -421,6 +438,7 @@ export interface UpdateState {
 }
 
 export interface LionApi {
+  setGpuScope(id: string, scope: GpuScope): Promise<Profile>;
   fileRequest?<T = unknown>(action: string, args: Record<string, unknown>): Promise<T>;
   fileDialog?(kind: 'upload-files' | 'upload-folder' | 'download'): Promise<string[] | null>;
   onFiles?(callback: (event: import('./file-types').FileTransfer | { removed: string } | { deleteProgress: import('./file-types').FileDeleteProgress }) => void): () => void;

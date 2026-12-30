@@ -30,6 +30,12 @@ async function fixture(page) {
     let onLanguage = () => {};
     window.__gpuUi = { state, send() { onState(clone(state)); } };
     window.lion = {
+      setGpuScope: async (id, scope) => {
+        if (id !== profile.id) throw Error('Unexpected GPU target');
+        state.gpu.effectiveScope = scope;
+        window.__gpuUi.send();
+        return clone(profile);
+      },
       getInitial: async () => ({ profiles: [clone(profile)], states: [clone(state)], version: '1.9.2', theme: { preference: 'light', resolved: 'light' }, language: { preference: 'zh', resolved: 'zh' } }),
       setTheme: async preference => ({ preference, resolved: preference }),
       setLanguage: async preference => { const next = { preference, resolved: preference }; onLanguage(next); return next; },
@@ -99,8 +105,41 @@ async function main() {
     await fixture(page);
     await page.goto(pathToFileURL(path.join(root, 'dist/index.html')).href);
     await page.getByTestId('gpu-card').waitFor();
+    const toggle = page.getByTestId('gpu-scope-toggle');
+    assert.equal((await toggle.innerText()).trim(), '全部');
+    await toggle.locator('svg').click();
+    assert.equal((await toggle.innerText()).trim(), '个人');
+    await toggle.click();
+    assert.equal((await toggle.innerText()).trim(), '全部');
+    const original = await page.evaluate(() => window.__gpuUi.state.gpu);
+    for (const [mode, jobGpuStatus] of [['user-process', null], ['node', null], ['slurm-job', 'no-running-jobs'], ['slurm-job', 'no-job-gpus']]) {
+      await page.evaluate(({mode, jobGpuStatus}) => {
+        const { state, send } = window.__gpuUi;
+        state.slurm = { jobs: [], status: 'ready', availability: mode === 'user-process' ? 'absent' : 'available' };
+        Object.assign(state.gpu, {scopeMode: mode, jobGpuStatus, effectiveScope: mode === 'node' ? 'all' : 'mine', cards: [], total: 0, idleCount: 0});
+        send();
+      }, {mode, jobGpuStatus});
+      assert.match(await page.locator('.gpu-number').innerText(), /0\s*\/\s*0/);
+      assert.equal(await page.locator('.gpu-warning').count(), 0);
+      assert.equal(await page.getByTestId('gpu-progress-ring').count(), 1);
+    }
+    await page.evaluate(() => {
+      const { state, send } = window.__gpuUi;
+      Object.assign(state.gpu, {scopeMode:'node', effectiveScope:'all', availability:'unavailable', status:'loading', error:'bash: nvidia-smi: command not found'});
+      send();
+    });
+    assert.equal(await page.locator('.gpu-warning').count(), 0);
+    await page.evaluate(original => {
+      const { state, send } = window.__gpuUi;
+      delete state.slurm;
+      state.gpu = original;
+      send();
+    }, original);
     await page.getByRole('button', { name: '查看显卡详情', exact: true }).click();
     await page.getByTestId('gpu-utilization-meter').first().waitFor();
+    for (const selector of ['.gpu-bottom', '.gpu-detail-grid']) {
+      assert.equal(await page.locator(selector).evaluate(e => getComputedStyle(e).borderTopWidth), '0px');
+    }
     assert.equal(await page.locator('.gpu-detail > strong').first().textContent(), 'NVIDIA RTX PRO 5000 Blackwell');
     for (const language of ['zh', 'en']) {
       for (const [skin, theme] of ['classic', 'slate'].flatMap(skin => ['light', 'dark'].map(theme => [skin, theme]))) {

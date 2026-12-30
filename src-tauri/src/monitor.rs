@@ -7,9 +7,9 @@ use crate::ssh::Executor;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     Arc,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -31,7 +31,28 @@ const MAX_OUTPUT: usize = 4_194_304;
 const JOB_LOG_LIMIT: usize = 1_048_576;
 const SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const TOKEN_LIFETIME: u64 = 60_000;
+const SLURM_INTERVAL_SEC: u64 = 30;
+const JOB_PROBE_DEADLINE_SEC: u64 = 45;
+const JOB_BATCH_CONCURRENCY: usize = 6;
+const JOB_BATCH_PER_JOB_TIMEOUT_SEC: u64 = 15;
 type Events = Arc<dyn Fn(&str, Value) + Send + Sync>;
+
+fn slurm_query_timeout(interval_sec: u64) -> Duration {
+    Duration::from_secs(interval_sec.saturating_sub(5).max(5))
+}
+
+fn command_timeout(command: &str, storage: bool) -> Duration {
+    if storage {
+        Duration::from_secs(120)
+    } else if command.starts_with("squeue ")
+        || command == "squeue"
+        || command.starts_with("srun ")
+    {
+        slurm_query_timeout(SLURM_INTERVAL_SEC)
+    } else {
+        Duration::from_secs(8)
+    }
+}
 
 fn now() -> u64 {
     SystemTime::now()
@@ -82,7 +103,7 @@ pub fn normalize_gpu(options: &Value) -> Value {
             .unwrap_or(default)
             .clamp(min, max)
     };
-    json!({"enabled": options["enabled"] != false, "intervalSec": number("intervalSec",5.,2.,300.).round() as u64,
+    json!({"scope":match options["scope"].as_str(){Some(v @ ("all"|"mine"))=>v,_=>"auto"},"enabled": options["enabled"] != false, "intervalSec": number("intervalSec",5.,2.,300.).round() as u64,
         "idleUtil":number("idleUtil",5.,0.,100.), "idleMemoryMiB":number("idleMemoryMiB",512.,0.,1_000_000.),
         "stableSamples":number("stableSamples",2.,1.,10.).round() as u64})
 }
@@ -1875,12 +1896,14 @@ fn parse_tmp_cleanup(output: &str) -> Result<Value, String> {
 }
 
 pub fn blank_gpu(options: &Value) -> Value {
-    json!({"status":"unknown","availability":"unknown","availabilityReason":null,"availabilityCheckedAt":null,
+    let normalized = normalize_gpu(options);
+    let mine = normalized["scope"] == "mine";
+    json!({"scope":normalized["scope"],"effectiveScope":if mine{"mine"}else{"all"},"scopeMode":if mine{"user-process"}else{"node"},"autoSwitchedToMine":false,"jobCount":0,"probedJobCount":0,"totalJobCount":0,"partial":false,"ownershipUnknown":false,"jobGpuStatus":null,"status":"unknown","availability":"unknown","availabilityReason":null,"availabilityCheckedAt":null,
       "cards":[],"idleCount":0,"total":0,"lastUpdated":null,"nextPollAt":null,"intervalSec":normalize_gpu(options)["intervalSec"],"initialConfirming":false})
 }
 pub fn blank_slurm(scope: &str) -> Value {
     json!({"availability":"unknown","status":"unknown","scope":if scope=="all" {"all"} else {"mine"},"jobs":[],
-        "lastUpdated":null,"nextPollAt":null,"intervalSec":30,"error":null,"availabilityReason":null})
+        "lastUpdated":null,"nextPollAt":null,"intervalSec":SLURM_INTERVAL_SEC,"error":null,"availabilityReason":null})
 }
 pub fn blank_storage(username: &str) -> Value {
     json!({"status":"unknown","homePath":home_path(username).unwrap_or_default(),"homeBytes":null,"tmpBytes":null,"totalBytes":null,
@@ -1891,6 +1914,8 @@ pub fn blank_storage(username: &str) -> Value {
 struct QueryError {
     message: String,
     output: String,
+    stdout: String,
+    stderr: String,
     exit: Option<u32>,
     gpu_rows: Option<Vec<Value>>,
     detected: bool,
@@ -1900,6 +1925,8 @@ impl QueryError {
         let message = message.into();
         Self {
             output: message.clone(),
+            stdout: String::new(),
+            stderr: String::new(),
             message,
             exit: None,
             gpu_rows: None,
@@ -1917,7 +1944,622 @@ struct Confirmation {
     epoch: u64,
 }
 
+fn has_no_node_gpu(node: &Value) -> bool {
+    matches!(
+        node["availability"].as_str(),
+        Some("absent" | "unavailable")
+    ) || (node["status"] == "ready" && node["total"] == 0)
+}
+fn gpu_scope(options: &Value, slurm: bool, node: &Value, session_all: bool) -> &'static str {
+    if slurm && has_no_node_gpu(node) && !session_all {
+        return "slurm-job";
+    }
+    if options["scope"] == "mine" {
+        if slurm {
+            "slurm-job"
+        } else {
+            "user-process"
+        }
+    } else {
+        "node"
+    }
+}
+fn scope_state(state: &mut Value, options: &Value, mode: &str, user: &str) {
+    merge(
+        state,
+        json!({"scope":options["scope"],"effectiveScope":if mode=="node"{"all"}else{"mine"},"scopeMode":mode,"autoSwitchedToMine":mode=="slurm-job"&&options["scope"]!="mine","jobGpuStatus":null,"jobCount":0,"probedJobCount":0,"totalJobCount":0,"partial":false,"ownershipUnknown":false}),
+    );
+    if mode == "user-process" {
+        if state["processError"].is_string() {
+            merge(
+                state,
+                json!({"ownershipUnknown":true,"partial":true,"cards":[],"total":0,"idleCount":0}),
+            );
+            return;
+        }
+        if let Some(cards) = state["cards"].as_array_mut() {
+            let is_owned = |c: &Value| {
+                c["processes"].as_array().is_some_and(|ps| {
+                    ps.iter().any(|p| {
+                        p["isOwn"] == true
+                            || (p["isOwn"].is_null() && !user.is_empty() && p["username"] == user)
+                    })
+                })
+            };
+            let has_unresolved = cards.iter().any(|c| {
+                !is_owned(c)
+                    && (c["processesKnown"] == false
+                        || c["processes"].as_array().is_some_and(|ps| {
+                            ps.iter().any(|p| {
+                                p["isOwn"].is_null()
+                                    && p["username"].as_str().is_none_or(str::is_empty)
+                            })
+                        }))
+            });
+            cards.retain(is_owned);
+            let total = cards.len();
+            let idle = cards.iter().filter(|c| c["idle"] == true).count();
+            state["total"] = json!(total);
+            state["idleCount"] = json!(idle);
+            if has_unresolved {
+                state["ownershipUnknown"] = json!(true);
+                state["partial"] = json!(true);
+            }
+        }
+    }
+}
+// The queue combines GPU indices across nodes. Only a single-node allocation
+// on this exact host can be joined to a node sample without another SSH call.
+fn cached_job_view(state: &mut Value, jobs: &[Value], host: &str) {
+    let mut cards = Vec::new();
+    for card in state["cards"].as_array().into_iter().flatten() {
+        let Some(job) = jobs.iter().find(|job| {
+            !host.is_empty()
+                && job["nodes"] == 1
+                && job["nodeList"] == host
+                && job["gpuIndices"]
+                    .as_array()
+                    .is_some_and(|ids| ids.contains(&card["index"]))
+        }) else {
+            continue;
+        };
+        let mut card = card.clone();
+        merge(
+            &mut card,
+            json!({"source":"slurm-job","jobId":job["id"],
+            "jobName":job["name"],"nodeName":host}),
+        );
+        for field in ["processes", "computeProcesses"] {
+            if let Some(processes) = card[field].as_array_mut() {
+                for process in processes {
+                    process["canStop"] = json!(false);
+                }
+            }
+        }
+        cards.push(card);
+    }
+    let idle = cards.iter().filter(|card| card["idle"] == true).count();
+    merge(
+        state,
+        json!({"jobCount":jobs.len(),"totalJobCount":jobs.len(),
+        "idleCount":idle,"total":cards.len(),"cards":cards}),
+    );
+}
+
+// Expand a bounded, simple Slurm hostlist. Unknown syntax falls back to Slurm's own selection.
+fn job_nodes(list: &str, count: u64) -> Option<Vec<String>> {
+    let mut nodes = vec![];
+    let mut rest = list;
+    let valid = re(r"^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$");
+    while !rest.is_empty() {
+        let i = rest.find([',', '[']).unwrap_or(rest.len());
+        let prefix = &rest[..i];
+        if !valid.is_match(prefix) {
+            return None;
+        }
+        rest = &rest[i..];
+        if let Some(tail) = rest.strip_prefix('[') {
+            let (ranges, after) = tail.split_once(']')?;
+            rest = after;
+            for part in ranges.split(',') {
+                let (a, b) = part.split_once('-').unwrap_or((part, part));
+                if a.len() > 9 || b.len() > 9 {
+                    return None;
+                }
+                let width = a.len();
+                let start = a.parse::<u32>().ok()?;
+                let end = b.parse::<u32>().ok()?;
+                if start > end || end - start >= 128 {
+                    return None;
+                }
+                for n in start..=end {
+                    nodes.push(format!("{prefix}{n:0width$}"));
+                    if nodes.len() > 128 {
+                        return None;
+                    }
+                }
+            }
+        } else {
+            nodes.push(prefix.into())
+        }
+        if nodes.len() > 128 {
+            return None;
+        }
+        if !rest.is_empty() {
+            rest = rest.strip_prefix(',')?
+        }
+    }
+    (nodes.len() as u64 == count).then_some(nodes)
+}
+#[derive(Clone)]
+struct JobProbe {
+    id: String,
+    name: String,
+    node_count: usize,
+    node_list: String,
+    nodes: Option<Vec<String>>,
+    invalid_node_count: bool,
+    command: String,
+}
+async fn exec_with(
+    executor: &Arc<dyn Executor>,
+    cancel: &CancellationToken,
+    command: &str,
+    storage: bool,
+) -> Result<String, QueryError> {
+    if cancel.is_cancelled() {
+        return Err(QueryError::new("SSH 未连接或连接已变化，请重新确认"));
+    }
+    let timeout = command_timeout(command, storage);
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(QueryError::new("SSH 连接已断开")),
+        result = executor.exec(command, timeout, if storage { 4096 } else { MAX_OUTPUT }) => result,
+    };
+    match result {
+        Ok(output) if output.exit_code == Some(0) => Ok(output.stdout),
+        Ok(output) => {
+            let message = if output.stderr.trim().is_empty() {
+                format!(
+                    "查询失败（退出码 {}）",
+                    output
+                        .exit_code
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "未知".into())
+                )
+            } else {
+                limited(output.stderr.trim())
+            };
+            Err(QueryError {
+                output: format!("{}\n{}\n{}", output.stdout, output.stderr, message),
+                stdout: output.stdout,
+                stderr: output.stderr,
+                message,
+                exit: output.exit_code,
+                gpu_rows: None,
+                detected: false,
+            })
+        }
+        Err(error) => Err(QueryError::new(error)),
+    }
+}
+fn is_cpu_only_output(output: &str) -> bool {
+    re(r#"(?i)no devices were found|nvidia-smi: (?:command )?not found|execve\(\): nvidia-smi: no such file|(?:^|[\s/])env:\s*['"‘]?nvidia-smi['"’]?:\s*no such file or directory"#)
+        .is_match(output)
+}
+fn demux_labeled_lines(input: &str) -> BTreeMap<usize, Vec<String>> {
+    let label = re(r"^\s*(\d+):(?: (.*)|)$");
+    let mut grouped: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for line in input.lines() {
+        if let Some(c) = label.captures(line) {
+            if let Ok(rank) = c[1].parse::<usize>() {
+                if rank < 4096 {
+                    let body = c.get(2).map(|m| m.as_str()).unwrap_or("");
+                    grouped.entry(rank).or_default().push(body.to_owned());
+                }
+            }
+        }
+    }
+    grouped
+}
+fn rank_node_name(probe: &JobProbe, rank: usize) -> Option<String> {
+    if let Some(nodes) = &probe.nodes {
+        if nodes.len() == probe.node_count {
+            if let Some(name) = nodes.get(rank) {
+                return Some(name.clone());
+            }
+        }
+    }
+    if probe.node_count > 1 {
+        Some(format!("node-{rank}"))
+    } else if !probe.node_list.is_empty() {
+        Some(probe.node_list.clone())
+    } else {
+        None
+    }
+}
+fn rank_rows(
+    probe: &JobProbe,
+    rank: usize,
+    user: &str,
+    output: &str,
+) -> Result<(Vec<Value>, Vec<Value>), String> {
+    let (mut rows, mut processes, _) = parse_summary(output)?;
+    let node_name = rank_node_name(probe, rank);
+    for row in &mut rows {
+        let uuid = if probe.node_count > 1 {
+            format!("job-{}-r{rank}-GPU-{}", probe.id, row["index"])
+        } else if let Some(node) = &node_name {
+            format!("job-{}-{node}-GPU-{}", probe.id, row["index"])
+        } else {
+            format!("job-{}-GPU-{}", probe.id, row["index"])
+        };
+        for p in processes.iter_mut().filter(|p| p["uuid"] == row["uuid"]) {
+            merge(
+                p,
+                json!({"uuid":uuid,"username":user,"canStop":false,"isOwn":true}),
+            )
+        }
+        merge(
+            row,
+            json!({"uuid":uuid,"source":"slurm-job","jobId":probe.id,"jobName":probe.name,"nodeName":node_name}),
+        );
+    }
+    Ok((rows, processes))
+}
+fn job_rows(
+    probe: &JobProbe,
+    user: &str,
+    stdout: &str,
+    stderr: &str,
+    exit_ok: bool,
+) -> Result<(Vec<Value>, Vec<Value>, bool), String> {
+    let stdout_ranks = demux_labeled_lines(stdout);
+    let stderr_ranks = demux_labeled_lines(stderr);
+    if stdout_ranks.is_empty() && stderr_ranks.is_empty() {
+        if is_cpu_only_output(stdout) || is_cpu_only_output(stderr) {
+            let incomplete = probe.invalid_node_count || probe.node_count > 1;
+            return Ok((Vec::new(), Vec::new(), incomplete));
+        }
+        if !exit_ok {
+            return Err(if stderr.trim().is_empty() {
+                "无法识别 nvidia-smi 状态表".into()
+            } else {
+                limited(stderr.trim())
+            });
+        }
+        let (rows, processes) = rank_rows(probe, 0, user, stdout)?;
+        let incomplete = probe.invalid_node_count || probe.node_count > 1;
+        return Ok((rows, processes, incomplete));
+    }
+
+    let all_ranks: BTreeSet<usize> = stdout_ranks
+        .keys()
+        .chain(stderr_ranks.keys())
+        .copied()
+        .collect();
+    let mut rows = Vec::new();
+    let mut processes = Vec::new();
+    let mut ok_ranks = HashSet::new();
+    let mut rank_failed = false;
+    let mut first_error = None;
+
+    for rank in all_ranks {
+        let out_text = stdout_ranks
+            .get(&rank)
+            .map(|lines| lines.join("\n"))
+            .unwrap_or_default();
+        let err_text = stderr_ranks
+            .get(&rank)
+            .map(|lines| lines.join("\n"))
+            .unwrap_or_default();
+        if !out_text.trim().is_empty() {
+            if is_cpu_only_output(&out_text) || is_cpu_only_output(&err_text) {
+                ok_ranks.insert(rank);
+            } else {
+                match rank_rows(probe, rank, user, &out_text) {
+                    Ok((rank_rows, rank_procs)) => {
+                        rows.extend(rank_rows);
+                        processes.extend(rank_procs);
+                        ok_ranks.insert(rank);
+                    }
+                    Err(e) => {
+                        rank_failed = true;
+                        if first_error.is_none() {
+                            first_error = Some(e);
+                        }
+                    }
+                }
+            }
+        } else if is_cpu_only_output(&err_text) {
+            ok_ranks.insert(rank);
+        } else {
+            rank_failed = true;
+            if first_error.is_none() && !err_text.trim().is_empty() {
+                first_error = Some(limited(err_text.trim()));
+            }
+        }
+    }
+
+    if ok_ranks.is_empty() {
+        return Err(first_error.unwrap_or_else(|| "无法识别 nvidia-smi 状态表".into()));
+    }
+    let valid_ok = ok_ranks.iter().filter(|r| **r < probe.node_count).count();
+    let incomplete = probe.invalid_node_count || rank_failed || valid_ok < probe.node_count;
+    Ok((rows, processes, incomplete))
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BatchJobOutput {
+    stdout: String,
+    stderr: String,
+    exit_code: Option<u32>,
+}
+
+fn build_job_batch_command(
+    probes: &[JobProbe],
+    nonce: &str,
+    per_job_timeout_sec: u64,
+) -> Result<String, String> {
+    if probes.is_empty() {
+        return Err("Slurm 作业信息格式不正确".into());
+    }
+    if nonce.is_empty() || nonce.len() > 64 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Slurm 作业信息格式不正确".into());
+    }
+    for probe in probes {
+        if validate_job_id(&probe.id)?.kind == "array-group" {
+            return Err("作业 ID 格式不正确".into());
+        }
+        if !(1..=4096).contains(&probe.node_count) {
+            return Err("Slurm 作业信息格式不正确".into());
+        }
+    }
+    let timeout_sec = per_job_timeout_sec.clamp(1, 300);
+    let mut script = format!(
+        "# Lion job gpu batch v1\n\
+has_timeout=0\n\
+command -v timeout >/dev/null 2>&1 && has_timeout=1\n\
+run_job() {{\n\
+  if [ \"$has_timeout\" = 1 ]; then\n\
+    timeout {timeout_sec}s srun --jobid=\"$1\" --overlap -N\"$2\" -n\"$2\" --ntasks-per-node=1 --label /usr/bin/env nvidia-smi\n\
+  else\n\
+    srun --jobid=\"$1\" --overlap -N\"$2\" -n\"$2\" --ntasks-per-node=1 --label /usr/bin/env nvidia-smi\n\
+  fi\n\
+}}\n\
+d=$(mktemp -d 2>/dev/null || true)\n\
+if [ -n \"$d\" ] && [ -d \"$d\" ]; then\n\
+  trap 'rm -rf \"$d\"' EXIT INT TERM\n"
+    );
+    for (i, probe) in probes.iter().enumerate() {
+        script.push_str(&format!(
+            "  ( run_job {} {} >\"$d/{i}.out\" 2>\"$d/{i}.err\"; printf '%s\\n' \"$?\" >\"$d/{i}.rc\" ) &\n",
+            probe.id, probe.node_count
+        ));
+        if (i + 1) % JOB_BATCH_CONCURRENCY == 0 || i + 1 == probes.len() {
+            script.push_str("  wait\n");
+        }
+    }
+    let indices = (0..probes.len())
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    script.push_str(&format!(
+        "  for i in {indices}; do\n\
+    printf '__LION_JOB_{nonce}_START__ %s\\n' \"$i\"\n\
+    [ -f \"$d/$i.out\" ] && cat \"$d/$i.out\"\n\
+    printf '\\n__LION_JOB_{nonce}_ERR__ %s\\n' \"$i\"\n\
+    [ -f \"$d/$i.err\" ] && cat \"$d/$i.err\"\n\
+    rc=1\n\
+    [ -f \"$d/$i.rc\" ] && IFS= read -r rc <\"$d/$i.rc\"\n\
+    case \"$rc\" in ''|*[!0-9]*) rc=1 ;; esac\n\
+    printf '\\n__LION_JOB_{nonce}_END__ %s %s\\n' \"$i\" \"$rc\"\n\
+  done\n\
+else\n\
+  exec 3>&1\n"
+    ));
+    for (i, probe) in probes.iter().enumerate() {
+        script.push_str(&format!(
+            "  printf '__LION_JOB_{nonce}_START__ {i}\\n'\n\
+  err=$(run_job {} {} 2>&1 1>&3 3>&-)\n\
+  rc=$?\n\
+  printf '\\n__LION_JOB_{nonce}_ERR__ {i}\\n%s\\n__LION_JOB_{nonce}_END__ {i} %s\\n' \"$err\" \"$rc\"\n",
+            probe.id, probe.node_count
+        ));
+    }
+    script.push_str("  exec 3>&-\nfi\n");
+    Ok(script)
+}
+
+fn parse_job_batch_output(
+    output: &str,
+    nonce: &str,
+    expected_count: usize,
+) -> Vec<Option<BatchJobOutput>> {
+    let mut results = vec![None; expected_count];
+    if nonce.is_empty() || expected_count == 0 {
+        return results;
+    }
+    let start_prefix = format!("__LION_JOB_{nonce}_START__ ");
+    let err_prefix = format!("__LION_JOB_{nonce}_ERR__ ");
+    let end_prefix = format!("__LION_JOB_{nonce}_END__ ");
+
+    enum State {
+        Idle,
+        Stdout {
+            idx: usize,
+            lines: Vec<String>,
+        },
+        Stderr {
+            idx: usize,
+            stdout: String,
+            lines: Vec<String>,
+        },
+    }
+
+    let mut state = State::Idle;
+    for raw_line in output.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        state = match state {
+            State::Idle => {
+                if let Some(rest) = line.strip_prefix(&start_prefix) {
+                    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            if idx < expected_count && results[idx].is_none() {
+                                State::Stdout {
+                                    idx,
+                                    lines: Vec::new(),
+                                }
+                            } else {
+                                State::Idle
+                            }
+                        } else {
+                            State::Idle
+                        }
+                    } else {
+                        State::Idle
+                    }
+                } else {
+                    State::Idle
+                }
+            }
+            State::Stdout { idx, mut lines } => {
+                if let Some(rest) = line.strip_prefix(&err_prefix) {
+                    if !rest.is_empty()
+                        && rest.bytes().all(|b| b.is_ascii_digit())
+                        && rest.parse::<usize>().ok() == Some(idx)
+                    {
+                        State::Stderr {
+                            idx,
+                            stdout: lines.join("\n"),
+                            lines: Vec::new(),
+                        }
+                    } else {
+                        lines.push(line.to_owned());
+                        State::Stdout { idx, lines }
+                    }
+                } else {
+                    lines.push(line.to_owned());
+                    State::Stdout { idx, lines }
+                }
+            }
+            State::Stderr {
+                idx,
+                stdout,
+                mut lines,
+            } => {
+                if let Some(rest) = line.strip_prefix(&end_prefix) {
+                    let mut parts = rest.split(' ');
+                    let parsed = match (parts.next(), parts.next(), parts.next()) {
+                        (Some(idx_s), Some(rc_s), None)
+                            if !idx_s.is_empty()
+                                && idx_s.bytes().all(|b| b.is_ascii_digit())
+                                && !rc_s.is_empty()
+                                && rc_s.bytes().all(|b| b.is_ascii_digit())
+                                && idx_s.parse::<usize>().ok() == Some(idx) =>
+                        {
+                            rc_s.parse::<u32>().ok().map(|rc| (idx, rc))
+                        }
+                        _ => None,
+                    };
+                    if let Some((done_idx, rc)) = parsed {
+                        results[done_idx] = Some(BatchJobOutput {
+                            stdout,
+                            stderr: lines.join("\n"),
+                            exit_code: Some(rc),
+                        });
+                        State::Idle
+                    } else {
+                        lines.push(line.to_owned());
+                        State::Stderr { idx, stdout, lines }
+                    }
+                } else {
+                    lines.push(line.to_owned());
+                    State::Stderr { idx, stdout, lines }
+                }
+            }
+        };
+    }
+    results
+}
+
+fn interpret_batch_job_output(
+    probe: &JobProbe,
+    user: &str,
+    entry: Option<BatchJobOutput>,
+) -> Result<(Vec<Value>, Vec<Value>, bool), String> {
+    let Some(entry) = entry else {
+        return Err("查询失败（退出码 未知）".into());
+    };
+    let exit_ok = entry.exit_code == Some(0);
+    if exit_ok {
+        job_rows(probe, user, &entry.stdout, &entry.stderr, true)
+    } else {
+        let fallback_err = if !entry.stderr.trim().is_empty() {
+            limited(entry.stderr.trim())
+        } else if entry.exit_code == Some(124) {
+            "远程指令执行超时".into()
+        } else {
+            format!(
+                "查询失败（退出码 {}）",
+                entry
+                    .exit_code
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "未知".into())
+            )
+        };
+        job_rows(probe, user, &entry.stdout, &entry.stderr, false).map_err(|_| fallback_err)
+    }
+}
+
+async fn probe_one(
+    executor: Arc<dyn Executor>,
+    cancel: CancellationToken,
+    probe: JobProbe,
+    user: String,
+) -> (JobProbe, Result<(Vec<Value>, Vec<Value>, bool), String>) {
+    let parsed = match exec_with(&executor, &cancel, &probe.command, false).await {
+        Ok(stdout) => job_rows(&probe, &user, &stdout, "", true),
+        Err(e) => {
+            let stderr = if e.stderr.is_empty() && e.stdout.is_empty() {
+                e.output.as_str()
+            } else {
+                e.stderr.as_str()
+            };
+            job_rows(&probe, &user, &e.stdout, stderr, false).map_err(|_| e.message)
+        }
+    };
+    (probe, parsed)
+}
+fn job_probes(jobs: &[Value]) -> Result<Vec<JobProbe>, String> {
+    let mut probes = vec![];
+    for job in jobs {
+        let id = text(job, "id");
+        if validate_job_id(&id)?.kind == "array-group" {
+            return Err("作业 ID 格式不正确".into());
+        }
+        let raw_nodes = job["nodes"].as_u64();
+        let invalid_node_count = raw_nodes.is_some_and(|n| !(1..=4096).contains(&n));
+        let count = raw_nodes.filter(|n| (1..=4096).contains(n)).unwrap_or(1);
+        let node_list = text(job, "nodeList");
+        let nodes = job_nodes(&node_list, count);
+        probes.push(JobProbe {
+            id: id.clone(),
+            name: text(job, "name"),
+            node_count: count as usize,
+            node_list,
+            nodes,
+            invalid_node_count,
+            command: format!(
+                "srun --jobid={id} --overlap -N{count} -n{count} --ntasks-per-node=1 --label /usr/bin/env nvidia-smi"
+            ),
+        });
+    }
+    Ok(probes)
+}
+
 pub struct Monitor {
+    node_gpu: Mutex<Value>,
+    running: Mutex<Option<(u64, Vec<Value>)>>,
     profile: Mutex<Value>,
     executor: Arc<dyn Executor>,
     events: Events,
@@ -1934,9 +2576,12 @@ pub struct Monitor {
     gpu_notify: Notify,
     slurm_notify: Notify,
     storage_notify: Notify,
+    gpu_probe: Mutex<CancellationToken>,
     gpu_epoch: AtomicU64,
     slurm_epoch: AtomicU64,
+    job_probe_cursor: AtomicUsize,
     summary_mode: AtomicBool,
+    session_all: AtomicBool,
     gpu_models: OnceCell<HashMap<String, String>>,
     initial_remaining: AtomicU32,
     tokens: Mutex<HashMap<String, Confirmation>>,
@@ -1945,11 +2590,17 @@ pub struct Monitor {
     storage_enabled: bool,
 }
 impl Monitor {
-    pub fn new(profile: Value, executor: Arc<dyn Executor>, events: Events) -> Arc<Self> {
+    pub fn new(mut profile: Value, executor: Arc<dyn Executor>, events: Events) -> Arc<Self> {
+        // A saved personal view must not bypass this connection's node probe.
+        if profile["gpu"]["scope"] == "mine" {
+            profile["gpu"]["scope"] = json!("auto");
+        }
         let options = normalize_gpu(&profile["gpu"]);
         let username = profile["username"].as_str().unwrap_or("");
         let slurm_enabled = std::env::var("LION_SLURM_DISABLED").ok().as_deref() != Some("1");
         Arc::new(Self {
+            node_gpu: Mutex::new(Value::Null),
+            running: Mutex::new(None),
             gpu: Mutex::new(blank_gpu(&options)),
             slurm: Mutex::new(blank_slurm("mine")),
             storage: Mutex::new(blank_storage(username)),
@@ -1972,9 +2623,12 @@ impl Monitor {
             gpu_notify: Notify::new(),
             slurm_notify: Notify::new(),
             storage_notify: Notify::new(),
+            gpu_probe: Mutex::new(CancellationToken::new()),
             gpu_epoch: AtomicU64::new(0),
             slurm_epoch: AtomicU64::new(0),
+            job_probe_cursor: AtomicUsize::new(0),
             summary_mode: AtomicBool::new(false),
+            session_all: AtomicBool::new(false),
             gpu_models: OnceCell::new(),
             tokens: Mutex::new(HashMap::new()),
             gpu_stop_tokens: Mutex::new(HashMap::new()),
@@ -2057,33 +2711,7 @@ impl Monitor {
         self.emit("event",&json!({"id":uuid::Uuid::new_v4().to_string(),"time":now(),"level":level,"message":message}));
     }
     async fn exec(&self, command: &str, storage: bool) -> Result<String, QueryError> {
-        self.connected().map_err(QueryError::new)?;
-        let timeout = Duration::from_secs(if storage { 120 } else { 8 });
-        let result = tokio::select! {biased; _=self.cancel.cancelled()=>return Err(QueryError::new("SSH 连接已断开")),result=self.executor.exec(command,timeout,if storage {4096}else{MAX_OUTPUT})=>result};
-        match result {
-            Ok(output) if output.exit_code == Some(0) => Ok(output.stdout),
-            Ok(output) => {
-                let message = if output.stderr.trim().is_empty() {
-                    format!(
-                        "查询失败（退出码 {}）",
-                        output
-                            .exit_code
-                            .map(|v| v.to_string())
-                            .unwrap_or_else(|| "未知".into())
-                    )
-                } else {
-                    limited(output.stderr.trim())
-                };
-                Err(QueryError {
-                    output: format!("{}\n{}\n{}", output.stdout, output.stderr, message),
-                    message,
-                    exit: output.exit_code,
-                    gpu_rows: None,
-                    detected: false,
-                })
-            }
-            Err(error) => Err(QueryError::new(error)),
-        }
+        exec_with(&self.executor, &self.cancel, command, storage).await
     }
     pub async fn refresh_gpu(&self) {
         self.poll_gpu(true).await;
@@ -2097,31 +2725,144 @@ impl Monitor {
         self.poll_storage().await;
         self.storage_notify.notify_one();
     }
+    pub async fn slurm_without_node_gpu(&self) -> bool {
+        let slurm = self.slurm.lock().await["availability"] == "available";
+        slurm && has_no_node_gpu(&*self.node_gpu.lock().await)
+    }
+    pub async fn set_gpu_scope(&self, scope: &str, options: Value) -> Result<(), String> {
+        self.update_gpu_inner(options, Some(scope)).await
+    }
     pub async fn update_gpu(&self, options: Value) -> Result<(), String> {
+        self.update_gpu_inner(options, None).await
+    }
+    async fn update_gpu_inner(
+        &self,
+        options: Value,
+        manual_scope: Option<&str>,
+    ) -> Result<(), String> {
         self.connected()?;
-        let options = normalize_gpu(&options);
-        self.gpu_epoch.fetch_add(1, Ordering::SeqCst);
-        self.initial_remaining.store(0, Ordering::SeqCst);
-        self.profile.lock().await["gpu"] = options.clone();
+        let mut options = normalize_gpu(&options);
+        // Serialize option changes and publication, never hold this lock during I/O.
+        let mut profile = self.profile.lock().await;
+        let prior = normalize_gpu(&profile["gpu"]);
+        if manual_scope.is_none() {
+            options["scope"] = prior["scope"].clone();
+        }
+        let rules_changed = ["idleUtil", "idleMemoryMiB", "stableSamples"]
+            .iter()
+            .any(|k| prior[k] != options[k]);
+        let scope_changed = prior["scope"] != options["scope"];
+        let prev_all = self.session_all.load(Ordering::SeqCst);
+        let next_all = match manual_scope {
+            Some("all") => true,
+            Some("mine") => false,
+            _ => prev_all,
+        };
+        let manual_changed = prev_all != next_all;
+        self.session_all.store(next_all, Ordering::SeqCst);
+        let effective_scope_changed = scope_changed || manual_changed;
+        profile["gpu"] = options.clone();
+        if manual_scope == Some("mine")
+            && !rules_changed
+            && prior["enabled"] == options["enabled"]
+            && prior["intervalSec"] == options["intervalSec"]
         {
             let mut state = self.gpu.lock().await;
-            merge(
-                &mut state,
-                json!({"intervalSec":options["intervalSec"],"status":"unknown","initialConfirming":false,"nextPollAt":null}),
-            );
-            if let Some(cards) = state["cards"].as_array_mut() {
-                for card in cards {
-                    card["stableCount"] = json!(0);
-                    card["idle"] = json!(false);
-                }
+            if state["effectiveScope"] == "all"
+                && state["lastUpdated"].is_u64()
+                && state["cards"]
+                    .as_array()
+                    .is_some_and(|cards| !cards.is_empty())
+            {
+                let slurm = self.slurm.lock().await["availability"] == "available";
+                self.project_personal(&mut state, &profile, slurm).await;
+                self.emit("gpu", &state);
+                // Leave the scheduler, stability counters and any already-running
+                // node probe alone. Publication also checks the live scope.
+                return Ok(());
+            }
+        }
+        self.gpu_epoch.fetch_add(1, Ordering::SeqCst);
+        self.gpu_probe.lock().await.cancel();
+        self.initial_remaining.store(0, Ordering::SeqCst);
+        let mut cache = self.node_gpu.lock().await;
+        let mut state = self.gpu.lock().await;
+        if options["enabled"] == false && manual_scope.is_none() {
+            if rules_changed {
+                *cache = Value::Null;
+            }
+            state["intervalSec"] = options["intervalSec"].clone();
+            state["nextPollAt"] = Value::Null;
+            state["initialConfirming"] = json!(false);
+            if matches!(
+                state["status"].as_str(),
+                Some("loading" | "polling" | "checking")
+            ) {
+                state["status"] = json!(if state["lastUpdated"].is_null() {
+                    "paused"
+                } else {
+                    "ready"
+                });
             }
             self.emit("gpu", &state);
+            self.gpu_notify.notify_one();
+            return Ok(());
         }
-        if options["enabled"] == true {
-            self.poll_gpu(false).await;
+        if rules_changed {
+            *cache = Value::Null;
         }
+        let slurm = self.slurm.lock().await["availability"] == "available";
+        let mode = gpu_scope(&options, slurm, &cache, next_all);
+        if !rules_changed
+            && !effective_scope_changed
+            && state["scopeMode"] == mode
+            && state["availability"] == "available"
+        {
+            state["intervalSec"] = options["intervalSec"].clone();
+            if state["status"] != "ready" {
+                state["status"] = json!("loading");
+            }
+            state["nextPollAt"] = json!(now());
+            self.emit("gpu", &state);
+            self.gpu_notify.notify_one();
+            return Ok(());
+        }
+        let mut next = if mode != "slurm-job" && !cache.is_null() {
+            cache.clone()
+        } else {
+            blank_gpu(&options)
+        };
+        scope_state(&mut next, &options, mode, &text(&profile, "username"));
+        if manual_scope.is_some() {
+            if slurm && mode == "node" && has_no_node_gpu(&cache) {
+                next["availability"] = json!("available");
+                next["lastUpdated"] = cache["availabilityCheckedAt"].clone();
+            }
+            next["error"] = Value::Null;
+            next["initialConfirming"] = json!(false);
+        }
+        if manual_scope.is_some() || next["status"] != "ready" {
+            next["status"] = json!("loading");
+        }
+        next["nextPollAt"] = json!(now());
+        *state = next;
+        self.emit("gpu", &state);
         self.gpu_notify.notify_one();
         Ok(())
+    }
+    async fn project_personal(&self, state: &mut Value, profile: &Value, slurm: bool) {
+        state["nodeProjection"] = json!(true);
+        let mode = if slurm { "slurm-job" } else { "user-process" };
+        scope_state(state, &profile["gpu"], mode, &text(profile, "username"));
+        if slurm {
+            let running = self.running.lock().await;
+            let jobs = running
+                .as_ref()
+                .filter(|(at, _)| now().saturating_sub(*at) < SLURM_INTERVAL_SEC * 1000)
+                .map(|(_, jobs)| jobs.as_slice())
+                .unwrap_or_default();
+            cached_job_view(state, jobs, &text(profile, "host"));
+        }
     }
     pub async fn set_slurm_scope(&self, scope: &str) -> Result<(), String> {
         self.initialize_slurm_scope(scope).await?;
@@ -2159,10 +2900,282 @@ impl Monitor {
         }
         Ok(())
     }
+    async fn running_jobs(&self, user: &str) -> Result<Vec<Value>, String> {
+        let snapshot = self.running.lock().await.clone();
+        if let Some((time, jobs)) = &snapshot {
+            if now().saturating_sub(*time) < 15000 {
+                return Ok(jobs.clone());
+            }
+        }
+        let command = format!(
+            "{} -t R -o '%i|%j|%D|%N'",
+            slurm_queue_command("squeue -h", user, "mine")?
+        );
+        let raw = self.exec(&command, false).await.map_err(|e| e.message)?;
+        let mut jobs = vec![];
+        for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let err = "Slurm 作业信息格式不正确";
+            let (id, tail) = line.split_once('|').ok_or(err)?;
+            let (tail, list) = tail.rsplit_once('|').ok_or(err)?;
+            let (name, n) = tail.rsplit_once('|').ok_or(err)?;
+            jobs.push(json!({"id":id,"name":name,"nodes":n.parse::<u64>().map_err(|_|err)?,"nodeList":list}));
+        }
+        let mut cache = self.running.lock().await;
+        if *cache != snapshot {
+            if let Some((_, latest)) = &*cache {
+                return Ok(latest.clone());
+            }
+        }
+        *cache = Some((now(), jobs.clone()));
+        Ok(jobs)
+    }
+    async fn job_summary(
+        &self,
+        user: &str,
+        options: &Value,
+        previous: &Value,
+        epoch: u64,
+    ) -> Result<Value, String> {
+        self.job_summary_until(
+            user,
+            options,
+            previous,
+            epoch,
+            tokio::time::Instant::now() + Duration::from_secs(JOB_PROBE_DEADLINE_SEC.max(60)),
+        )
+        .await
+    }
+    async fn job_summary_until(
+        &self,
+        user: &str,
+        options: &Value,
+        previous: &Value,
+        epoch: u64,
+        deadline: tokio::time::Instant,
+    ) -> Result<Value, String> {
+        let jobs = self.running_jobs(user).await?;
+        let mut collected: Vec<(usize, Vec<Value>, Vec<Value>)> = vec![];
+        let mut error = None;
+        let mut completed = 0;
+        let start = if jobs.is_empty() {
+            0
+        } else {
+            self.job_probe_cursor.load(Ordering::Relaxed) % jobs.len()
+        };
+        let mut batch: Vec<(usize, JobProbe)> = Vec::new();
+        let mut seen_ids = HashSet::new();
+        let mut probe_order = Vec::with_capacity(jobs.len());
+        for (orig_index, job) in jobs.iter().enumerate() {
+            let probes = job_probes(std::slice::from_ref(job))?;
+            if !seen_ids.insert(text(job, "id")) {
+                return Err("Slurm 作业信息格式不正确".into());
+            }
+            probe_order.push((orig_index, probes));
+        }
+        for (orig_index, probes) in probe_order[start..].iter().chain(&probe_order[..start]) {
+            for (node_index, probe) in probes.iter().enumerate() {
+                batch.push((orig_index * 1024 + node_index, probe.clone()));
+            }
+        }
+
+        let mut timed_out = false;
+        if batch.is_empty() {
+            // No running jobs to probe.
+        } else if tokio::time::Instant::now() >= deadline {
+            timed_out = true;
+        } else if batch.len() == 1 {
+            if epoch != self.gpu_epoch.load(Ordering::SeqCst) {
+                return Err("连接已关闭".into());
+            }
+            let (order_key, probe) = batch.into_iter().next().unwrap();
+            let result = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Err("SSH 连接已断开".into()),
+                _ = tokio::time::sleep_until(deadline) => {
+                    timed_out = true;
+                    None
+                }
+                res = probe_one(self.executor.clone(), self.cancel.clone(), probe, user.to_owned()) => Some(res),
+            };
+            if epoch != self.gpu_epoch.load(Ordering::SeqCst) {
+                return Err("连接已关闭".into());
+            }
+            if let Some((_probe, parsed)) = result {
+                match parsed {
+                    Ok((r, p, incomplete)) => {
+                        collected.push((order_key, r, p));
+                        if !incomplete {
+                            completed += 1;
+                        }
+                    }
+                    Err(e) => error = Some(e),
+                }
+            }
+        } else {
+            if epoch != self.gpu_epoch.load(Ordering::SeqCst) {
+                return Err("连接已关闭".into());
+            }
+            let probes_only: Vec<JobProbe> = batch.iter().map(|(_, p)| p.clone()).collect();
+            let nonce = uuid::Uuid::new_v4().simple().to_string();
+            let script =
+                build_job_batch_command(&probes_only, &nonce, JOB_BATCH_PER_JOB_TIMEOUT_SEC)?;
+            let waves = (probes_only.len().div_ceil(JOB_BATCH_CONCURRENCY)).max(1) as u64;
+            let batch_timeout = Duration::from_secs(
+                (waves * JOB_BATCH_PER_JOB_TIMEOUT_SEC + 10)
+                    .min(JOB_PROBE_DEADLINE_SEC.max(60)),
+            );
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let exec_timeout = batch_timeout.min(remaining);
+            let exec_result = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Err("SSH 连接已断开".into()),
+                _ = tokio::time::sleep_until(deadline) => {
+                    timed_out = true;
+                    None
+                }
+                res = self.executor.exec(&script, exec_timeout, MAX_OUTPUT) => Some(res),
+            };
+            if epoch != self.gpu_epoch.load(Ordering::SeqCst) {
+                return Err("连接已关闭".into());
+            }
+            match exec_result {
+                None => {}
+                Some(Err(e)) => {
+                    if e.contains("超时") {
+                        timed_out = true;
+                    }
+                    error = Some(e);
+                }
+                Some(Ok(output)) => {
+                    let parsed_batch = parse_job_batch_output(&output.stdout, &nonce, batch.len());
+                    if parsed_batch.iter().all(Option::is_none) && output.exit_code != Some(0) {
+                        let message = if output.stderr.trim().is_empty() {
+                            format!(
+                                "查询失败（退出码 {}）",
+                                output
+                                    .exit_code
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_else(|| "未知".into())
+                            )
+                        } else {
+                            limited(output.stderr.trim())
+                        };
+                        error = Some(message);
+                    } else {
+                        for ((order_key, probe), entry) in
+                            batch.into_iter().zip(parsed_batch.into_iter())
+                        {
+                            match interpret_batch_job_output(&probe, user, entry) {
+                                Ok((r, p, incomplete)) => {
+                                    collected.push((order_key, r, p));
+                                    if !incomplete {
+                                        completed += 1;
+                                    }
+                                }
+                                Err(e) => {
+                                    if error.is_none() {
+                                        error = Some(e);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !jobs.is_empty() {
+            if timed_out || completed < jobs.len() {
+                self.job_probe_cursor
+                    .store((start + completed.max(1)) % jobs.len(), Ordering::Relaxed);
+            } else {
+                self.job_probe_cursor.store(0, Ordering::Relaxed);
+            }
+        }
+        collected.sort_by_key(|(order_key, _, _)| *order_key);
+        let mut rows = vec![];
+        let mut processes = vec![];
+        for (_, r, p) in collected {
+            rows.extend(r);
+            processes.extend(p);
+        }
+        let partial = completed != jobs.len();
+        if error.is_some() {
+            self.running.lock().await.take();
+        }
+        let mut summary = summarize_gpu(
+            &rows,
+            &processes,
+            options,
+            previous["cards"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        );
+        let status = if partial {
+            "error"
+        } else if jobs.is_empty() {
+            "no-running-jobs"
+        } else if rows.is_empty() {
+            "no-job-gpus"
+        } else {
+            "ready"
+        };
+        merge(
+            &mut summary,
+            json!({"jobGpuStatus":status,"jobCount":jobs.len(),"totalJobCount":jobs.len(),"probedJobCount":completed,"partial":partial,"error":error,"status":if error.is_some()&&rows.is_empty(){"error"}else{"ready"}}),
+        );
+        Ok(summary)
+    }
+    async fn poll_jobs(&self, options: &Value, user: &str, epoch: u64) {
+        let publication = self.profile.lock().await;
+        if epoch != self.gpu_epoch.load(Ordering::SeqCst) {
+            return;
+        }
+        let previous = self.gpu.lock().await.clone();
+        if previous["autoSwitchedToMine"] != true && options["scope"] != "mine" {
+            self.event("info", "登录节点没有显卡，已自动切换到个人作业显卡")
+        }
+        let mut state = blank_gpu(options);
+        scope_state(&mut state, options, "slurm-job", user);
+        merge(
+            &mut state,
+            json!({"availability":"available","availabilityCheckedAt":now(),"status":"loading"}),
+        );
+        if previous["scopeMode"] != "slurm-job" {
+            self.emit("gpu", &state)
+        }
+        drop(publication);
+        match self.job_summary(user, options, &previous, epoch).await {
+            Ok(summary) => merge(&mut state, summary),
+            Err(e) => merge(
+                &mut state,
+                json!({"jobGpuStatus":"error","status":"error","error":e}),
+            ),
+        }
+        state["lastUpdated"] = json!(now());
+        if options["enabled"] == true {
+            state["nextPollAt"] = json!(now() + options["intervalSec"].as_u64().unwrap() * 1000)
+        }
+        let _publication = self.profile.lock().await;
+        let mut current = self.gpu.lock().await;
+        if self.cancel.is_cancelled() || epoch != self.gpu_epoch.load(Ordering::SeqCst) {
+            return;
+        }
+        *current = state;
+        self.emit("gpu", &current);
+    }
+
     async fn poll_gpu(&self, force: bool) {
         let _gate = self.gpu_gate.lock().await;
-        let options = normalize_gpu(&self.profile.lock().await["gpu"]);
-        if self.connected().is_err() || (!force && options["enabled"] == false) {
+        let profile = self.profile.lock().await;
+        let options = normalize_gpu(&profile["gpu"]);
+        let token = self.cancel.child_token();
+        *self.gpu_probe.lock().await = token.clone();
+        if self.connected().is_err()
+            || (!force
+                && options["enabled"] == false
+                && self.gpu.lock().await["nextPollAt"].is_null())
+        {
             return;
         }
         let epoch = self.gpu_epoch.load(Ordering::SeqCst);
@@ -2172,21 +3185,55 @@ impl Monitor {
             state["nextPollAt"] = Value::Null;
             self.emit("gpu", &state);
         }
+        let user = text(&profile, "username");
+        drop(profile);
+        tokio::select! {biased; _=token.cancelled()=>{},_=self.sample_gpu(options,user,epoch)=>{}}
+    }
+    async fn sample_gpu(&self, options: Value, user: String, epoch: u64) {
+        let mut state = self.node_gpu.lock().await.clone();
+        let slurm = self.slurm.lock().await["availability"] == "available";
+        if gpu_scope(
+            &options,
+            slurm,
+            &state,
+            self.session_all.load(Ordering::SeqCst),
+        ) == "slurm-job"
+        {
+            self.poll_jobs(&options, &user, epoch).await;
+            return;
+        }
+        if state.is_null() {
+            state = blank_gpu(&options)
+        }
         let mut result = self.read_gpu().await;
         let mut process_error = None;
         if let Ok((_, processes)) = &mut result {
-            let pids = processes.iter().filter_map(|p| gpu_process::pid(&p["pid"]).ok()).collect::<HashSet<_>>().into_iter().collect::<Vec<_>>();
+            let pids = processes
+                .iter()
+                .filter_map(|p| gpu_process::pid(&p["pid"]).ok())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
             if !pids.is_empty() {
                 let details = match gpu_process::query(&pids) {
-                    Ok(command) => self.exec(&command, false).await.map_err(|e| e.message).and_then(|output| gpu_process::parse(&output, &pids)),
+                    Ok(command) => self
+                        .exec(&command, false)
+                        .await
+                        .map_err(|e| e.message)
+                        .and_then(|output| gpu_process::parse(&output, &pids)),
                     Err(error) => Err(error),
                 };
                 match details {
-                    Ok(details) => for process in processes {
-                        if let Some(fields) = gpu_process::pid(&process["pid"]).ok().and_then(|pid| details.get(&pid)) {
-                            merge(process, fields.clone());
+                    Ok(details) => {
+                        for process in processes {
+                            if let Some(fields) = gpu_process::pid(&process["pid"])
+                                .ok()
+                                .and_then(|pid| details.get(&pid))
+                            {
+                                merge(process, fields.clone());
+                            }
                         }
-                    },
+                    }
                     Err(_) => process_error = Some("无法读取 GPU 进程归属，暂不能结束进程"),
                 }
             }
@@ -2194,7 +3241,6 @@ impl Monitor {
         if self.cancel.is_cancelled() || epoch != self.gpu_epoch.load(Ordering::SeqCst) {
             return;
         }
-        let mut state = self.gpu.lock().await;
         match result {
             Ok((rows, processes)) => {
                 let summary = summarize_gpu(
@@ -2209,7 +3255,7 @@ impl Monitor {
                         .unwrap()
                         .iter()
                         .any(|v| v["idleCandidate"] == true && v["idle"] == false);
-                *state = summary;
+                state = summary;
                 merge(
                     &mut state,
                     json!({"status":"ready","lastUpdated":now(),"nextPollAt":null,"intervalSec":options["intervalSec"],
@@ -2272,7 +3318,62 @@ impl Monitor {
         } else {
             state["nextPollAt"] = Value::Null;
         }
-        self.emit("gpu", &state);
+        let publication = self.profile.lock().await;
+        if self.cancel.is_cancelled() || epoch != self.gpu_epoch.load(Ordering::SeqCst) {
+            return;
+        }
+        *self.node_gpu.lock().await = state.clone();
+        let slurm_available = self.slurm.lock().await["availability"] == "available";
+        // A cached switch may have happened while this node query was in flight.
+        let switched = publication["gpu"]["scope"] == "mine" && options["scope"] != "mine";
+        if !switched
+            && options["scope"] != "mine"
+            && state["status"] == "ready"
+            && state["total"] != 0
+        {
+            self.session_all.store(true, Ordering::SeqCst);
+        }
+        let mode = gpu_scope(
+            &options,
+            slurm_available,
+            &state,
+            self.session_all.load(Ordering::SeqCst),
+        );
+        if mode == "slurm-job" && !switched {
+            drop(publication);
+            self.poll_jobs(&options, &user, epoch).await;
+            return;
+        }
+        if slurm_available
+            && matches!(
+                state["availability"].as_str(),
+                Some("absent" | "unavailable")
+            )
+        {
+            // Keep the raw capability in node_gpu, but present an empty sample
+            // on a login node at the configured interval, not the 60s backoff.
+            let sampled = now();
+            let next = (options["enabled"] == true)
+                .then(|| sampled + options["intervalSec"].as_u64().unwrap_or(5) * 1000);
+            merge(
+                &mut state,
+                json!({"status":"ready","availability":"available",
+                "availabilityReason":null,"error":null,"processError":null,
+                "lastUpdated":sampled,"nextPollAt":next}),
+            );
+        }
+        if switched {
+            self.project_personal(&mut state, &publication, slurm_available)
+                .await;
+        } else {
+            scope_state(&mut state, &options, mode, &user);
+        }
+        let mut current = self.gpu.lock().await;
+        if self.cancel.is_cancelled() || epoch != self.gpu_epoch.load(Ordering::SeqCst) {
+            return;
+        }
+        *current = state;
+        self.emit("gpu", &current);
     }
     async fn read_summary(&self) -> Result<(Vec<Value>, Vec<Value>), QueryError> {
         let output = self.exec(SUMMARY_QUERY, false).await?;
@@ -2319,8 +3420,13 @@ impl Monitor {
             let processes = match self.read_summary().await {
                 Ok((summary_rows, mut processes)) => {
                     for process in &mut processes {
-                        if let Some(card) = summary_rows.iter().find(|card| card["uuid"] == process["uuid"])
-                            .and_then(|summary| rows.iter().find(|card| card["index"] == summary["index"])) {
+                        if let Some(card) = summary_rows
+                            .iter()
+                            .find(|card| card["uuid"] == process["uuid"])
+                            .and_then(|summary| {
+                                rows.iter().find(|card| card["index"] == summary["index"])
+                            })
+                        {
                             process["uuid"] = card["uuid"].clone();
                         }
                     }
@@ -2443,10 +3549,75 @@ impl Monitor {
                 + if state["availability"] == "unavailable" {
                     60_000
                 } else {
-                    30_000
+                    SLURM_INTERVAL_SEC * 1000
                 }
         );
         self.emit("slurm", &state);
+        let available = state["availability"] == "available";
+        let own = state["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|j| {
+                j["user"] == username && matches!(j["stateCode"].as_str(), Some("R" | "RUNNING"))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let ready = state["status"] == "ready";
+        drop(state);
+        drop(_gate);
+        let mut finished = false;
+        if ready {
+            let mut cache = self.running.lock().await;
+            finished = cache.as_ref().is_some_and(|(_, old)| {
+                old.iter().any(|j| !own.iter().any(|v| j["id"] == v["id"]))
+            });
+            *cache = if finished { None } else { Some((now(), own)) };
+        }
+        let profile = self.profile.lock().await;
+        let options = normalize_gpu(&profile["gpu"]);
+        let node = self.node_gpu.lock().await;
+        let mode = gpu_scope(
+            &options,
+            available,
+            &node,
+            self.session_all.load(Ordering::SeqCst),
+        );
+        let mut current = self.gpu.lock().await;
+        if current["nodeProjection"] == true && mode == "slurm-job" {
+            // A queue refresh can invalidate a job, but it must not advance
+            // the next GPU sample while showing a projection of the node.
+            if ready && current["status"] == "ready" && node["status"] == "ready" {
+                let mut view = node.clone();
+                view["nextPollAt"] = current["nextPollAt"].clone();
+                view["initialConfirming"] = current["initialConfirming"].clone();
+                self.project_personal(&mut view, &profile, true).await;
+                *current = view;
+                self.emit("gpu", &current);
+            }
+        } else if options["enabled"] == true {
+            if (current["scopeMode"] != mode || finished && mode == "slurm-job")
+                && current["status"] != "unknown"
+                && current["status"] != "loading"
+            {
+                current["nextPollAt"] = json!(now());
+                self.gpu_notify.notify_one();
+            }
+        } else if mode == "slurm-job" && current["scopeMode"] != "slurm-job" {
+            let mut next = blank_gpu(&options);
+            scope_state(&mut next, &options, mode, &username);
+            merge(
+                &mut next,
+                json!({
+                    "availability": "available",
+                    "availabilityCheckedAt": now(),
+                    "status": "paused",
+                    "nextPollAt": null
+                }),
+            );
+            *current = next;
+            self.emit("gpu", &current);
+        }
     }
     async fn poll_storage(&self) {
         let _gate = self.storage_gate.lock().await;
@@ -2536,7 +3707,9 @@ impl Monitor {
     pub async fn action(&self, method: &str, args: &[Value]) -> Result<Value, String> {
         self.connected()?;
         match method {
-            "prepare-gpu-process-stop" | "stop-gpu-process" => self.gpu_process_action(method, args).await,
+            "prepare-gpu-process-stop" | "stop-gpu-process" => {
+                self.gpu_process_action(method, args).await
+            }
             "prepare-job-cancel" | "cancel-job" => self.job_action(method, args).await,
             "read-job-log" => self.read_job_log(args).await,
             "read-job-resources" => self.read_job_resources(args).await,
@@ -3485,6 +4658,10 @@ mod tests {
         owner: Mutex<String>,
         uid: Mutex<String>,
         fail_cancel: AtomicBool,
+        pause: AtomicBool,
+        entered: Notify,
+        resume: Notify,
+        absent: AtomicBool,
         gpu_started: AtomicU64,
     }
     impl Fake {
@@ -3494,6 +4671,10 @@ mod tests {
                 owner: Mutex::new("research_user_long".into()),
                 uid: Mutex::new("1001".into()),
                 fail_cancel: AtomicBool::new(false),
+                pause: AtomicBool::new(false),
+                entered: Notify::new(),
+                resume: Notify::new(),
+                absent: AtomicBool::new(false),
                 gpu_started: AtomicU64::new(77),
             })
         }
@@ -3507,7 +4688,44 @@ mod tests {
             _max_output: usize,
         ) -> Result<CommandOutput, String> {
             self.commands.lock().await.push(command.into());
-            let stdout = if command.starts_with("# Lion GPU process query") {
+            if self.pause.load(Ordering::SeqCst)
+                && (command == GPU_QUERY
+                    || command.starts_with("squeue -h")
+                    || command.starts_with("srun ")
+                    || command.starts_with("# Lion job gpu batch v1\n"))
+            {
+                self.entered.notify_one();
+                self.resume.notified().await;
+            }
+            let stdout = if command.starts_with("# Lion job gpu batch v1\n") {
+                let nonce = re(r"__LION_JOB_([0-9a-fA-F]+)_START__")
+                    .captures(command)
+                    .map(|c| c[1].to_owned())
+                    .expect("batch command must contain nonce");
+                let job_re = re(r#"\( run_job ([1-9][0-9_+]*) (\d+) >"\$d/(\d+)\.out""#);
+                let mut combined = String::new();
+                for cap in job_re.captures_iter(command) {
+                    let job_id = &cap[1];
+                    let count = cap[2].parse::<usize>().unwrap_or(1);
+                    let idx = &cap[3];
+                    let (job_out, job_err, rc) = if job_id == "99" {
+                        ("No devices were found".to_owned(), String::new(), 0)
+                    } else {
+                        let text = summary(true, false);
+                        let mut interleaved = String::new();
+                        for line in text.lines() {
+                            for rank in 0..count {
+                                interleaved.push_str(&format!("{rank}: {line}\n"));
+                            }
+                        }
+                        (interleaved, String::new(), 0)
+                    };
+                    combined.push_str(&format!(
+                        "__LION_JOB_{nonce}_START__ {idx}\n{job_out}\n__LION_JOB_{nonce}_ERR__ {idx}\n{job_err}\n__LION_JOB_{nonce}_END__ {idx} {rc}\n"
+                    ));
+                }
+                combined
+            } else if command.starts_with("# Lion GPU process query") {
                 format!("LION_GPU_PROCESSES_V1\t1001\nPROCESS\t400\t{}\t{}\t60\t{}\nEND\n", self.uid.lock().await, self.owner.lock().await, self.gpu_started.load(Ordering::SeqCst))
             } else if command.starts_with("# Lion GPU process stop") {
                 "LION_GPU_SIGNAL_SENT\n".into()
@@ -3527,9 +4745,30 @@ mod tests {
                     return Err("connection closed before acknowledgement".into());
                 }
                 String::new()
+            } else if command.starts_with("srun --jobid=99 ") {
+                "No devices were found".into()
+            } else if command.starts_with("srun ") {
+                let count = re(r"-N(\d+)")
+                    .captures(command)
+                    .and_then(|c| c[1].parse::<usize>().ok())
+                    .unwrap_or(1);
+                let text = summary(true, false);
+                let lines: Vec<&str> = text.lines().collect();
+                let mut interleaved = String::new();
+                for line in lines {
+                    for rank in 0..count {
+                        interleaved.push_str(&format!("{rank}: {line}\n"));
+                    }
+                }
+                interleaved
+            } else if command.starts_with("squeue -h") {
+                String::new()
             } else if command.starts_with("squeue") {
                 queue()
             } else if command == GPU_QUERY {
+                if self.absent.load(Ordering::SeqCst) {
+                    return Err("No devices were found".into());
+                }
                 "0,GPU-a,RTX 4090,24564,19,0\n".into()
             } else if command == COMPUTE_QUERY {
                 String::new()
@@ -3608,6 +4847,576 @@ mod tests {
         );
         monitor.refresh_slurm().await;
         (monitor, executor)
+    }
+    #[tokio::test]
+    async fn sampling_deadline_never_claims_no_gpus() {
+        let (m, exec) = harness().await;
+        *m.running.lock().await = Some((now(), vec![json!({"id":"1"})]));
+        exec.pause.store(true, Ordering::SeqCst);
+        let sample = m
+            .job_summary_until(
+                "owner",
+                &json!({}),
+                &Value::Null,
+                0,
+                tokio::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sample["partial"], true);
+        assert_eq!(sample["probedJobCount"], 0);
+        assert_eq!(sample["jobGpuStatus"], "error");
+    }
+    #[tokio::test]
+    async fn cancelling_sample_keeps_new_scope_and_releases_queue_locks() {
+        let (m, exec) = harness().await;
+        exec.pause.store(true, Ordering::SeqCst);
+        let poll = |m: Arc<Monitor>| tokio::spawn(async move { m.refresh_gpu().await });
+        let wait = Duration::from_secs(2);
+        let task = poll(m.clone());
+        tokio::time::timeout(wait, exec.entered.notified())
+            .await
+            .unwrap();
+        tokio::time::timeout(wait, m.set_gpu_scope("mine", json!({"scope":"mine"})))
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(wait, task).await.unwrap().unwrap();
+        assert!(m.node_gpu.lock().await.is_null());
+        assert_eq!(m.gpu.lock().await["effectiveScope"], "mine");
+        m.running.lock().await.take();
+        let task = poll(m.clone());
+        tokio::time::timeout(wait, exec.entered.notified())
+            .await
+            .unwrap();
+        assert!(m.running.try_lock().is_ok());
+        tokio::time::timeout(wait, m.refresh_slurm()).await.unwrap();
+        assert!(m.slurm_gate.try_lock().is_ok());
+        m.set_gpu_scope("all", json!({"scope":"all"})).await.unwrap();
+        tokio::time::timeout(wait, task).await.unwrap().unwrap();
+        *m.running.lock().await = Some((now(), vec![json!({"id":"1"})]));
+        m.set_gpu_scope("mine", json!({"scope":"mine"})).await.unwrap();
+        let task = poll(m.clone());
+        tokio::time::timeout(wait, exec.entered.notified())
+            .await
+            .unwrap();
+        m.set_gpu_scope("all", json!({"scope":"all"})).await.unwrap();
+        tokio::time::timeout(wait, task).await.unwrap().unwrap();
+        assert_eq!(m.gpu.lock().await["effectiveScope"], "all");
+    }
+    #[tokio::test]
+    async fn all_jobs_and_incomplete_hostlists() {
+        let (m, _) = harness().await;
+        m.set_gpu_scope("mine", json!({"scope":"mine"})).await.unwrap();
+        *m.running.lock().await = Some((
+            now(),
+            (1..=9).map(|n| json!({"id":n.to_string()})).collect(),
+        ));
+        m.refresh_gpu().await;
+        let state = m.gpu.lock().await.clone();
+        assert_eq!(state["probedJobCount"], 9);
+        assert_eq!(state["partial"], false);
+        for nodes in [1, 2] {
+            *m.running.lock().await = Some((
+                now(),
+                vec![json!({"id":"99","nodes":nodes,"nodeList":"bad;node"})],
+            ));
+            m.refresh_gpu().await;
+            let g = m.gpu.lock().await.clone();
+            assert_eq!(g["partial"], nodes == 2);
+            assert_eq!(g["jobGpuStatus"] == "no-job-gpus", nodes == 1);
+        }
+    }
+    #[test]
+    fn unknown_ownership_is_not_an_empty_sample() {
+        let mut g = json!({"cards":[{"processes":[{"username":"me","isOwn":false}]}]});
+        scope_state(&mut g, &json!({"scope":"mine"}), "user-process", "me");
+        assert_eq!(g["total"], 0);
+        assert_eq!(g["ownershipUnknown"], false);
+        g["processError"] = json!("unavailable");
+        scope_state(&mut g, &json!({"scope":"mine"}), "user-process", "me");
+        assert_eq!(g["partial"], true);
+        assert_eq!(g["ownershipUnknown"], true);
+        // Unresolved PID on a card not proven to belong to the user marks ownershipUnknown.
+        let mut unresolved = json!({"cards":[{"processes":[{"pid":401,"name":"python"}]}]});
+        scope_state(&mut unresolved, &json!({"scope":"mine"}), "user-process", "me");
+        assert_eq!(unresolved["total"], 0);
+        assert_eq!(unresolved["ownershipUnknown"], true);
+        assert_eq!(unresolved["partial"], true);
+        // An unresolved PID on a card already proven to belong to the user does not mark ownershipUnknown.
+        let mut proven_owned = json!({"cards":[{"processes":[{"pid":400,"isOwn":true},{"pid":401,"name":"python"}]}]});
+        scope_state(&mut proven_owned, &json!({"scope":"mine"}), "user-process", "me");
+        assert_eq!(proven_owned["total"], 1);
+        assert_eq!(proven_owned["ownershipUnknown"], false);
+        assert_eq!(proven_owned["partial"], false);
+    }
+
+    #[tokio::test]
+    async fn disabling_gpu_monitoring_preserves_confirmed_non_slurm_gpu_state() {
+        let executor = Fake::new();
+        let monitor = Monitor::new(
+            json!({"id":"non-slurm","username":"research_user_long","gpu":{"enabled":true,"intervalSec":5}}),
+            executor.clone(),
+            Arc::new(|_, _| {}),
+        );
+        monitor.refresh_gpu().await;
+        let before = monitor.gpu.lock().await.clone();
+        assert_eq!(before["availability"], "available");
+        assert_eq!(before["total"], 1);
+        assert!(before["lastUpdated"].is_u64());
+        monitor
+            .update_gpu(json!({"enabled":false,"intervalSec":5}))
+            .await
+            .unwrap();
+        let after = monitor.gpu.lock().await.clone();
+        assert_eq!(after["availability"], "available");
+        assert_eq!(after["total"], 1);
+        assert_eq!(after["cards"], before["cards"]);
+        assert_eq!(after["lastUpdated"], before["lastUpdated"]);
+        assert_eq!(after["scopeMode"], before["scopeMode"]);
+        assert_eq!(after["effectiveScope"], before["effectiveScope"]);
+        assert!(after["nextPollAt"].is_null());
+        assert_eq!(after["initialConfirming"], false);
+        assert_eq!(after["status"], "ready");
+    }
+
+    #[tokio::test]
+    async fn job_probing_preserves_completed_siblings_on_timeout_and_rotates_cursor() {
+        struct SelectiveSlow {
+            timeout_job: Mutex<String>,
+            hang_entire_batch: AtomicBool,
+            started: Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl Executor for SelectiveSlow {
+            async fn exec(
+                &self,
+                command: &str,
+                _timeout: Duration,
+                _max_output: usize,
+            ) -> Result<CommandOutput, String> {
+                if command.starts_with("squeue -h") {
+                    return Ok(CommandOutput {
+                        stdout: "1|j1|1|n1\n2|j2|1|n2\n3|j3|1|n3\n4|j4|1|n4\n".into(),
+                        stderr: String::new(),
+                        exit_code: Some(0),
+                    });
+                }
+                self.started.lock().await.push(command.to_owned());
+                if self.hang_entire_batch.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+                let slow_id = self.timeout_job.lock().await.clone();
+                if command.starts_with("# Lion job gpu batch v1\n") {
+                    let nonce = re(r"__LION_JOB_([0-9a-fA-F]+)_START__")
+                        .captures(command)
+                        .map(|c| c[1].to_owned())
+                        .unwrap();
+                    let job_re = re(r#"\( run_job ([1-9][0-9_+]*) (\d+) >"\$d/(\d+)\.out""#);
+                    let mut combined = String::new();
+                    for cap in job_re.captures_iter(command) {
+                        let job_id = &cap[1];
+                        let idx = &cap[3];
+                        if !slow_id.is_empty() && job_id == slow_id {
+                            combined.push_str(&format!(
+                                "__LION_JOB_{nonce}_START__ {idx}\n\n__LION_JOB_{nonce}_ERR__ {idx}\n\n__LION_JOB_{nonce}_END__ {idx} 124\n"
+                            ));
+                        } else {
+                            let body = summary(true, false);
+                            combined.push_str(&format!(
+                                "__LION_JOB_{nonce}_START__ {idx}\n{body}\n__LION_JOB_{nonce}_ERR__ {idx}\n\n__LION_JOB_{nonce}_END__ {idx} 0\n"
+                            ));
+                        }
+                    }
+                    return Ok(CommandOutput {
+                        stdout: combined,
+                        stderr: String::new(),
+                        exit_code: Some(0),
+                    });
+                }
+                Ok(CommandOutput {
+                    stdout: summary(true, false),
+                    stderr: String::new(),
+                    exit_code: Some(0),
+                })
+            }
+        }
+        let exec = Arc::new(SelectiveSlow {
+            timeout_job: Mutex::new("1".into()),
+            hang_entire_batch: AtomicBool::new(false),
+            started: Mutex::new(Vec::new()),
+        });
+        let monitor = Monitor::new(
+            json!({"id":"cluster","username":"me","gpu":{"scope":"mine"}}),
+            exec.clone(),
+            Arc::new(|_, _| {}),
+        );
+        *monitor.running.lock().await = Some((
+            now(),
+            vec![
+                json!({"id":"1","nodes":1}),
+                json!({"id":"2","nodes":1}),
+                json!({"id":"3","nodes":1}),
+                json!({"id":"4","nodes":1}),
+            ],
+        ));
+        // Job 1 times out (rc=124) inside the single batch while sibling jobs 2, 3, 4 succeed.
+        let sample = monitor
+            .job_summary_until(
+                "me",
+                &json!({"scope":"mine"}),
+                &Value::Null,
+                0,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exec.started.lock().await.len(), 1);
+        assert_eq!(sample["partial"], true);
+        assert_eq!(sample["probedJobCount"], 3);
+        assert_eq!(sample["totalJobCount"], 4);
+        assert_eq!(sample["cards"].as_array().unwrap().len(), 24);
+        // Cursor rotated forward past completed jobs so the next cycle does not starve later jobs.
+        let next_cursor = monitor.job_probe_cursor.load(Ordering::Relaxed);
+        assert_ne!(next_cursor, 0);
+
+        // SSH-level batch timeout also rotates the cursor cleanly.
+        exec.hang_entire_batch.store(true, Ordering::SeqCst);
+        let timed_out = monitor
+            .job_summary_until(
+                "me",
+                &json!({"scope":"mine"}),
+                &Value::Null,
+                0,
+                tokio::time::Instant::now() + Duration::from_millis(80),
+            )
+            .await
+            .unwrap();
+        assert_eq!(timed_out["partial"], true);
+        assert_eq!(timed_out["probedJobCount"], 0);
+        assert_ne!(monitor.job_probe_cursor.load(Ordering::Relaxed), next_cursor);
+
+        // Next cycle succeeds cleanly and resets cursor to 0.
+        exec.hang_entire_batch.store(false, Ordering::SeqCst);
+        *exec.timeout_job.lock().await = String::new();
+        exec.started.lock().await.clear();
+        let full = monitor
+            .job_summary_until(
+                "me",
+                &json!({"scope":"mine"}),
+                &Value::Null,
+                0,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exec.started.lock().await.len(), 1);
+        assert_eq!(full["partial"], false);
+        assert_eq!(full["probedJobCount"], 4);
+        assert_eq!(monitor.job_probe_cursor.load(Ordering::Relaxed), 0);
+    }
+    #[tokio::test]
+    async fn job_gpu_poll_uses_own_jobs_and_never_queries_node_pids() {
+        let (m, exec) = harness().await;
+        *m.running.lock().await = Some((
+            now(),
+            vec![
+                json!({"id":"7","nodes":2,"nodeList":"n[01-02]"}),
+                json!({"id":"8","nodes":1}),
+            ],
+        ));
+        exec.commands.lock().await.clear();
+        m.set_gpu_scope("mine", json!({"scope":"mine"})).await.unwrap();
+        assert!(exec.commands.lock().await.is_empty());
+        m.refresh_gpu().await;
+        let g = m.gpu.lock().await.clone();
+        assert_eq!(g["total"], 24);
+        assert_eq!(g["jobCount"], 2);
+        assert_eq!(g["jobGpuStatus"], "ready");
+        let cmds = exec.commands.lock().await.clone();
+        assert_eq!(cmds.len(), 1);
+        assert!(cmds[0].starts_with("# Lion job gpu batch v1\n"));
+        assert!(cmds[0].contains("run_job 7 2"));
+        assert!(cmds[0].contains("run_job 8 1"));
+        *m.running.lock().await = Some((now() - 16000, vec![json!({"id":"8"})]));
+        m.refresh_gpu().await;
+        assert_eq!(m.gpu.lock().await["jobGpuStatus"], "no-running-jobs");
+        assert_eq!(
+            exec.commands.lock().await.last().unwrap(),
+            "squeue -h -u research_user_long -t R -o '%i|%j|%D|%N'"
+        );
+    }
+    #[tokio::test]
+    async fn cached_scope_keeps_real_scheduler_deadline_and_command_count() {
+        for slurm in [false, true] {
+            let exec = Fake::new();
+            let m = Monitor::new(
+                json!({"id":"cache","host":"gpu01","username":"me",
+                    "gpu":{"scope":"mine","intervalSec":2,"stableSamples":1}}),
+                exec.clone(),
+                Arc::new(|_, _| {}),
+            );
+            if slurm {
+                m.refresh_slurm().await;
+                *m.running.lock().await = Some((
+                    now(),
+                    vec![
+                        json!({"id":"8","nodes":1,"nodeList":"gpu02","gpuIndices":[0]}),
+                        json!({"id":"9","nodes":1,"nodeList":"gpu01","gpuIndices":[0]}),
+                    ],
+                ));
+            }
+            let worker = tokio::spawn(m.clone().run_loop("gpu"));
+            let wait_ready = |min_updated: u64| {
+                let m = m.clone();
+                async move {
+                    tokio::time::timeout(Duration::from_secs(4), async {
+                        loop {
+                            let g = m.gpu.lock().await.clone();
+                            if g["status"] == "ready"
+                                && g["nextPollAt"].is_u64()
+                                && g["lastUpdated"].as_u64().is_some_and(|t| t >= min_updated)
+                            {
+                                return g;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .unwrap()
+                }
+            };
+            let before = wait_ready(0).await;
+            assert_eq!(before["effectiveScope"], "all");
+            assert_eq!(before["total"], 1);
+            let calls = exec.commands.lock().await.len();
+            let options = json!({"scope":"mine","intervalSec":2,"stableSamples":1});
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            m.set_gpu_scope("mine", options.clone()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let after = m.gpu.lock().await.clone();
+            assert_eq!(after["effectiveScope"], "mine");
+            assert_eq!(after["lastUpdated"], before["lastUpdated"]);
+            assert_eq!(after["nextPollAt"], before["nextPollAt"]);
+            assert_eq!(exec.commands.lock().await.len(), calls);
+            if slurm {
+                assert_eq!(after["cards"][0]["jobId"], "9");
+                assert_eq!(
+                    after["cards"][0]["stableCount"],
+                    before["cards"][0]["stableCount"]
+                );
+            } else {
+                assert_eq!(after["total"], 0);
+            }
+            if slurm {
+                m.refresh_slurm().await;
+                let g = m.gpu.lock().await;
+                assert_eq!(g["total"], 0);
+                assert_eq!(g["nextPollAt"], before["nextPollAt"]);
+                assert_eq!(g["lastUpdated"], before["lastUpdated"]);
+            }
+            let calls = exec.commands.lock().await.len();
+            // Allow the original timer to expire naturally.
+            let next = wait_ready(before["nextPollAt"].as_u64().unwrap()).await;
+            assert!(
+                next["lastUpdated"].as_u64().unwrap() >= before["nextPollAt"].as_u64().unwrap()
+            );
+            assert!(exec.commands.lock().await.len() > calls);
+            assert_eq!(next["effectiveScope"], "mine");
+            let calls = exec.commands.lock().await.len();
+            m.set_gpu_scope(
+                "all",
+                json!({"scope":"all","intervalSec":2,"stableSamples":1}),
+            )
+            .await
+            .unwrap();
+            let all = wait_ready(0).await;
+            assert_eq!(all["effectiveScope"], "all");
+            assert_eq!(all["total"], 1);
+            assert!(exec.commands.lock().await[calls..]
+                .iter()
+                .any(|cmd| cmd == GPU_QUERY));
+            assert!(
+                all["nextPollAt"].as_u64().unwrap() >= all["lastUpdated"].as_u64().unwrap() + 2000
+            );
+            m.stop().await;
+            worker.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_switch_during_node_poll_does_not_restart_or_publish_all() {
+        let (m, exec) = harness().await;
+        m.refresh_gpu().await;
+        exec.commands.lock().await.clear();
+        exec.pause.store(true, Ordering::SeqCst);
+        let probe = tokio::spawn({
+            let m = m.clone();
+            async move { m.refresh_gpu().await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), exec.entered.notified())
+            .await
+            .unwrap();
+        m.set_gpu_scope("mine", json!({"scope":"mine"}))
+            .await
+            .unwrap();
+        exec.resume.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), probe)
+            .await
+            .unwrap()
+            .unwrap();
+        let g = m.gpu.lock().await;
+        assert_eq!(g["scopeMode"], "slurm-job");
+        assert_eq!(g["status"], "ready");
+        assert!(g["nextPollAt"].is_u64());
+        let commands = exec.commands.lock().await;
+        assert_eq!(
+            commands.iter().filter(|s| s.as_str() == GPU_QUERY).count(),
+            1
+        );
+        assert!(!commands.iter().any(|s| s.contains("srun")));
+    }
+
+    #[tokio::test]
+    async fn gpu_slurm_in_either_order() {
+        for first in [true, false] {
+            let exec = Fake::new();
+            exec.absent.store(true, Ordering::SeqCst);
+            let m = Monitor::new(
+                json!({"id":"x","username":"nobody","gpu":{}}),
+                exec.clone(),
+                Arc::new(|_, _| {}),
+            );
+            if first {
+                m.refresh_slurm().await;
+                m.refresh_gpu().await
+            } else {
+                m.refresh_gpu().await;
+                m.refresh_slurm().await;
+                assert!(m.gpu.lock().await["nextPollAt"].as_u64().unwrap() <= now());
+                m.refresh_gpu().await
+            }
+            let g = m.gpu.lock().await.clone();
+            assert_eq!(g["autoSwitchedToMine"], true);
+            assert_eq!(g["jobGpuStatus"], "no-running-jobs");
+            assert!(!exec
+                .commands
+                .lock()
+                .await
+                .iter()
+                .any(|s| s.starts_with("srun")));
+            m.set_gpu_scope("all", json!({"scope":"all"})).await.unwrap();
+            assert_eq!(m.gpu.lock().await["effectiveScope"], "all");
+        }
+    }
+    #[test]
+    fn scoped_jobs_and_ownership() {
+        let jobs = json!([{"id":"1","nodes":2,"nodeList":"gpu[01-02]"},{"id":"2","nodes":1,"nodeList":"gpu03"}]);
+        let probes = job_probes(jobs.as_array().unwrap()).unwrap();
+        assert_eq!(probes.len(), 2);
+        assert_eq!(
+            probes[0].command,
+            "srun --jobid=1 --overlap -N2 -n2 --ntasks-per-node=1 --label /usr/bin/env nvidia-smi"
+        );
+        assert_eq!(
+            probes[1].command,
+            "srun --jobid=2 --overlap -N1 -n1 --ntasks-per-node=1 --label /usr/bin/env nvidia-smi"
+        );
+        assert!(job_nodes("node;id,abc", 2).is_none());
+        assert!(job_probes(&[json!({"id":"1_[1-4]"})]).is_err());
+
+        // Interleaved --label output for 2-node job (including zero-padded rank and empty line).
+        let base = summary(true, false);
+        let mut interleaved = String::from("00:\n01:\n");
+        for line in base.lines() {
+            interleaved.push_str(&format!("00: {line}\n"));
+            interleaved.push_str(&format!("01: {line}\n"));
+        }
+        let (rows, ps, incomplete) = job_rows(&probes[0], "me", &interleaved, "", true).unwrap();
+        assert!(!incomplete);
+        assert_eq!(rows.len(), 16);
+        assert_eq!(rows[0]["uuid"], "job-1-r0-GPU-0");
+        assert_eq!(rows[0]["nodeName"], "gpu01");
+        assert_eq!(rows[8]["uuid"], "job-1-r1-GPU-0");
+        assert_eq!(rows[8]["nodeName"], "gpu02");
+        assert_eq!(rows[0]["uuid"], ps[0]["uuid"]);
+        assert_eq!(ps[0]["canStop"], false);
+        assert_eq!(ps[0]["isOwn"], true);
+        let uuids: HashSet<_> = rows.iter().map(|r| r["uuid"].clone()).collect();
+        assert_eq!(uuids.len(), 16);
+
+        // Single-node job with --label output maps nodeName and unique UUID.
+        let labeled_single: String = base.lines().map(|l| format!("0: {l}\n")).collect();
+        let (single_rows, _, single_incomplete) =
+            job_rows(&probes[1], "me", &labeled_single, "", true).unwrap();
+        assert!(!single_incomplete);
+        assert_eq!(single_rows.len(), 8);
+        assert_eq!(single_rows[0]["uuid"], "job-2-gpu03-GPU-0");
+        assert_eq!(single_rows[0]["nodeName"], "gpu03");
+
+        // Fallback unlabelled output parses as rank 0 (complete for K=1, incomplete for K=2).
+        let (fb_rows, _, fb_inc) = job_rows(&probes[1], "me", &base, "", true).unwrap();
+        assert!(!fb_inc);
+        assert_eq!(fb_rows.len(), 8);
+        let (fb2_rows, _, fb2_inc) = job_rows(&probes[0], "me", &base, "", true).unwrap();
+        assert!(fb2_inc);
+        assert_eq!(fb2_rows.len(), 8);
+
+        // Partial-rank failure preserves rank 0 GPUs while marking incomplete=true.
+        let partial_out = format!("{labeled_single}1: Failed to initialize NVML\n");
+        let (p_rows, _, p_inc) = job_rows(&probes[0], "me", &partial_out, "", false).unwrap();
+        assert!(p_inc);
+        assert_eq!(p_rows.len(), 8);
+        assert_eq!(p_rows[0]["nodeName"], "gpu01");
+
+        // Missing rank (only rank 0 responded on a 2-node job) preserves rank 0 and marks incomplete.
+        let (m_rows, _, m_inc) = job_rows(&probes[0], "me", &labeled_single, "", true).unwrap();
+        assert!(m_inc);
+        assert_eq!(m_rows.len(), 8);
+
+        // Per-rank CPU-only output succeeds with 0 GPUs without failing other ranks.
+        let mixed_out = format!("{labeled_single}1: No devices were found\n");
+        let (mix_rows, _, mix_inc) = job_rows(&probes[0], "me", &mixed_out, "", false).unwrap();
+        assert!(!mix_inc);
+        assert_eq!(mix_rows.len(), 8);
+
+        // Unexpandable multi-node hostlist falls back to node-<rank>.
+        let fallback_probe =
+            job_probes(&[json!({"id":"5","nodes":2,"nodeList":"unparsed;list"})]).unwrap();
+        let (fn_rows, _, fn_inc) =
+            job_rows(&fallback_probe[0], "me", &interleaved, "", true).unwrap();
+        assert!(!fn_inc);
+        assert_eq!(fn_rows[0]["nodeName"], "node-0");
+        assert_eq!(fn_rows[8]["nodeName"], "node-1");
+
+        let mut g = json!({"cards":[{"processes":[{"isOwn":true}]},{"processes":[{"username":"me"}],"idle":true},{"processes":[{"username":"someone"}]}]});
+        scope_state(&mut g, &json!({"scope":"mine"}), "user-process", "me");
+        assert_eq!(g["total"], 2);
+        assert_eq!(g["idleCount"], 1);
+    }
+
+    #[test]
+    fn slurm_query_timeout_tracks_refresh_interval_minus_five_seconds() {
+        assert_eq!(SLURM_INTERVAL_SEC, 30);
+        assert_eq!(slurm_query_timeout(SLURM_INTERVAL_SEC), Duration::from_secs(25));
+        assert_eq!(slurm_query_timeout(60), Duration::from_secs(55));
+        assert_eq!(slurm_query_timeout(10), Duration::from_secs(5));
+        assert_eq!(slurm_query_timeout(3), Duration::from_secs(5));
+        assert_eq!(command_timeout(SQUEUE_COMMAND, false), Duration::from_secs(25));
+        assert_eq!(command_timeout(SQUEUE_GPU_COMMAND, false), Duration::from_secs(25));
+        assert_eq!(
+            command_timeout("squeue -h -u tester -t R -o '%i|%j|%D|%N'", false),
+            Duration::from_secs(25)
+        );
+        assert_eq!(
+            command_timeout(
+                "srun --jobid=4201 --overlap -N2 -n2 --ntasks-per-node=1 --label /usr/bin/env nvidia-smi",
+                false
+            ),
+            Duration::from_secs(25)
+        );
+        assert_eq!(command_timeout(GPU_QUERY, false), Duration::from_secs(8));
+        assert_eq!(command_timeout("# Lion storage scan", true), Duration::from_secs(120));
     }
     #[tokio::test]
     async fn initializing_scope_never_waits_for_remote_queries() {
@@ -3823,5 +5632,570 @@ mod tests {
             .action("cleanup-tmp", &[preview["token"].clone()])
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn slurm_without_login_node_gpus_always_auto_switches_even_when_persisted_all() {
+        // Unprobed node (Null or blank unknown) must not be treated as no-GPU.
+        assert!(!has_no_node_gpu(&Value::Null));
+        assert!(!has_no_node_gpu(&blank_gpu(&json!({"scope":"all"}))));
+        assert_eq!(
+            gpu_scope(&json!({"scope":"all"}), true, &Value::Null, false),
+            "node"
+        );
+        assert_eq!(
+            gpu_scope(
+                &json!({"scope":"all"}),
+                true,
+                &blank_gpu(&json!({"scope":"all"})),
+                false
+            ),
+            "node"
+        );
+
+        struct NoGpuNodeExecutor {
+            gpu_error: &'static str,
+        }
+        #[async_trait::async_trait]
+        impl Executor for NoGpuNodeExecutor {
+            async fn exec(
+                &self,
+                command: &str,
+                _timeout: Duration,
+                _max_output: usize,
+            ) -> Result<CommandOutput, String> {
+                if command == GPU_QUERY || command == SUMMARY_QUERY {
+                    return Ok(CommandOutput {
+                        stdout: String::new(),
+                        stderr: self.gpu_error.into(),
+                        exit_code: Some(127),
+                    });
+                }
+                if command.starts_with("squeue -h") {
+                    return Ok(CommandOutput {
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        exit_code: Some(0),
+                    });
+                }
+                if command.starts_with("squeue") {
+                    return Ok(CommandOutput {
+                        stdout: queue(),
+                        stderr: String::new(),
+                        exit_code: Some(0),
+                    });
+                }
+                Err(format!("Unexpected command: {command}"))
+            }
+        }
+
+        for gpu_error in [
+            "No devices were found\n",
+            "bash: nvidia-smi: command not found\n",
+        ] {
+            for slurm_first in [true, false] {
+                let exec = Arc::new(NoGpuNodeExecutor { gpu_error });
+                // Simulate an existing profiles.json where scope was previously saved as "all".
+                let m = Monitor::new(
+                    json!({"id":"leonardo","username":"nobody","gpu":{"scope":"all","enabled":true,"intervalSec":5}}),
+                    exec,
+                    Arc::new(|_, _| {}),
+                );
+                if slurm_first {
+                    m.refresh_slurm().await;
+                    m.refresh_gpu().await;
+                } else {
+                    m.refresh_gpu().await;
+                    m.refresh_slurm().await;
+                    assert!(m.gpu.lock().await["nextPollAt"].as_u64().unwrap() <= now());
+                    m.refresh_gpu().await;
+                }
+                let g = m.gpu.lock().await.clone();
+                assert_eq!(g["scopeMode"], "slurm-job");
+                assert_eq!(g["effectiveScope"], "mine");
+                assert_eq!(g["autoSwitchedToMine"], true);
+                assert_eq!(g["jobGpuStatus"], "no-running-jobs");
+                assert!(m.slurm_without_node_gpu().await);
+
+                // Updating intervalSec with persisted scope:"all" must not flip out of slurm-job.
+                m.update_gpu(json!({"scope":"all","enabled":true,"intervalSec":10}))
+                    .await
+                    .unwrap();
+                assert_eq!(m.gpu.lock().await["scopeMode"], "slurm-job");
+                assert_eq!(m.gpu.lock().await["effectiveScope"], "mine");
+
+                // Clicking 全部 in-session applies temporary override; clicking 个人 clears it.
+                m.set_gpu_scope(
+                    "all",
+                    json!({"scope":"auto","enabled":true,"intervalSec":10}),
+                )
+                .await
+                .unwrap();
+                assert_eq!(m.gpu.lock().await["scopeMode"], "node");
+                assert_eq!(m.gpu.lock().await["effectiveScope"], "all");
+                m.refresh_gpu().await;
+                let empty = m.gpu.lock().await.clone();
+                assert_eq!(empty["status"], "ready");
+                assert_eq!(empty["total"], 0);
+                assert_eq!(empty["idleCount"], 0);
+                assert!(empty["error"].is_null());
+                assert_eq!(empty["nextPollAt"].as_u64().unwrap() - empty["lastUpdated"].as_u64().unwrap(), 10000);
+
+                m.set_gpu_scope(
+                    "mine",
+                    json!({"scope":"mine","enabled":true,"intervalSec":10}),
+                )
+                .await
+                .unwrap();
+                assert_eq!(m.gpu.lock().await["scopeMode"], "slurm-job");
+                assert_eq!(m.gpu.lock().await["effectiveScope"], "mine");
+                assert!(m.gpu.lock().await["nextPollAt"].as_u64().unwrap() <= now());
+            }
+        }
+
+        // When enabled == false and poll_slurm finishes after node GPU check, UI still jumps to mine.
+        let exec = Arc::new(NoGpuNodeExecutor {
+            gpu_error: "bash: nvidia-smi: command not found\n",
+        });
+        let m = Monitor::new(
+            json!({"id":"leonardo-paused","username":"nobody","gpu":{"scope":"all","enabled":false,"intervalSec":5}}),
+            exec,
+            Arc::new(|_, _| {}),
+        );
+        m.refresh_gpu().await;
+        assert_eq!(m.gpu.lock().await["effectiveScope"], "all");
+        m.refresh_slurm().await;
+        let g = m.gpu.lock().await.clone();
+        assert_eq!(g["scopeMode"], "slurm-job");
+        assert_eq!(g["effectiveScope"], "mine");
+        assert_eq!(g["autoSwitchedToMine"], true);
+        assert_eq!(g["status"], "paused");
+    }
+
+    #[test]
+    fn leonardo_verbatim_srun_env_output_and_cpu_only_env_errors() {
+        let probes = job_probes(&[json!({
+            "id": "620066",
+            "name": "train",
+            "nodes": 1,
+            "nodeList": "lrdn0951"
+        })])
+        .unwrap();
+        assert_eq!(
+            probes[0].command,
+            "srun --jobid=620066 --overlap -N1 -n1 --ntasks-per-node=1 --label /usr/bin/env nvidia-smi"
+        );
+
+        let leonardo_output = "\
+0: Tue Dec 29 15:10:02 2026
+0: +---------------------------------------------------------------------------------------+
+0: | NVIDIA-SMI 535.274.02             Driver Version: 535.274.02   CUDA Version: 12.2     |
+0: |-----------------------------------------+----------------------+----------------------+
+0: | GPU  Name                 Persistence-M | Bus-Id        Disp.A | Volatile Uncorr. ECC |
+0: | Fan  Temp   Perf          Pwr:Usage/Cap |         Memory-Usage | GPU-Util  Compute M. |
+0: |                                         |                      |               MIG M. |
+0: |=========================================+======================+======================|
+0: |   0  NVIDIA A100-SXM-64GB           On  | 00000000:1D:00.0 Off |                    0 |
+0: | N/A   34C    P0              59W / 470W |      0MiB / 65536MiB |      0%      Default |
+0: |                                         |                      |             Disabled |
+0: +-----------------------------------------+----------------------+----------------------+
+0: |   1  NVIDIA A100-SXM-64GB           On  | 00000000:56:00.0 Off |                    0 |
+0: | N/A   33C    P0              58W / 470W |      0MiB / 65536MiB |      0%      Default |
+0: |                                         |                      |             Disabled |
+0: +-----------------------------------------+----------------------+----------------------+
+0: |   2  NVIDIA A100-SXM-64GB           On  | 00000000:8F:00.0 Off |                    0 |
+0: | N/A   35C    P0              60W / 470W |      0MiB / 65536MiB |      0%      Default |
+0: |                                         |                      |             Disabled |
+0: +-----------------------------------------+----------------------+----------------------+
+0: |   3  NVIDIA A100-SXM-64GB           On  | 00000000:C8:00.0 Off |                    0 |
+0: | N/A   34C    P0              57W / 470W |      0MiB / 65536MiB |      0%      Default |
+0: |                                         |                      |             Disabled |
+0: +-----------------------------------------+----------------------+----------------------+
+0:
+0: +---------------------------------------------------------------------------------------+
+0: | Processes:                                                                            |
+0: |  GPU   GI   CI        PID   Type   Process name                            GPU Memory |
+0: |        ID   ID                                                             Usage      |
+0: |=======================================================================================|
+0: |  No running processes found                                                           |
+0: +---------------------------------------------------------------------------------------+
+";
+        let (rows, processes, incomplete) =
+            job_rows(&probes[0], "user", leonardo_output, "", true).unwrap();
+        assert!(!incomplete);
+        assert_eq!(rows.len(), 4);
+        assert!(processes.is_empty());
+        assert_eq!(rows[0]["name"], "NVIDIA A100-SXM-64GB");
+        assert_eq!(rows[0]["memoryUsedMiB"], 0.0);
+        assert_eq!(rows[0]["memoryTotalMiB"], 65536.0);
+        assert_eq!(rows[0]["utilization"], 0.0);
+        assert_eq!(rows[0]["nodeName"], "lrdn0951");
+        assert_eq!(rows[0]["uuid"], "job-620066-lrdn0951-GPU-0");
+        assert_eq!(rows[3]["uuid"], "job-620066-lrdn0951-GPU-3");
+
+        // CPU-only compute nodes where /usr/bin/env cannot find nvidia-smi must report 0 GPUs cleanly.
+        for err in [
+            "/usr/bin/env: 'nvidia-smi': No such file or directory\n",
+            "/usr/bin/env: \u{2018}nvidia-smi\u{2019}: No such file or directory\n",
+            "/usr/bin/env: nvidia-smi: No such file or directory\n",
+            "env: nvidia-smi: No such file or directory\n",
+        ] {
+            assert!(is_cpu_only_output(err), "should classify as cpu-only: {err}");
+            let (rows, procs, incomplete) =
+                job_rows(&probes[0], "user", "", &format!("0: {err}"), false).unwrap();
+            assert!(!incomplete);
+            assert!(rows.is_empty());
+            assert!(procs.is_empty());
+        }
+        assert!(!is_cpu_only_output("srun: fatal: Can not execute nvidia-smi"));
+    }
+
+    fn one_gpu_summary(util: u32, mem_used: u32) -> String {
+        format!(
+            "\
++---------------------------------------------------------------------------------------+
+| NVIDIA-SMI 535.274.02             Driver Version: 535.274.02   CUDA Version: 12.2     |
+|-----------------------------------------+----------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id        Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |         Memory-Usage | GPU-Util  Compute M. |
+|=========================================+======================+======================|
+|   0  NVIDIA A100-SXM-64GB           On  | 00000000:1D:00.0 Off |                    0 |
+| N/A   34C    P0              59W / 470W |   {mem_used:>4}MiB / 65536MiB |    {util:>3}%      Default |
++-----------------------------------------+----------------------+----------------------+
++---------------------------------------------------------------------------------------+
+| Processes:                                                                            |
+|  GPU   GI   CI        PID   Type   Process name                            GPU Memory |
+|=======================================================================================|
+|  No running processes found                                                           |
++---------------------------------------------------------------------------------------+
+"
+        )
+    }
+
+    #[tokio::test]
+    async fn batch_job_probing_uses_single_exec_for_ten_jobs_in_order() {
+        struct TenJobExecutor {
+            exec_count: AtomicUsize,
+            last_timeout: Mutex<Option<Duration>>,
+        }
+        #[async_trait::async_trait]
+        impl Executor for TenJobExecutor {
+            async fn exec(
+                &self,
+                command: &str,
+                timeout: Duration,
+                _max_output: usize,
+            ) -> Result<CommandOutput, String> {
+                self.exec_count.fetch_add(1, Ordering::SeqCst);
+                *self.last_timeout.lock().await = Some(timeout);
+                assert!(command.starts_with("# Lion job gpu batch v1\n"));
+                let nonce = re(r"__LION_JOB_([0-9a-fA-F]+)_START__")
+                    .captures(command)
+                    .unwrap()[1]
+                    .to_owned();
+                let job_re = re(r#"\( run_job ([1-9][0-9_+]*) (\d+) >"\$d/(\d+)\.out""#);
+                let mut stdout = String::new();
+                for cap in job_re.captures_iter(command) {
+                    let job_id: u32 = cap[1].parse().unwrap();
+                    let idx = &cap[3];
+                    let body: String = one_gpu_summary(job_id % 100, job_id * 10)
+                        .lines()
+                        .map(|line| format!("0: {line}\n"))
+                        .collect();
+                    stdout.push_str(&format!(
+                        "__LION_JOB_{nonce}_START__ {idx}\n{body}\n__LION_JOB_{nonce}_ERR__ {idx}\n\n__LION_JOB_{nonce}_END__ {idx} 0\n"
+                    ));
+                }
+                Ok(CommandOutput {
+                    stdout,
+                    stderr: String::new(),
+                    exit_code: Some(0),
+                })
+            }
+        }
+        let exec = Arc::new(TenJobExecutor {
+            exec_count: AtomicUsize::new(0),
+            last_timeout: Mutex::new(None),
+        });
+        let monitor = Monitor::new(
+            json!({"id":"leonardo","username":"me","gpu":{"scope":"mine"}}),
+            exec.clone(),
+            Arc::new(|_, _| {}),
+        );
+        let jobs: Vec<Value> = (101..=110)
+            .map(|id| json!({"id": id.to_string(), "name": format!("job-{id}"), "nodes": 1, "nodeList": format!("lrdn{id:04}")}))
+            .collect();
+        *monitor.running.lock().await = Some((now(), jobs));
+        let sample = monitor
+            .job_summary("me", &json!({"scope":"mine"}), &Value::Null, 0)
+            .await
+            .unwrap();
+        assert_eq!(exec.exec_count.load(Ordering::SeqCst), 1);
+        assert_eq!(sample["probedJobCount"], 10);
+        assert_eq!(sample["totalJobCount"], 10);
+        assert_eq!(sample["partial"], false);
+        assert_eq!(sample["jobGpuStatus"], "ready");
+        let cards = sample["cards"].as_array().unwrap();
+        assert_eq!(cards.len(), 10);
+        let ids: Vec<&str> = cards.iter().map(|c| c["jobId"].as_str().unwrap()).collect();
+        assert_eq!(
+            ids,
+            vec!["101", "102", "103", "104", "105", "106", "107", "108", "109", "110"]
+        );
+        // 10 jobs = 2 waves of 6 -> 2 * 15 + 10 = 40s batch timeout.
+        assert!(exec.last_timeout.lock().await.unwrap() >= Duration::from_secs(35));
+    }
+
+    #[tokio::test]
+    async fn batch_job_probing_preserves_succeeded_and_cpu_only_jobs_on_partial_failures() {
+        struct MixedBatchExecutor {
+            exec_count: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Executor for MixedBatchExecutor {
+            async fn exec(
+                &self,
+                command: &str,
+                _timeout: Duration,
+                _max_output: usize,
+            ) -> Result<CommandOutput, String> {
+                self.exec_count.fetch_add(1, Ordering::SeqCst);
+                let nonce = re(r"__LION_JOB_([0-9a-fA-F]+)_START__")
+                    .captures(command)
+                    .unwrap()[1]
+                    .to_owned();
+                let job_re = re(r#"\( run_job ([1-9][0-9_+]*) (\d+) >"\$d/(\d+)\.out""#);
+                let mut stdout = String::new();
+                for cap in job_re.captures_iter(command) {
+                    let job_id = &cap[1];
+                    let idx = &cap[3];
+                    let (out, err, rc) = match job_id {
+                        "1" => {
+                            let body = one_gpu_summary(42, 1024);
+                            let mut interleaved = String::new();
+                            for line in body.lines() {
+                                interleaved.push_str(&format!("0: {line}\n1: {line}\n"));
+                            }
+                            (interleaved, String::new(), 0)
+                        }
+                        "2" => (
+                            String::new(),
+                            "0: /usr/bin/env: 'nvidia-smi': No such file or directory\n".into(),
+                            127,
+                        ),
+                        "3" => (String::new(), String::new(), 124),
+                        "4" => (
+                            String::new(),
+                            "srun: error: Unable to create step for job 4\n".into(),
+                            1,
+                        ),
+                        "5" => {
+                            let body: String = one_gpu_summary(90, 4096)
+                                .lines()
+                                .map(|line| format!("0: {line}\n"))
+                                .collect();
+                            (body, String::new(), 0)
+                        }
+                        _ => unreachable!(),
+                    };
+                    stdout.push_str(&format!(
+                        "__LION_JOB_{nonce}_START__ {idx}\n{out}\n__LION_JOB_{nonce}_ERR__ {idx}\n{err}\n__LION_JOB_{nonce}_END__ {idx} {rc}\n"
+                    ));
+                }
+                Ok(CommandOutput {
+                    stdout,
+                    stderr: String::new(),
+                    exit_code: Some(0),
+                })
+            }
+        }
+        let exec = Arc::new(MixedBatchExecutor {
+            exec_count: AtomicUsize::new(0),
+        });
+        let monitor = Monitor::new(
+            json!({"id":"mixed","username":"me","gpu":{"scope":"mine"}}),
+            exec.clone(),
+            Arc::new(|_, _| {}),
+        );
+        *monitor.running.lock().await = Some((
+            now(),
+            vec![
+                json!({"id":"1","name":"multi","nodes":2,"nodeList":"gpu[01-02]"}),
+                json!({"id":"2","name":"cpu","nodes":1,"nodeList":"cpu01"}),
+                json!({"id":"3","name":"timeout","nodes":1,"nodeList":"gpu03"}),
+                json!({"id":"4","name":"failed","nodes":1,"nodeList":"gpu04"}),
+                json!({"id":"5","name":"ok","nodes":1,"nodeList":"gpu05"}),
+            ],
+        ));
+        let sample = monitor
+            .job_summary("me", &json!({"scope":"mine"}), &Value::Null, 0)
+            .await
+            .unwrap();
+        assert_eq!(exec.exec_count.load(Ordering::SeqCst), 1);
+        assert_eq!(sample["partial"], true);
+        assert_eq!(sample["probedJobCount"], 3);
+        assert_eq!(sample["totalJobCount"], 5);
+        assert_eq!(sample["jobGpuStatus"], "error");
+        assert_eq!(sample["status"], "ready");
+        assert_eq!(sample["error"], "远程指令执行超时");
+        let cards = sample["cards"].as_array().unwrap();
+        assert_eq!(cards.len(), 3);
+        assert_eq!(cards[0]["uuid"], "job-1-r0-GPU-0");
+        assert_eq!(cards[0]["nodeName"], "gpu01");
+        assert_eq!(cards[1]["uuid"], "job-1-r1-GPU-0");
+        assert_eq!(cards[1]["nodeName"], "gpu02");
+        assert_eq!(cards[2]["uuid"], "job-5-gpu05-GPU-0");
+        assert_eq!(cards[2]["nodeName"], "gpu05");
+    }
+
+    #[test]
+    fn batch_parser_handles_missing_newlines_and_spoofed_sentinels() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let output = format!(
+            "welcome banner noise\n\
+__LION_JOB_{nonce}_START__ 0\n\
+no-trailing-newline-stdout\n\
+__LION_JOB_deadbeef_ERR__ 0\n\
+__LION_JOB_deadbeef_END__ 0 0\n\
+__LION_JOB_{nonce}_ERR__ 1\n\
+__LION_JOB_{nonce}_END__ 0 0\n\
+__LION_JOB_{nonce}_ERR__ 0\n\
+no-trailing-newline-stderr\n\
+__LION_JOB_{nonce}_END__ 0 7\n\
+__LION_JOB_{nonce}_START__ 1\r\n\
+line1\r\n\
+line2\r\n\
+\r\n\
+__LION_JOB_{nonce}_ERR__ 1\r\n\
+\r\n\
+__LION_JOB_{nonce}_END__ 1 0\r\n"
+        );
+        let parsed = parse_job_batch_output(&output, nonce, 3);
+        assert_eq!(parsed.len(), 3);
+        let job0 = parsed[0].as_ref().unwrap();
+        assert_eq!(
+            job0.stdout,
+            format!(
+                "no-trailing-newline-stdout\n\
+__LION_JOB_deadbeef_ERR__ 0\n\
+__LION_JOB_deadbeef_END__ 0 0\n\
+__LION_JOB_{nonce}_ERR__ 1\n\
+__LION_JOB_{nonce}_END__ 0 0"
+            )
+        );
+        assert_eq!(job0.stderr, "no-trailing-newline-stderr");
+        assert_eq!(job0.exit_code, Some(7));
+        let job1 = parsed[1].as_ref().unwrap();
+        assert_eq!(job1.stdout, "line1\nline2\n");
+        assert_eq!(job1.stderr, "");
+        assert_eq!(job1.exit_code, Some(0));
+        assert!(parsed[2].is_none());
+    }
+
+    #[test]
+    fn build_job_batch_command_validates_inputs_and_executes_both_shell_branches() {
+        let probes = job_probes(&[
+            json!({"id":"101","nodes":1}),
+            json!({"id":"102_3","nodes":2}),
+            json!({"id":"103+1","nodes":1}),
+            json!({"id":"104","nodes":1}),
+            json!({"id":"105","nodes":1}),
+            json!({"id":"106","nodes":1}),
+            json!({"id":"107","nodes":1}),
+            json!({"id":"108","nodes":1}),
+        ])
+        .unwrap();
+        let nonce = "abcdef0123456789abcdef0123456789";
+        // Reject invalid nonce, invalid job ID, invalid node count.
+        assert!(build_job_batch_command(&probes, "not-hex!", 15).is_err());
+        assert!(build_job_batch_command(&probes, "", 15).is_err());
+        let mut bad_probe = probes[0].clone();
+        bad_probe.id = "101; id".into();
+        assert!(build_job_batch_command(&[bad_probe], nonce, 15).is_err());
+        let mut bad_nodes = probes[0].clone();
+        bad_nodes.node_count = 0;
+        assert!(build_job_batch_command(&[bad_nodes], nonce, 15).is_err());
+        let mut huge_nodes = probes[0].clone();
+        huge_nodes.node_count = 4097;
+        assert!(build_job_batch_command(&[huge_nodes], nonce, 15).is_err());
+
+        let script = build_job_batch_command(&probes, nonce, 15).unwrap();
+        assert!(script.starts_with("# Lion job gpu batch v1\n"));
+        assert!(script.contains("trap 'rm -rf \"$d\"' EXIT INT TERM"));
+        assert!(script.contains("timeout 15s srun --jobid=\"$1\""));
+        assert_eq!(script.matches("\n  wait\n").count(), 2);
+
+        // Execute the real generated script under sh/bash in BOTH mktemp-parallel and sequential fallback modes.
+        let shell_bin = if cfg!(windows) {
+            r"C:\Program Files\Git\bin\bash.exe"
+        } else {
+            "/bin/sh"
+        };
+        if !std::path::Path::new(shell_bin).is_file() {
+            return;
+        }
+        let stub = r#"
+timeout() { shift; "$@"; }
+srun() {
+  jobid=""
+  for a in "$@"; do
+    case "$a" in --jobid=*) jobid=${a#--jobid=} ;; esac
+  done
+  case "$jobid" in
+    101) printf '0: job-101-no-newline' ;;
+    102_3) printf '0: lineA\n1: lineB\n'; printf 'warn-no-newline' >&2; return 1 ;;
+    103+1) printf 'err-only\n' >&2; return 124 ;;
+    *) printf '0: ok-%s\n' "$jobid" ;;
+  esac
+}
+"#;
+        for fallback in [false, true] {
+            let prefix = if fallback {
+                format!("mktemp() {{ return 1; }}\n{stub}\n")
+            } else {
+                format!("{stub}\n")
+            };
+            let full_script = format!("{prefix}{script}");
+            let mut child = std::process::Command::new(shell_bin)
+                .args(if cfg!(windows) {
+                    vec!["--noprofile", "--norc", "-s"]
+                } else {
+                    vec!["-s"]
+                })
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            use std::io::Write;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(full_script.as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "fallback={fallback} stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let parsed = parse_job_batch_output(&stdout, nonce, probes.len());
+            assert_eq!(parsed.len(), 8);
+            assert_eq!(parsed[0].as_ref().unwrap().stdout, "0: job-101-no-newline");
+            assert_eq!(parsed[0].as_ref().unwrap().exit_code, Some(0));
+            assert_eq!(parsed[1].as_ref().unwrap().stdout, "0: lineA\n1: lineB\n");
+            assert_eq!(parsed[1].as_ref().unwrap().stderr, "warn-no-newline");
+            assert_eq!(parsed[1].as_ref().unwrap().exit_code, Some(1));
+            assert_eq!(parsed[2].as_ref().unwrap().stdout, "");
+            assert_eq!(parsed[2].as_ref().unwrap().stderr.trim(), "err-only");
+            assert_eq!(parsed[2].as_ref().unwrap().exit_code, Some(124));
+            for (i, id) in [(3, "104"), (4, "105"), (5, "106"), (6, "107"), (7, "108")] {
+                let item = parsed[i].as_ref().unwrap();
+                assert_eq!(item.stdout, format!("0: ok-{id}\n"));
+                assert_eq!(item.exit_code, Some(0));
+            }
+        }
     }
 }

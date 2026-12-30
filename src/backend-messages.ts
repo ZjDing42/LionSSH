@@ -1,6 +1,10 @@
 // Translate only app-authored presentation fields. Never pass terminal output,
 // user remarks, server names, paths, or raw command output through this helper.
 const exact = new Map<string, string>(`
+显卡范围|GPU scope
+显卡范围应为个人或全部|GPU scope must be Mine or All
+登录节点没有显卡，已自动切换到个人作业显卡|No login node GPUs detected. Switched to your job GPUs.
+Slurm 作业信息格式不正确|Invalid Slurm job information
 SSH 连接已建立|SSH connection established
 SSH 连接已关闭|SSH connection closed
 SSH 连接已断开|SSH connection disconnected

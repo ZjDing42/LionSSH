@@ -325,10 +325,37 @@ const connectionActive = computed(() => currentState.value && !['disconnected', 
 const gpu = computed(() => currentState.value?.gpu);
 const gpuUserNames = computed(() => new Map((gpu.value?.cards || []).map(card => [card.uuid, gpuUsers(card)])));
 function gpuOwners(card: GpuCard): string[] { return gpuUserNames.value.get(card.uuid) || []; }
+const multiNodeJobIds = computed(() => {
+    const nodesByJob = new Map<string, Set<string>>();
+    for (const card of gpu.value?.cards || []) {
+        if (!card.jobId || !card.nodeName) continue;
+        let nodes = nodesByJob.get(card.jobId);
+        if (!nodes) nodesByJob.set(card.jobId, nodes = new Set());
+        nodes.add(card.nodeName);
+    }
+    const result = new Set<string>();
+    for (const [jobId, nodes] of nodesByJob) {
+        if (nodes.size > 1) result.add(jobId);
+    }
+    for (const job of slurmJobs.value) {
+        if ((job.nodes ?? 1) > 1) result.add(job.id);
+    }
+    return result;
+});
+function jobGpuBadge(card: GpuCard): string {
+    if (!card.jobId) return '';
+    const isMultiNode = multiNodeJobIds.value.has(card.jobId) || /-r\d+-GPU-/.test(card.uuid);
+    return card.nodeName && isMultiNode ? `Job ${card.jobId} · ${card.nodeName}` : `Job ${card.jobId}`;
+}
 const openedGpu = computed(() => gpu.value?.cards.find(card => card.uuid === gpuProcessTarget.value?.uuid));
 watch(() => currentState.value?.status, status => { if (status !== 'connected') gpuProcessTarget.value = null; });
 const gpuAvailability = computed(() => currentState.value ? gpuAvailabilityFor(currentState.value) : 'unknown');
-const showGpuCard = computed(() => gpuAvailability.value === 'available');
+const showGpuCard = computed(() => gpuAvailability.value === 'available' || showSlurmCard.value);
+async function changeGpuScope(scope: 'mine' | 'all') {
+    const profile = selected.value;
+    if (!profile || !api) return;
+    await action('gpuSettings', async () => replaceProfile(await api.setGpuScope(profile.id, scope)));
+}
 const gpuDetecting = computed(() => ['loading', 'polling', 'checking'].includes(gpu.value?.status || ''));
 const gpuDetectionText = computed(() => {
     if (gpuDetecting.value)
@@ -722,7 +749,7 @@ function gpuAvailabilityFor(state: ServerState): NonNullable<ServerState['gpu'][
     return state.gpu.availability || (state.gpu.cards.length > 0 ? 'available' : 'unknown');
 }
 function sampleIsFresh(profile: Profile, state: ServerState): boolean {
-    return gpuAvailabilityFor(state) === 'available' && state.status === 'connected' && profile.gpu.enabled && Boolean(state.gpu.lastUpdated) && !state.gpu.error && !['error', 'stale', 'disabled', 'unknown', 'paused', 'unavailable'].includes(state.gpu.status);
+    return !state.gpu.partial && !state.gpu.ownershipUnknown && !(state.gpu.scopeMode === 'user-process' && state.gpu.processError) && gpuAvailabilityFor(state) === 'available' && state.status === 'connected' && profile.gpu.enabled && Boolean(state.gpu.lastUpdated) && !state.gpu.error && !['error', 'stale', 'disabled', 'unknown', 'paused', 'unavailable'].includes(state.gpu.status);
 }
 function statusLabel(status?: string): string {
     return ({ connected: t("已连接"), connecting: t("连接中"), reconnecting: t("恢复中"), recovering: t("恢复中"),
@@ -1457,18 +1484,27 @@ onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clock
         </section>
 
         <section v-if="showGpuCard" data-testid="gpu-card" class="gpu-card card">
-          <div class="section-heading"><div class="heading-label"><span class="section-icon purple"><Icon name="chip" :size="20" /></span><h2>{{ t('显卡监测') }}</h2><span class="light-tag">NVIDIA</span></div><div class="monitor-controls"><span class="switch-label">{{ t('自动检测') }}</span><button class="switch" :class="{ on: selected.gpu.enabled }" role="switch" :aria-checked="selected.gpu.enabled" :aria-label="t('自动检测显卡')" :disabled="busy.gpuSettings" @click="applyGpu({ enabled: !selected.gpu.enabled })"><span /></button><span class="control-divider" /><label class="interval-control">{{ t('每') }} <input data-testid="gpu-interval" v-model.number="pollInterval" type="number" min="2" max="300" step="1" :aria-label="t('显卡检测间隔秒数')" :disabled="busy.gpuSettings" @change="applyGpu({ intervalSec: Math.round(pollInterval) })" /> {{ t('秒') }}</label><button class="icon-button" data-testid="gpu-refresh" :title="t('立即刷新显卡状态')" :aria-label="t('立即刷新显卡状态')" :disabled="!connected || busy.refresh || ['loading', 'polling'].includes(gpu?.status || '')" @click="action('refresh', () => api!.refreshGpu(selected!.id))"><Icon name="refresh" :size="18" :class="{ spinning: ['loading', 'polling'].includes(gpu?.status || '') }" /></button></div></div>
+          <div class="section-heading"><div class="heading-label"><span class="section-icon purple"><Icon name="chip" :size="20" /></span><h2>{{ t('显卡监测') }}</h2><button
+            class="gpu-scope-toggle" data-testid="gpu-scope-toggle"
+            :aria-label="t('显卡查看范围') + ' · ' + (gpu?.effectiveScope === 'mine' ? t('个人') : t('全部'))"
+            :disabled="!connected || busy.gpuSettings"
+            @click="changeGpuScope(gpu?.effectiveScope === 'mine' ? 'all' : 'mine')">
+            {{ gpu?.effectiveScope === 'mine' ? t('个人') : t('全部') }}
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h12l-3-3M14 11H2l3 3" /></svg>
+          </button></div><div class="monitor-controls"><span class="switch-label">{{ t('自动检测') }}</span><button class="switch" :class="{ on: selected.gpu.enabled }" role="switch" :aria-checked="selected.gpu.enabled" :aria-label="t('自动检测显卡')" :disabled="busy.gpuSettings" @click="applyGpu({ enabled: !selected.gpu.enabled })"><span /></button><span class="control-divider" /><label class="interval-control">{{ t('每') }} <input data-testid="gpu-interval" v-model.number="pollInterval" type="number" min="2" max="300" step="1" :aria-label="t('显卡检测间隔秒数')" :disabled="busy.gpuSettings" @change="applyGpu({ intervalSec: Math.round(pollInterval) })" /> {{ t('秒') }}</label><button class="icon-button" data-testid="gpu-refresh" :title="t('立即刷新显卡状态')" :aria-label="t('立即刷新显卡状态')" :disabled="!connected || busy.refresh || ['loading', 'polling'].includes(gpu?.status || '')" @click="action('refresh', () => api!.refreshGpu(selected!.id))"><Icon name="refresh" :size="18" :class="{ spinning: ['loading', 'polling'].includes(gpu?.status || '') }" /></button></div></div>
+          <div v-if="gpu?.partial && gpu.scopeMode === 'slurm-job'" class="gpu-warning">{{ t('作业显卡采样不完整，已检查 {done}/{total} 个作业', { done: gpu.probedJobCount || 0, total: gpu.totalJobCount || 0 }) }}</div>
+          <div v-if="gpu?.scopeMode === 'user-process' && gpu.ownershipUnknown" class="gpu-warning">{{ t('无法读取进程归属，个人显卡结果未确认') }}</div>
           <div class="gpu-summary-row"><div class="gpu-count"><span class="gpu-count-label">{{ hasGpuSample ? (gpuFresh ? gpu?.initialConfirming ? t("正在确认空闲") : t("可用算力") : t("上次采样")) : t("等待采样") }}</span><div class="gpu-number"><strong>{{ hasGpuSample && !gpu?.initialConfirming ? gpu?.idleCount : '—' }}</strong><span>/ {{ hasGpuSample ? gpu?.total : '—' }} <small>{{ t('张空闲') }}</small></span></div><p v-if="gpuSampleNotice">{{ gpuSampleNotice }}</p></div><div class="poll-clock"><span class="clock-circle gpu-progress-ring" :class="{ paused: !gpuTimerActive, sampling: gpuTimerSampling }" data-testid="gpu-progress-ring" :data-progress="gpuTimerProgress.toFixed(4)" :data-sampling="gpuTimerSampling" aria-hidden="true">
                 <svg width="44" height="44" viewBox="0 0 44 44"><circle class="gpu-progress-track" cx="22" cy="22" r="18" pathLength="100" /><circle class="gpu-progress-value" cx="22" cy="22" r="18" pathLength="100" transform="rotate(-90 22 22)" :stroke-dasharray="gpuTimerSampling ? '25 100' : `${gpuTimerProgress * 100} 100`" :stroke-linecap="gpuTimerSampling || gpuTimerProgress > 0 ? 'round' : 'butt'" /></svg>
                 <Icon class="gpu-progress-center" name="clock" :size="19" />
               </span><div><span class="clock-label">{{ t('下一次检测') }}</span><strong data-testid="gpu-countdown">{{ countdown }}</strong><small>{{ t('更新于') }} {{ timeText(gpu?.lastUpdated) }}</small></div></div></div>
-          <div v-if="gpu?.error" class="gpu-warning"><Icon name="alert" :size="16" />{{ message(gpu.error) }}<span v-if="hasGpuSample"> {{ t('· 当前展示上次结果') }}</span></div>
+          <div v-if="gpu?.error && !(showSlurmCard && (gpu.availability === 'absent' || gpu.availability === 'unavailable'))" class="gpu-warning"><Icon name="alert" :size="16" />{{ message(gpu.error) }}<span v-if="hasGpuSample"> {{ t('· 当前展示上次结果') }}</span></div>
           <div class="gpu-bottom"><div class="gpu-rule-note"><i class="status-dot" :class="gpuFresh ? 'positive' : 'neutral'" /><span>{{ gpuFresh ? t("采样正常") : hasGpuSample ? t("结果待更新") : t("尚无显卡数据") }}</span><span class="rule-divider">·</span><button class="text-button muted" @click="showGpuRules = !showGpuRules">{{ t('空闲判定规则') }}<Icon name="down" :size="12" :class="{ rotated: showGpuRules }" /></button></div><button class="text-button" :disabled="!gpu?.cards.length" @click="expandedGpu = !expandedGpu">{{ expandedGpu ? t("收起显卡详情") : t("查看显卡详情") }}<Icon name="down" :size="14" :class="{ rotated: expandedGpu }" /></button></div>
           <form v-if="showGpuRules" class="gpu-rules" @submit.prevent="applyGpu(gpuRules)"><label>{{ t('利用率 ≤') }}<span><input v-model.number="gpuRules.idleUtil" type="number" min="0" max="100" required /> %</span></label><label>{{ t('已用显存 ≤') }}<span><input v-model.number="gpuRules.idleMemoryMiB" type="number" min="0" max="131072" required /> MiB</span></label><label>{{ t('连续确认') }}<span><input v-model.number="gpuRules.stableSamples" type="number" min="1" max="10" required /> {{ t('次') }}</span></label><div class="rule-help">{{ t('同时要求没有计算进程。显示进程的少量占用允许存在。') }}</div><button class="button secondary small" type="submit" :disabled="busy.gpuSettings">{{ t('保存规则') }}</button></form>
           <div v-if="expandedGpu && gpu?.cards.length" class="gpu-detail-grid">
             <div v-for="card in gpu.cards" :key="card.uuid || card.index" class="gpu-detail gpu-detail-interactive" :class="{ idle: card.idle && gpuFresh }">
               <button class="gpu-detail-open" type="button" :aria-label="t('查看 GPU {index} 进程', { index: card.index })" @click="openGpuProcesses(card, $event)" />
-              <div class="gpu-detail-heading"><span>GPU {{ card.index }}</span><GpuUserBadge :users="gpuOwners(card)" /><span class="mini-badge" :class="card.idle && gpuFresh ? 'positive' : card.idle ? 'neutral' : 'pending'">{{ cardLabel(card) }}</span></div>
+              <div class="gpu-detail-heading"><span>GPU {{ card.index }}</span><span v-if="card.jobId" class="mini-badge job-gpu" :title="[card.jobName, card.nodeName].filter(Boolean).join(' · ')">{{ jobGpuBadge(card) }}</span><GpuUserBadge :users="gpuOwners(card)" /><span class="mini-badge" :class="card.idle && gpuFresh ? 'positive' : card.idle ? 'neutral' : 'pending'">{{ cardLabel(card) }}</span></div>
               <strong>{{ card.name }}</strong>
               <div class="gpu-metrics">
                 <div class="gpu-metric utilization-metric">

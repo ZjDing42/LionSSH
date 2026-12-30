@@ -240,6 +240,7 @@ test('GPU CSV monitoring confirms idle cards, falls back to summary, and keeps d
     ],
   });
   const { backend, ssh } = await fixture(t, {
+    squeueResponse: { stderr: 'squeue: command not found\n', exitCode: 127 },
     response: command => command === 'nvidia-smi' ? summary : undefined,
     summaryOutput: makeSummary({ cards: summaryCards.map((card, index) => {
       if (index === 0) return { ...card, name: 'NVIDIA RTX PRO 5000 Blac...', busId: '00000000:AB:00.0' };
@@ -254,7 +255,7 @@ test('GPU CSV monitoring confirms idle cards, falls back to summary, and keeps d
       return `LION_GPU_PROCESSES_V1\t1000\n${pids.split(',').map(pid => `PROCESS\t${pid}\t1000\ttester\t60\t777\n`).join('')}END\n`;
     },
   });
-  const gpu = { enabled: true, intervalSec: 2, idleUtil: 5, idleMemoryMiB: 512, stableSamples: 2 };
+  const gpu = { scope: 'all', enabled: true, intervalSec: 2, idleUtil: 5, idleMemoryMiB: 512, stableSamples: 2 };
   const input = profile(ssh, { autoReconnect: false, gpu });
   await connect(backend, input);
   const state = await backend.state(input.id, value => value.gpu.status === 'ready' && value.gpu.idleCount === 1, 'initial stable idle GPU samples');
@@ -485,6 +486,152 @@ test('forwarding-only diagnostics disable all remote execution channels', integr
   const { backend, ssh } = await fixture(t, {}, { env: { LION_SLURM_DISABLED: '1', LION_STORAGE_DISABLED: '1' } });
   const input = profile(ssh, { autoReconnect: false }); await connect(backend, input);
   await delay(350); assert.deepEqual(ssh.stats.allCommands, []);
+});
+
+for (const slurm of [false, true]) {
+  test(`GPU scope reuses the node deadline and SSH sample (Slurm=${slurm})`, integration, async t => {
+    const { backend, ssh } = await fixture(t, {
+      squeueResponse: slurm ? mineQueue : { stderr: 'squeue: command not found\n', exitCode: 127 },
+      gpuRows: '0, GPU-test, NVIDIA Test, 24576, 1024, 50\n',
+      summaryOutput: makeSummary({
+        cards: [{ index: 0, name: 'NVIDIA Test', memoryUsedMiB: 1024, memoryTotalMiB: 24576, utilization: 50 }],
+        processes: [{ index: 0, pid: 4242, type: 'C', name: 'training', memory: 1024 }],
+      }),
+      gpuProcessResponse: () => 'LION_GPU_PROCESSES_V1\t1000\nPROCESS\t4242\t1000\ttester\t60\t777\nEND\n',
+    });
+    const input = profile(ssh, { gpu: { enabled: true, scope: 'mine', intervalSec: 10, stableSamples: 1 } });
+    await connect(backend, input);
+    const { gpu: before } = await backend.state(input.id, s => s.gpu.status === 'ready'
+      && s.slurm.availability === (slurm ? 'available' : 'unavailable'));
+    assert.equal(before.effectiveScope, 'all');
+    assert.equal(before.total, 1);
+    const counts = () => [ssh.stats.commands.length, ssh.stats.slurmCommands.length];
+    const initial = counts();
+    await delay(400);
+    await backend.invoke('set-gpu-scope', input.id, 'mine');
+    const { gpu: mine } = await backend.state(input.id, s => s.gpu.effectiveScope === 'mine' && s.gpu.status === 'ready');
+    assert.equal(mine.lastUpdated, before.lastUpdated);
+    assert.equal(mine.nextPollAt, before.nextPollAt);
+    assert.equal(mine.total, slurm ? 0 : 1);
+    await delay(500);
+    assert.deepEqual(counts(), initial, 'no new node or Slurm commands before the deadline');
+    await backend.invoke('set-gpu-scope', input.id, 'all');
+    const { gpu: all } = await backend.state(input.id, s => s.gpu.effectiveScope === 'all'
+      && s.gpu.status === 'ready' && s.gpu.lastUpdated > before.lastUpdated);
+    assert.ok(all.nextPollAt > before.nextPollAt);
+    assert.ok(ssh.stats.commands.length > initial[0]);
+  });
+}
+
+for (const empty of [true, false]) {
+  test('Slurm automatically monitors personal GPUs with ' + (empty ? 'zero jobs' : 'a running job'), integration, async t => {
+    const { backend, ssh } = await fixture(t, {
+      response: { stdout: 'No devices were found\n', exitCode: 6 },
+      squeueResponse: empty ? mineQueue.split('\n')[0] + '\n' : mineQueue,
+      runningQueue: empty ? '' : require('./helpers/slurm-output.cjs').runningQueue
+    });
+    const input = profile(ssh, { gpu: { enabled: true, intervalSec: 5 } });
+    await connect(backend, input);
+    const {gpu} = await monitors(backend, input.id, s => s.gpu.jobGpuStatus === (empty ? 'no-running-jobs' : 'ready'));
+    assert.equal(gpu.autoSwitchedToMine, true);
+    assert.equal(gpu.effectiveScope, 'mine');
+    assert.equal(gpu.probedJobCount, empty ? 0 : 1);
+    const probes = ssh.stats.slurmCommands.filter(c => c.startsWith('srun '));
+    if (empty) assert.deepEqual(probes, []);
+    else {
+      assert.equal(gpu.cards.length, 16);
+      assert.ok(gpu.cards.every(c => c.jobId === '4201' && c.source === 'slurm-job'));
+      assert.deepEqual(new Set(gpu.cards.map(c => c.nodeName)), new Set(['gpu01', 'gpu02']));
+      assert.equal(new Set(gpu.cards.map(c => c.uuid)).size, 16);
+      assert.deepEqual(probes, ['srun --jobid=4201 --overlap -N2 -n2 --ntasks-per-node=1 --label /usr/bin/env nvidia-smi']);
+    }
+    assert.deepEqual(ssh.stats.rejectedCommands, []);
+  });
+}
+
+test('Slurm single-node and multi-node partial-rank GPU probes demultiplex --label cleanly', integration, async t => {
+  const rank0Summary = makeSummary({
+    cards: [{ index: 0, name: 'NVIDIA A100-SXM4-64GB', memoryUsedMiB: 1024, memoryTotalMiB: 65536, utilization: 80 }],
+    processes: [{ index: 0, pid: 5001, type: 'C', name: 'python', memory: 1024 }],
+  });
+  const label = (rank, text) => text.trimEnd().split('\n').map(line => `${rank}: ${line}`).join('\n') + '\n';
+  const { backend, ssh } = await fixture(t, {
+    response: { stdout: 'No devices were found\n', exitCode: 6 },
+    squeueResponse: 'PRIORITY|JOBID|PARTITION|USER|ST|TIME|NODES|NODELIST(REASON)|NAME\n3427|4201|gpu|tester|R|1:02:03|1|gpu05|train_single\n3426|4209|gpu|tester|R|0:10:00|2|gpu[10-11]|train_multi\n',
+    runningQueue: '4201|train_single|1|gpu05\n4209|train_multi|2|gpu[10-11]\n',
+    jobGpuResponse: command => {
+      if (command.includes('--jobid=4201 ')) {
+        return label(0, rank0Summary);
+      }
+      if (command.includes('--jobid=4209 ')) {
+        return {
+          stdout: label(0, rank0Summary),
+          stderr: '1: Failed to initialize NVML\n',
+          exitCode: 1,
+        };
+      }
+      return { stderr: 'unexpected srun', exitCode: 1 };
+    },
+  });
+  const input = profile(ssh, { gpu: { enabled: true, intervalSec: 5 } });
+  await connect(backend, input);
+  const { gpu } = await monitors(backend, input.id, s => s.gpu.totalJobCount === 2 && s.gpu.cards.length === 2);
+  assert.equal(gpu.partial, true);
+  assert.equal(gpu.probedJobCount, 1);
+  assert.equal(gpu.totalJobCount, 2);
+  const single = gpu.cards.find(c => c.jobId === '4201');
+  const partialMulti = gpu.cards.find(c => c.jobId === '4209');
+  assert.ok(single && partialMulti);
+  assert.equal(single.nodeName, 'gpu05');
+  assert.equal(single.uuid, 'job-4201-gpu05-GPU-0');
+  assert.equal(partialMulti.nodeName, 'gpu10');
+  assert.equal(partialMulti.uuid, 'job-4209-r0-GPU-0');
+  const batchProbes = ssh.stats.slurmCommands.filter(c => c.startsWith('# Lion job gpu batch v1\n'));
+  const directProbes = ssh.stats.slurmCommands.filter(c => c.startsWith('srun '));
+  assert.ok(batchProbes.length >= 1, 'multiple jobs must use single-channel batching');
+  assert.deepEqual(directProbes, [], 'multiple jobs must not open per-job srun SSH channels');
+  assert.ok(batchProbes[0].includes('run_job 4201 1'));
+  assert.ok(batchProbes[0].includes('run_job 4209 2'));
+  assert.deepEqual(ssh.stats.rejectedCommands, []);
+});
+
+test('Slurm multi-job GPU probing batches 8 running jobs into one SSH channel', integration, async t => {
+  const jobIds = Array.from({ length: 8 }, (_, idx) => String(620001 + idx));
+  const label = (rank, text) => text.trimEnd().split('\n').map(line => `${rank}: ${line}`).join('\n') + '\n';
+  const squeueRows = jobIds
+    .map((id, idx) => `${3000 + idx}|${id}|boost_usr_prod|tester|R|0:15:00|1|lrdn0${100 + idx}|train_${idx}`)
+    .join('\n');
+  const runningRows = jobIds
+    .map((id, idx) => `${id}|train_${idx}|1|lrdn0${100 + idx}`)
+    .join('\n') + '\n';
+  const { backend, ssh } = await fixture(t, {
+    response: { stderr: 'bash: nvidia-smi: command not found\n', exitCode: 127 },
+    squeueResponse: `PRIORITY|JOBID|PARTITION|USER|ST|TIME|NODES|NODELIST(REASON)|NAME\n${squeueRows}\n`,
+    runningQueue: runningRows,
+    jobGpuResponse: command => {
+      const match = /--jobid=(\d+)/.exec(command);
+      const id = Number(match?.[1] || 0);
+      const summary = makeSummary({
+        cards: [{ index: 0, name: 'NVIDIA A100-SXM-64GB', memoryUsedMiB: (id % 100) * 100, memoryTotalMiB: 65536, utilization: id % 100 }],
+        processes: [],
+      });
+      return label(0, summary);
+    },
+  });
+  const input = profile(ssh, { gpu: { enabled: true, intervalSec: 60 } });
+  await connect(backend, input);
+  const { gpu } = await monitors(backend, input.id, s => s.gpu.jobGpuStatus === 'ready' && s.gpu.cards.length === 8);
+  assert.equal(gpu.autoSwitchedToMine, true);
+  assert.equal(gpu.effectiveScope, 'mine');
+  assert.equal(gpu.partial, false);
+  assert.equal(gpu.probedJobCount, 8);
+  assert.equal(gpu.totalJobCount, 8);
+  assert.deepEqual(gpu.cards.map(c => c.jobId), jobIds);
+  const batchProbes = ssh.stats.slurmCommands.filter(c => c.startsWith('# Lion job gpu batch v1\n'));
+  const directProbes = ssh.stats.slurmCommands.filter(c => c.startsWith('srun '));
+  assert.equal(batchProbes.length, 1, 'all 8 jobs must be probed in exactly one SSH exec channel');
+  assert.deepEqual(directProbes, []);
+  assert.deepEqual(ssh.stats.rejectedCommands, []);
 });
 
 test('Codex RPC stays profile-scoped and connecting never starts a remote installation', integration, async t => {

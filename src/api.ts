@@ -69,6 +69,7 @@ function createTauriApi(): LionApi {
     openUpdateDownload: () => request('open-update-download'),
     openWebLink: url => request('open-web-link', url),
     onUpdate: callback => subscribe('lion:update', callback),
+    setGpuScope: (id, scope) => request('set-gpu-scope', id, scope),
     setTheme: preference => request('set-theme', preference),
     setSkin: skin => request('set-skin', skin),
     pickBackgroundImage: () => request('pick-background-image'),

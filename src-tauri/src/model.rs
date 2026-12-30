@@ -77,6 +77,7 @@ fn fallback(value: &Value, default: &str) -> Value {
 pub fn gpu_settings(input: &Value) -> Result<Value, String> {
     Ok(json!({
         "enabled": input["enabled"] != false,
+        "scope": match input["scope"].as_str(){Some(s @ ("mine"|"all"))=>s,_=>"auto"},
         "intervalSec": number(&input["intervalSec"], 5, 2, 300, "检测间隔")?,
         "idleUtil": number(&input["idleUtil"], 5, 0, 100, "空闲利用率阈值")?,
         "idleMemoryMiB": number(&input["idleMemoryMiB"], 512, 0, 1_048_576, "空闲显存阈值")?,
@@ -150,6 +151,9 @@ pub fn normalize_profile(input: &Value) -> Result<Value, String> {
         "gpu": gpu_settings(&input["gpu"])?,
         "tunnels": tunnels
     });
+    if input["gpu"].get("scope").is_none() {
+        profile["gpu"].as_object_mut().unwrap().remove("scope");
+    }
     if let Some(value) = input.get("jumpHosts").filter(|v| !v.is_null()) {
         let values = value.as_array().ok_or("跳板机配置格式不正确")?;
         let mut ids = HashSet::new();
@@ -242,8 +246,7 @@ pub fn blank_state(profile: &Value) -> Value {
         .unwrap_or_default();
     json!({
         "profileId": profile["id"], "status": "disconnected",
-        "gpu": { "status": "unknown", "availability": "unknown", "availabilityReason": null, "availabilityCheckedAt": null,
-            "cards": [], "idleCount": 0, "total": 0, "lastUpdated": null, "nextPollAt": null, "intervalSec": profile["gpu"]["intervalSec"] },
+         "gpu":crate::monitor::blank_gpu(&profile["gpu"]),
         "slurm": { "availability": "unknown", "status": "unknown", "scope": "mine", "jobs": [], "lastUpdated": null,
             "nextPollAt": null, "intervalSec": 30, "error": null, "availabilityReason": null },
         "storage": { "status": "unknown", "homePath": home_path, "homeBytes": null, "tmpBytes": null, "totalBytes": null,
