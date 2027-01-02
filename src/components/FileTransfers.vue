@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import Icon from './Icon.vue';
-import { t } from '../i18n';
+import { message, t } from '../i18n';
 import type { LionApi, Profile } from '../types';
 import type { FileTransfer } from '../file-types';
 const props = defineProps<{ tasks: FileTransfer[]; profileId: string; profiles: Profile[]; api: LionApi | undefined; disabled?: boolean }>();
@@ -90,17 +90,17 @@ onBeforeUnmount(() => { clearInterval(metricsTimer); });
   <section v-if="visible" class="file-transfers" data-testid="file-transfers" :aria-label="t('文件传输')">
     <header><span><Icon name="exchange" :size="15" />{{ t('文件传输') }} <small>{{ activeCount }}</small></span><span>{{ size(totalSpeed) }}/s</span></header>
     <div class="file-transfers-scroll"><table><thead><tr><th>{{ t('名称') }}</th><th>{{ t('状态') }}</th><th>{{ t('进度') }}</th><th>{{ t('已传 / 大小') }}</th><th>{{ t('来源路径') }}</th><th>↔</th><th>{{ t('目标路径') }}</th><th>{{ t('速度') }}</th><th>{{ t('已耗时') }}</th><th>{{ t('预计剩余') }}</th></tr></thead>
-      <tbody><tr v-for="task in tasks" :key="task.id" :class="{ failed: task.status === 'failed', conflict: task.status === 'conflict' }" tabindex="0" :data-transfer-id="task.id" :title="task.error || task.currentPath" @contextmenu="openContext($event, task)" @keydown.shift.f10.prevent="openContext($event, task)">
+      <tbody><tr v-for="task in tasks" :key="task.id" :class="{ failed: task.status === 'failed', conflict: task.status === 'conflict' }" tabindex="0" :data-transfer-id="task.id" :title="message(task.error) || task.currentPath" @contextmenu="openContext($event, task)" @keydown.shift.f10.prevent="openContext($event, task)">
         <td class="transfer-name">{{ transferName(task) }}</td><td>{{ t(labels[task.status]) }}</td><td><div class="transfer-meter"><span :style="{ width: `${progress(task)}%` }" /></div><small>{{ progress(task).toFixed(1) }}%</small></td><td>{{ size(task.transferred) }} / {{ size(task.total) }}</td><td class="transfer-path" :title="sourceLocation(task)">{{ sourceLocation(task) }}</td><td><Icon :name="task.direction === 'upload' ? 'upload' : task.direction === 'download' ? 'download' : 'copy'" :size="14" /></td><td class="transfer-path" :title="targetLocation(task)">{{ targetLocation(task) }}</td><td>{{ size(displayedMetrics(task).speed) }}/s</td><td>{{ seconds(task.elapsed) }}</td><td>{{ seconds(displayedMetrics(task).remaining) }}</td>
       </tr></tbody></table></div>
     <Teleport to="body"><div v-if="context" class="transfer-menu-backdrop" :inert="disabled" @pointerdown.self="context = null" @contextmenu.prevent="context = null"><div ref="contextMenu" class="files-context" role="menu" :style="{ left: `${context.x}px`, top: `${context.y}px`, visibility: context.ready ? 'visible' : 'hidden' }">
       <template v-if="context.task.status === 'conflict'"><button role="menuitem" @click="control(context.task, 'resolve', 'overwrite')">{{ t('覆盖') }}</button><button role="menuitem" @click="control(context.task, 'resolve', 'skip')">{{ t('跳过') }}</button><button role="menuitem" @click="control(context.task, 'resolve', 'keep')">{{ t('保留两份') }}</button><button role="menuitemcheckbox" :aria-checked="all" @click="all = !all"><span>{{ all ? '✓' : '○' }}</span>{{ t('应用到本批次') }}</button><hr /></template>
       <button v-if="['running', 'queued', 'scanning', 'waiting'].includes(context.task.status)" role="menuitem" @click="control(context.task, 'pause')">{{ t('暂停') }}</button>
-      <button v-if="context.task.status === 'paused'" role="menuitem" @click="control(context.task, 'resume')">{{ t('继续') }}</button>
+      <button v-if="context.task.status === 'paused' && !context.task.requiresNewDrag" role="menuitem" @click="control(context.task, 'resume')">{{ t('继续') }}</button>
       <button v-if="context.task.status === 'failed'" role="menuitem" @click="control(context.task, 'retry')">{{ t('失败重试') }}</button>
       <button v-if="!terminal(context.task)" role="menuitem" @click="control(context.task, 'cancel')">{{ t('取消传输') }}</button>
       <button v-if="terminal(context.task)" role="menuitem" @click="control(context.task, 'dismiss')">{{ t('清除记录') }}</button>
-      <p v-if="context.task.error" class="transfer-menu-error">{{ context.task.error }}</p>
+      <p v-if="context.task.error" class="transfer-menu-error">{{ message(context.task.error) }}</p>
     </div></div></Teleport>
   </section>
 </template>

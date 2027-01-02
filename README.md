@@ -75,6 +75,7 @@ Open **Tools → File manager** on a device to browse over SFTP using its existi
 - The upload icon offers files or folders; the download button selects a local directory. Only the file tree accepts external drops, highlighting the destination folder. Drag out to download. Copy/paste works within and between servers.
 - Drag within the tree to move after confirming source and destination paths. Delete via the toolbar, context menu or Delete key after confirmation. Clicking tree whitespace clears selection and commits an inline name; an empty name cancels creation.
 - The transfer panel shows bytes, progress, speed, elapsed time and ETA; speed and ETA refresh once per second. Right-click to pause, resume, cancel, retry or resolve name conflicts. Interrupted transfers resume after reconnecting within the current app session; the panel hides when all transfers finish.
+- Transfers check the original SSH host, port, username and jump hosts on reconnect. If they change, reconnect to the original server and resume. Cancel and re-add unfinished transfers from older versions that lack this information.
 
 Text editing supports UTF-8 and BOM-marked UTF-16 up to 5 MiB; image previews support up to 20 MiB. Larger files can still be transferred. Native drag-out uses Windows virtual files, macOS file promises and Linux URI drops. Windows/Linux drag-out requires local temporary space and shows “Drop destination folder” in the queue. Use the download button for symbolic links or paths exceeding Windows virtual-file descriptor limits.
 
@@ -82,7 +83,7 @@ Tool panels use the available window width with fixed side margins. Personal sto
 
 ## Download
 
-**[Download the latest release](https://github.com/ZjDing42/LionSSH/releases/latest)** · [v1.17.1 release notes](.github/release-notes/v1.17.1.md)
+**[Download the latest release](https://github.com/ZjDing42/LionSSH/releases/latest)** · [v1.17.2 release notes](.github/release-notes/v1.17.2.md)
 
 | Platform | Package |
 | --- | --- |

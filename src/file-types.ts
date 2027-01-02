@@ -3,6 +3,7 @@ export interface FileListing { path: string; entries: FileEntry[] }
 export interface FileContent { kind: 'text' | 'image'; text?: string; data?: string; encoding?: string; revision?: string; size: number }
 export interface FileLocation { profileId: string | null; path: string }
 export interface FileTransfer {
+  requiresNewDrag?: boolean;
   sourceCount?: number;
   conflictId?: string;
   currentSource?: string;

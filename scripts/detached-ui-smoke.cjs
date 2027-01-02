@@ -940,10 +940,13 @@ const root = path.resolve(__dirname, '..');
     await content.press('Shift+End');
     assert.notEqual(await filesPage.locator('.cm-selectionBackground').first().evaluate(el => getComputedStyle(el).backgroundColor), 'rgba(0, 0, 0, 0)');
     await clearDetachedAppearance(filesPage);
+    await content.press('Control+End');
+    await filesPage.keyboard.insertText('-last');
+    // Request a flush immediately, without waiting for the debounced auto-snapshot.
     await filesPage.evaluate(() => window.detachedMock.emitCloseRequest('tok-close-1'));
     await filesPage.waitForFunction(() => window.detachedMock.calls.some(c => c[0] === 'ackDetachedFlush' && c[1] === 'tok-close-1'));
     const ackCall = await filesPage.evaluate(() => window.detachedMock.calls.find(c => c[0] === 'ackDetachedFlush' && c[1] === 'tok-close-1'));
-    assert.equal(ackCall[2].tabs[0].text, 'draft-from-detached', 'close request must flush Option A unsaved draft');
+    assert.equal(ackCall[2].tabs[0].text, 'draft-from-detached-last', 'close request must flush Option A unsaved draft');
     await filesPage.evaluate(() => window.detachedMock.review({action:'check',token:'test-review'}));
     await filesPage.waitForFunction(() => window.detachedMock.calls.some(c => c[0] === 'ackDetachedFlush' && c[1] === 'test-review'));
     assert.ok(await filesPage.locator('.detached-shell').evaluate(el => el.inert));

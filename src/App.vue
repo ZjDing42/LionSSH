@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import Icon from './components/Icon.vue';
+import GpuCountdown from './components/GpuCountdown.vue';
 import GpuProcessPanel from './components/GpuProcessPanel.vue';
 import GpuUserBadge from './components/GpuUserBadge.vue';
 import { drawerUpdates, hopInputs, sameDraftLogin, sameRouteLogin } from './profile-draft';
@@ -76,7 +77,6 @@ const updating = computed(() => Boolean(busy.update || ['downloading', 'ready', 
 const updateProgress = computed(() => update.value?.total ? `${Math.min(100, Math.floor(update.value.downloaded * 100 / update.value.total))}%` : t("下载中"));
 const loading = ref(true);
 const startupError = ref('');
-const now = ref(Date.now());
 const busy = reactive<Record<string, boolean>>({});
 const pendingSlurmScopes = reactive<Record<string, SlurmScope>>({});
 const slurmPage = ref(1);
@@ -193,7 +193,6 @@ const tmpCleanup = ref<{
 const connectionGenerations: Record<string, number> = {};
 const hostRequests = ref<HostKeyRequest[]>([]);
 const runtimeSecrets: Record<string, Secrets> = {};
-let clockId: ReturnType<typeof setInterval>;
 let removeProfile: (() => void) | undefined;
 let removeState: (() => void) | undefined;
 let removeHost: (() => void) | undefined;
@@ -381,24 +380,6 @@ const gpuPollDuration = computed(() => {
     // that real deadline, and use its runtime interval when a read has failed.
     return !gpu.value?.error && completed && sinceSample >= interval && sinceSample < interval + 1000 ? sinceSample : interval;
 });
-const gpuTimerProgress = computed(() => {
-    const next = timestamp(gpu.value?.nextPollAt);
-    if (!gpuTimerActive.value || gpuTimerSampling.value || !next)
-        return 0;
-    return Math.max(0, Math.min(1, (next - now.value) / gpuPollDuration.value));
-});
-const countdown = computed(() => {
-    if (!connected.value || !selected.value?.gpu.enabled)
-        return '—';
-    if (gpu.value?.initialConfirming)
-        return t("确认中");
-    if (['loading', 'polling', 'checking'].includes(gpu.value?.status || ''))
-        return t("采样中");
-    const next = timestamp(gpu.value?.nextPollAt);
-    if (!next)
-        return t("等待采样");
-    return t("{0} 秒", { "0": Math.min(gpu.value?.intervalSec || selected.value?.gpu.intervalSec || 300, Math.max(0, Math.ceil((next - now.value) / 1000))) });
-});
 const slurm = computed(() => currentState.value?.slurm);
 const showSlurmCard = computed(() => slurm.value?.availability === 'available');
 const slurmScope = computed(() => selected.value && pendingSlurmScopes[selected.value.id] || slurm.value?.scope || 'mine');
@@ -453,10 +434,18 @@ const storageWarning = computed(() => {
         return storage.value?.lastUpdated ? t("连接已断开，当前展示上次结果。") : t("连接设备后读取空间占用。");
     return storage.value?.partial ? t("部分目录无法读取，统计可能不完整。") : '';
 });
-const confirmationExpired = computed(() => {
-    const confirmation = jobCancellation.value || tmpCleanup.value;
-    return Boolean(confirmation && now.value >= confirmation.preview.expiresAt);
-});
+const confirmationExpired = ref(false);
+watch(() => (jobCancellation.value || tmpCleanup.value)?.preview.expiresAt, (deadline, _, onCleanup) => {
+    let timer: ReturnType<typeof setTimeout>;
+    function checkExpiry() {
+        const remaining = deadline === undefined ? Infinity : deadline - Date.now();
+        confirmationExpired.value = remaining <= 0;
+        if (deadline !== undefined && remaining > 0)
+            timer = setTimeout(checkExpiry, Math.min(remaining, 1000));
+    }
+    checkExpiry();
+    onCleanup(() => clearTimeout(timer));
+}, { flush: 'sync' });
 const recentEvents = computed(() => [...(currentState.value?.events || [])]
     .sort((a, b) => timestamp(b.time) - timestamp(a.time)).slice(0, 40));
 const hostRequest = computed(() => hostRequests.value[0]);
@@ -733,11 +722,19 @@ function timestamp(value?: number | string | null): number {
         return 0;
     return typeof value === 'number' ? value : Number.isNaN(Number(value)) ? new Date(value).getTime() : Number(value);
 }
+const timeFormats = computed(() => {
+    const locale = language.value.resolved === 'zh' ? 'zh-CN' : 'en';
+    const clock = { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false } as const;
+    return {
+        short: new Intl.DateTimeFormat(locale, clock),
+        full: new Intl.DateTimeFormat(locale, { ...clock, month: '2-digit', day: '2-digit' }),
+    };
+});
 function timeText(value?: number | string | null, full = false): string {
     const time = timestamp(value);
     if (!time)
         return t("尚未更新");
-    return new Intl.DateTimeFormat(language.value.resolved === 'zh' ? 'zh-CN' : 'en', { ...(full ? { month: '2-digit', day: '2-digit' } as const : {}), hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(time);
+    return (full ? timeFormats.value.full : timeFormats.value.short).format(time);
 }
 function cleanError(error: unknown): string {
     return (error instanceof Error ? error.message : String(error)).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
@@ -849,7 +846,7 @@ async function requestJobCancellation(job: SlurmJob) {
 }
 async function cancelJobConfirmed() {
     const target = jobCancellation.value;
-    if (!target || confirmationExpired.value)
+    if (!target || Date.now() >= target.preview.expiresAt)
         return;
     if (await action('cancelJob', () => api!.cancelJob(target.profileId, target.preview.jobId, target.preview.token))) {
         jobCancellation.value = null;
@@ -883,7 +880,7 @@ async function requestTmpCleanup() {
 }
 async function cleanupTmpConfirmed() {
     const target = tmpCleanup.value;
-    if (!target || confirmationExpired.value)
+    if (!target || Date.now() >= target.preview.expiresAt)
         return;
     if (await action('cleanupTmp', async () => {
         const result = await api!.cleanupTmp(target.profileId, target.preview.token);
@@ -1380,7 +1377,6 @@ function queueHostKey(request: HostKeyRequest) {
     void focusFirst();
 }
 onMounted(() => {
-    clockId = setInterval(() => { now.value = Date.now(); }, 100);
     document.addEventListener('keydown', keyHandler);
     systemTheme.addEventListener('change', systemThemeChanged);
     window.addEventListener('languagechange', systemLanguageChanged);
@@ -1447,7 +1443,7 @@ onMounted(() => {
     }
     void initialize();
 });
-onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clockId); removeProfile?.(); removeState?.(); removeHost?.(); removeTheme?.(); removeLanguage?.(); removeShutdown?.(); removeDetachedWindows?.(); removeBackendError?.(); removeUpdate?.(); systemTheme.removeEventListener('change', systemThemeChanged); window.removeEventListener('languagechange', systemLanguageChanged); document.removeEventListener('keydown', keyHandler); });
+onUnmounted(() => { cancelConnectionTest(); disposed = true; removeProfile?.(); removeState?.(); removeHost?.(); removeTheme?.(); removeLanguage?.(); removeShutdown?.(); removeDetachedWindows?.(); removeBackendError?.(); removeUpdate?.(); systemTheme.removeEventListener('change', systemThemeChanged); window.removeEventListener('languagechange', systemLanguageChanged); document.removeEventListener('keydown', keyHandler); });
 onUnmounted(() => removeQuitRequest?.());
 </script>
 
@@ -1522,10 +1518,10 @@ onUnmounted(() => removeQuitRequest?.());
           </button></div><div class="monitor-controls"><span class="switch-label">{{ t('自动检测') }}</span><button class="switch" :class="{ on: selected.gpu.enabled }" role="switch" :aria-checked="selected.gpu.enabled" :aria-label="t('自动检测显卡')" :disabled="busy.gpuSettings" @click="applyGpu({ enabled: !selected.gpu.enabled })"><span /></button><span class="control-divider" /><label class="interval-control">{{ t('每') }} <input data-testid="gpu-interval" v-model.number="pollInterval" type="number" min="2" max="300" step="1" :aria-label="t('显卡检测间隔秒数')" :disabled="busy.gpuSettings" @change="applyGpu({ intervalSec: Math.round(pollInterval) })" /> {{ t('秒') }}</label><button class="icon-button" data-testid="gpu-refresh" :title="t('立即刷新显卡状态')" :aria-label="t('立即刷新显卡状态')" :disabled="!connected || busy.refresh || ['loading', 'polling'].includes(gpu?.status || '')" @click="action('refresh', () => api!.refreshGpu(selected!.id))"><Icon name="refresh" :size="18" :class="{ spinning: ['loading', 'polling'].includes(gpu?.status || '') }" /></button></div></div>
           <div v-if="!gpuDetecting && gpu?.partial && gpu.scopeMode === 'slurm-job' && (!gpu.error || gpu.probedJobCount)" class="gpu-warning">{{ t('作业显卡采样不完整，已检查 {done}/{total} 个作业', { done: gpu.probedJobCount || 0, total: gpu.totalJobCount || 0 }) }}</div>
           <div v-if="gpu?.scopeMode === 'user-process' && gpu.ownershipUnknown" class="gpu-warning">{{ t('无法读取进程归属，个人显卡结果未确认') }}</div>
-          <div class="gpu-summary-row"><div class="gpu-count"><span class="gpu-count-label">{{ hasGpuSample ? (gpuFresh ? gpu?.initialConfirming ? t("正在确认空闲") : t("可用算力") : t("上次采样")) : t("等待采样") }}</span><div class="gpu-number"><strong>{{ hasGpuSample && !gpu?.initialConfirming ? gpu?.idleCount : '—' }}</strong><span>/ {{ hasGpuSample ? gpu?.total : '—' }} <small>{{ t('张空闲') }}</small></span></div><p v-if="gpuSampleNotice">{{ gpuSampleNotice }}</p></div><div class="poll-clock"><span class="clock-circle gpu-progress-ring" :class="{ paused: !gpuTimerActive, sampling: gpuTimerSampling }" data-testid="gpu-progress-ring" :data-progress="gpuTimerProgress.toFixed(4)" :data-sampling="gpuTimerSampling" aria-hidden="true">
-                <svg width="44" height="44" viewBox="0 0 44 44"><circle class="gpu-progress-track" cx="22" cy="22" r="18" pathLength="100" /><circle class="gpu-progress-value" cx="22" cy="22" r="18" pathLength="100" transform="rotate(-90 22 22)" :stroke-dasharray="gpuTimerSampling ? '25 100' : `${gpuTimerProgress * 100} 100`" :stroke-linecap="gpuTimerSampling || gpuTimerProgress > 0 ? 'round' : 'butt'" /></svg>
-                <Icon class="gpu-progress-center" name="clock" :size="19" />
-              </span><div><span class="clock-label">{{ t('下一次检测') }}</span><strong data-testid="gpu-countdown">{{ countdown }}</strong><small>{{ t('更新于') }} {{ timeText(gpu?.lastUpdated) }}</small></div></div></div>
+          <div class="gpu-summary-row"><div class="gpu-count"><span class="gpu-count-label">{{ hasGpuSample ? (gpuFresh ? gpu?.initialConfirming ? t("正在确认空闲") : t("可用算力") : t("上次采样")) : t("等待采样") }}</span><div class="gpu-number"><strong>{{ hasGpuSample && !gpu?.initialConfirming ? gpu?.idleCount : '—' }}</strong><span>/ {{ hasGpuSample ? gpu?.total : '—' }} <small>{{ t('张空闲') }}</small></span></div><p v-if="gpuSampleNotice">{{ gpuSampleNotice }}</p></div>
+            <GpuCountdown :active="gpuTimerActive" :sampling="gpuTimerSampling" :confirming="Boolean(gpu?.initialConfirming)"
+              :next="timestamp(gpu?.nextPollAt)" :duration="gpuPollDuration" :interval="gpu?.intervalSec || selected?.gpu.intervalSec || 300"
+              :updated="timeText(gpu?.lastUpdated)" /></div>
           <div v-if="gpu?.error && !(gpuDetecting && gpu.scopeMode === 'slurm-job') && !(showSlurmCard && (gpu.availability === 'absent' || gpu.availability === 'unavailable'))" class="gpu-warning"><Icon name="alert" :size="16" />{{ message(gpu.error) }}<span v-if="hasGpuSample && (!gpu.partial || !gpu.probedJobCount)"> {{ t('· 当前展示上次结果') }}</span></div>
           <div class="gpu-bottom"><div class="gpu-rule-note"><i class="status-dot" :class="gpuFresh ? 'positive' : 'neutral'" /><span>{{ gpuFresh ? t("采样正常") : hasGpuSample ? t("结果待更新") : t("尚无显卡数据") }}</span><span class="rule-divider">·</span><button class="text-button muted" @click="showGpuRules = !showGpuRules">{{ t('空闲判定规则') }}<Icon name="down" :size="12" :class="{ rotated: showGpuRules }" /></button></div><button class="text-button" :disabled="!gpu?.cards.length" @click="expandedGpu = !expandedGpu">{{ expandedGpu ? t("收起显卡详情") : t("查看显卡详情") }}<Icon name="down" :size="14" :class="{ rotated: expandedGpu }" /></button></div>
           <form v-if="showGpuRules" class="gpu-rules" @submit.prevent="applyGpu(gpuRules)"><label>{{ t('利用率 ≤') }}<span><input v-model.number="gpuRules.idleUtil" type="number" min="0" max="100" required /> %</span></label><label>{{ t('已用显存 ≤') }}<span><input v-model.number="gpuRules.idleMemoryMiB" type="number" min="0" max="131072" required /> MiB</span></label><label>{{ t('连续确认') }}<span><input v-model.number="gpuRules.stableSamples" type="number" min="1" max="10" required /> {{ t('次') }}</span></label><div class="rule-help">{{ t('同时要求没有计算进程。显示进程的少量占用允许存在。') }}</div><button class="button secondary small" type="submit" :disabled="busy.gpuSettings">{{ t('保存规则') }}</button></form>

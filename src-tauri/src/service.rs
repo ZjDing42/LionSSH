@@ -666,6 +666,34 @@ impl Service {
             return;
         }
         match event {
+            "slurm-meta" => {
+                self.update_state(&device.id, Change::SlurmMeta(&payload), |state| {
+                    let jobs = state["slurm"]["jobs"].take();
+                    state["slurm"] = payload.clone();
+                    state["slurm"]["jobs"] = jobs;
+                    if payload["status"] == "ready" {
+                        crate::monitor::clear_slurm_gpu_indices(&mut state["slurm"]);
+                    }
+                })
+            }
+            "slurm-indices" => {
+                self.update_state(&device.id, Change::SlurmIndices(&payload), |state| {
+                    if state["slurm"]["scope"] != payload["scope"] {
+                        return;
+                    }
+                    for update in payload["updates"].as_array().into_iter().flatten() {
+                        let Some(index) = update["index"].as_u64() else { continue };
+                        let Some(job) = state["slurm"]["jobs"].get_mut(index as usize) else {
+                            continue;
+                        };
+                        if job["id"] == update["id"] && job["user"] == update["user"]
+                            && job["cluster"] == update["cluster"]
+                        {
+                            job["gpuIndices"] = update["gpuIndices"].clone();
+                        }
+                    }
+                })
+            }
             "gpu" | "slurm" | "storage" => {
                 self.update_state(&device.id, Change::Field(event), |state| {
                     state[event] = payload;

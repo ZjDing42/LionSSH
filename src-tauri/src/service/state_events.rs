@@ -6,6 +6,8 @@ pub(super) enum Change<'a> {
     Full,
     Status { reset: bool },
     Field(&'a str),
+    SlurmMeta(&'a Value),
+    SlurmIndices(&'a Value),
 }
 
 pub(super) struct StateEvents {
@@ -44,6 +46,8 @@ impl StateEvents {
         });
         match change {
             Change::Field(name) => packet["changes"][name] = state[name].clone(),
+            Change::SlurmMeta(metadata) => packet["slurmMeta"] = metadata.clone(),
+            Change::SlurmIndices(indices) => packet["slurmIndices"] = indices.clone(),
             Change::Status { reset } => {
                 packet["changes"]["status"] = state["status"].clone();
                 packet["changes"]["error"] = state["error"].clone();

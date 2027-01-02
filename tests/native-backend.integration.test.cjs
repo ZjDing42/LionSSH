@@ -57,6 +57,14 @@ async function monitors(backend, id, predicate = () => true) {
   return backend.state(id, state => state.slurm.status === 'ready' && state.storage.status === 'ready' && predicate(state), 'Slurm and storage monitoring');
 }
 
+// The primary queue is ready before its optional allocation query starts.
+// Include that first query in command counts taken before a GPU-only action.
+async function waitForInitialGres(backend, ssh) {
+  const command = `${gpuQueueCommand} -u tester`;
+  await backend.waitFor(() => ssh.stats.slurmCommands.includes(command), 'initial personal Slurm GRES query');
+  assert.equal(ssh.stats.slurmCommands.filter(c => c === command).length, 1);
+}
+
 const integration = { timeout: 40_000 };
 
 test('native service initializes the existing data format, handles errors, and preserves encrypted credentials across restarts', integration, async t => {
@@ -317,14 +325,15 @@ test('Slurm scopes, priority, owner rechecks, injected identifiers and one-use c
     },
   });
   const input = profile(ssh, { autoReconnect: false }); await connect(backend, input);
-  const mine = await monitors(backend, input.id);
+  const mine = await monitors(backend, input.id, value => value.slurm.jobs[0]?.gpuIndices);
   assert.ok(ssh.stats.slurmCommands.includes(mineQueueCommand));
   assert.ok(ssh.stats.slurmCommands.includes(`${gpuQueueCommand} -u tester`));
   assert.deepEqual(mine.slurm.jobs.map(job => job.priority), [3427, 0]);
   assert.deepEqual(mine.slurm.jobs.map(job => job.gpuIndices), [[0, 2, 3, 5], undefined]);
   assert.equal(mine.slurm.jobs[0].name, runningJobName);
   await backend.invoke('set-slurm-scope', input.id, 'all');
-  const all = await backend.state(input.id, value => value.slurm.scope === 'all' && value.slurm.jobs.length === 3, 'all Slurm jobs');
+  const all = await backend.state(input.id, value => value.slurm.scope === 'all' && value.slurm.jobs.length === 3
+    && value.slurm.jobs[0]?.gpuIndices, 'all Slurm jobs with GPU indices');
   assert.ok(ssh.stats.slurmCommands.includes(queueCommand));
   assert.deepEqual(all.slurm.jobs.map(job => job.priority), [3427, 0, 98765]);
   assert.deepEqual(all.slurm.jobs.map(job => job.gpuIndices), [[0, 2, 3, 5], undefined, undefined]);
@@ -350,6 +359,30 @@ test('Slurm scopes, priority, owner rechecks, injected identifiers and one-use c
   await assert.rejects(backend.invoke('cancel-job', input.id, '4201', preparation.token), /确认已失效|最新作业列表/);
   assert.equal(ssh.stats.jobCommands.filter(command => command.startsWith('scancel ')).length, 1);
   assert.deepEqual(ssh.stats.rejectedCommands, []);
+});
+
+test('Slurm scope changes and refreshes close superseded GRES channels before the server replies', integration, async t => {
+  const { backend, ssh } = await fixture(t, {
+    squeueGpuResponse: { delayMs: 20_000, stdout: '{"jobs":[]}' },
+  });
+  const input = profile(ssh, { autoReconnect: false });
+  await connect(backend, input);
+  const saw = (type, command) => ssh.stats.lifecycle.some(event => event.type === type && event.command === command);
+  const mine = `${gpuQueueCommand} -u tester`;
+  await backend.waitFor(() => saw('slurm-query-start', mine), 'personal GRES started');
+  assert.ok(!saw('slurm-query-close', mine));
+  const change = backend.invoke('set-slurm-scope', input.id, 'all');
+  await backend.waitFor(() => saw('slurm-query-close', mine), 'scope change closes personal GRES', 3000);
+  await change;
+  await backend.waitFor(() => saw('slurm-query-start', gpuQueueCommand), 'all-scope GRES started');
+  assert.ok(!saw('slurm-query-close', gpuQueueCommand));
+  // Empty primary response means there is no second all-scope GRES channel.
+  ssh.setSqueueResponse(mineQueue.split('\n')[0] + '\n');
+  const refresh = backend.invoke('refresh-slurm', input.id);
+  await backend.waitFor(() => saw('slurm-query-close', gpuQueueCommand), 'refresh closes all-scope GRES', 3000);
+  await refresh;
+  await backend.state(input.id, s => s.status === 'connected' && s.slurm.scope === 'all'
+    && s.slurm.status === 'ready' && s.slurm.jobs.length === 0, 'same connection after channel cancellation');
 });
 
 test('Slurm log reads recheck running state and ownership, preserve paths, and read only the selected stream', integration, async t => {
@@ -506,6 +539,7 @@ for (const slurm of [false, true]) {
       && s.slurm.availability === (slurm ? 'available' : 'unavailable'));
     assert.equal(before.effectiveScope, 'all');
     assert.equal(before.total, 1);
+    if (slurm) await waitForInitialGres(backend, ssh);
     const counts = () => [ssh.stats.commands.length, ssh.stats.slurmCommands.length];
     const initial = counts();
     await delay(400);
@@ -545,6 +579,7 @@ for (const empty of [true, false]) {
       assert.ok(gpu.cards.every(c => c.jobId === '4201' && c.source === 'slurm-job'));
       assert.deepEqual(new Set(gpu.cards.map(c => c.nodeName)), new Set(['gpu01', 'gpu02']));
       assert.equal(new Set(gpu.cards.map(c => c.uuid)).size, 16);
+      await waitForInitialGres(backend, ssh);
       const commands = ssh.stats.allCommands.length;
       await backend.invoke('refresh-gpu', input.id);
       assert.deepEqual(ssh.stats.gpuStreams, [{job:'4201', samples:2, closed:false}]);

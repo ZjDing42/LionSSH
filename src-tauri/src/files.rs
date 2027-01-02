@@ -121,16 +121,7 @@ impl FileManager {
         self.transfer_sessions.lock().unwrap().remove(profile);
     }
 
-    pub async fn session(
-        &self,
-        service: &Service,
-        profile: &str,
-    ) -> Result<Arc<SftpSession>, String> {
-        let connection = service.file_connection(profile)?;
-        self.session_for(profile, connection).await
-    }
-
-    async fn session_for(
+    pub(crate) async fn session_for(
         &self,
         profile: &str,
         connection: Arc<Connection>,
@@ -198,9 +189,9 @@ impl FileManager {
         &self,
         service: &Arc<Service>,
         profile: &str,
+        connection: Arc<Connection>,
     ) -> Result<Arc<TransferSftp>, String> {
         self.transfers.cleanup_profile(service, profile);
-        let connection = service.file_connection(profile)?;
         let cache = self
             .transfer_sessions
             .lock()

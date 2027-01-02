@@ -365,6 +365,9 @@ async function localSshServer(options = {}) {
             stream.on('error', () => {});
             stats.lifecycle.push({ type: 'slurm-query-start', command: info.command });
             stream.once('close', () => stats.lifecycle.push({ type: 'slurm-query-close', command: info.command }));
+            // squeue ignores stdin. Drain it so ssh2 can emit 'end' and then
+            // 'close' when the client sends CHANNEL_CLOSE before the reply.
+            stream.resume();
             const fixture = gpuQuery ? options.squeueGpuResponse ?? '{"jobs":[]}' : squeueResponse;
             const response = typeof fixture === 'function' ? fixture(info.command, stats) : fixture;
             writeResponse(stream, response ?? { stderr: 'squeue: command not found\n', exitCode: 127 });

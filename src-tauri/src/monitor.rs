@@ -463,12 +463,20 @@ fn slurm_gpu_job_id(record: &Value) -> Option<String> {
     Some(slurm_json_number(&record["job_id"])?.to_string())
 }
 
-fn apply_slurm_gpu_indices(output: &str, jobs: &mut [Value]) {
-    let Ok(data) = serde_json::from_str::<Value>(output) else {
-        return;
-    };
+// Each successful primary sample invalidates GRES from the previous request,
+// even when all base rows are identical and only metadata crosses IPC.
+pub(crate) fn clear_slurm_gpu_indices(state: &mut Value) {
+    for row in state["jobs"].as_array_mut().into_iter().flatten() {
+        if let Some(fields) = row.as_object_mut() {
+            fields.remove("gpuIndices");
+        }
+    }
+}
+
+fn apply_slurm_gpu_indices(data: &Value, jobs: &mut [Value]) -> Vec<Value> {
+    let mut updates = Vec::new();
     let Some(records) = data["jobs"].as_array() else {
-        return;
+        return updates;
     };
     let gres = re(r"(?:^|,)\s*(?:gres/)?gpu:[^,()]*\(IDX:([0-9,-]+)\)");
     let allocations: HashMap<_, _> = records
@@ -493,7 +501,7 @@ fn apply_slurm_gpu_indices(output: &str, jobs: &mut [Value]) {
             Some(((id, user), (record["cluster"].as_str(), indices)))
         })
         .collect();
-    for row in jobs.iter_mut().filter(|row| has_slurm_allocation(row)) {
+    for (index, row) in jobs.iter_mut().enumerate().filter(|(_, row)| has_slurm_allocation(row)) {
         let (Some(id), Some(user)) = (row["id"].as_str(), row["user"].as_str()) else {
             continue;
         };
@@ -501,9 +509,12 @@ fn apply_slurm_gpu_indices(output: &str, jobs: &mut [Value]) {
             let same_cluster = row["cluster"].as_str().is_none_or(|name| Some(name) == *cluster);
             if same_cluster && !indices.is_empty() {
                 row["gpuIndices"] = json!(indices);
+                updates.push(json!({"index":index,"id":row["id"],"user":row["user"],
+                    "cluster":row["cluster"],"gpuIndices":row["gpuIndices"]}));
             }
         }
     }
+    updates
 }
 
 fn has_slurm_allocation(row: &Value) -> bool {
@@ -2579,7 +2590,8 @@ pub struct Monitor {
     slurm: Mutex<Value>,
     storage: Mutex<Value>,
     gpu_gate: Mutex<()>,
-    slurm_gate: Mutex<()>,
+    // Serializes primary queries and owns the current request's optional GRES lookup.
+    slurm_gate: Mutex<CancellationToken>,
     storage_gate: Mutex<()>,
     job_gate: Mutex<()>,
     storage_action_gate: Mutex<()>,
@@ -2628,7 +2640,7 @@ impl Monitor {
             cancel: CancellationToken::new(),
             started: AtomicBool::new(false),
             gpu_gate: Mutex::new(()),
-            slurm_gate: Mutex::new(()),
+            slurm_gate: Mutex::new(CancellationToken::new()),
             storage_gate: Mutex::new(()),
             job_gate: Mutex::new(()),
             storage_action_gate: Mutex::new(()),
@@ -2730,7 +2742,7 @@ impl Monitor {
         self.poll_gpu(true).await;
         self.gpu_notify.notify_one();
     }
-    pub async fn refresh_slurm(&self) {
+    pub async fn refresh_slurm(self: &Arc<Self>) {
         self.poll_slurm().await;
         self.slurm_notify.notify_one();
     }
@@ -2878,7 +2890,7 @@ impl Monitor {
             cached_job_view(state, jobs, &text(profile, "host"));
         }
     }
-    pub async fn set_slurm_scope(&self, scope: &str) -> Result<(), String> {
+    pub async fn set_slurm_scope(self: &Arc<Self>, scope: &str) -> Result<(), String> {
         self.initialize_slurm_scope(scope).await?;
         self.refresh_slurm().await;
         Ok(())
@@ -3618,24 +3630,40 @@ impl Monitor {
             self.gpu_notify.notify_one();
         }
     }
-    async fn poll_slurm(&self) {
-        let _gate = self.slurm_gate.lock().await;
+    fn emit_slurm(&self, state: &Value, jobs_changed: bool) {
+        if jobs_changed {
+            self.emit("slurm", state);
+        } else {
+            let metadata = state.as_object().unwrap().iter()
+                .filter(|(key, _)| key.as_str() != "jobs")
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            self.emit("slurm-meta", &Value::Object(metadata));
+        }
+    }
+    async fn poll_slurm(self: &Arc<Self>) {
+        let mut request = self.slurm_gate.lock().await;
         if self.connected().is_err() || !self.slurm_enabled {
             return;
         }
-        let epoch = self.slurm_epoch.load(Ordering::SeqCst);
+        let epoch;
         let scope;
         {
             let mut state = self.slurm.lock().await;
+            request.cancel();
+            *request = self.cancel.child_token();
+            epoch = self.slurm_epoch.load(Ordering::SeqCst);
             scope = text(&state, "scope");
+            // A fresh monitor must clear any rows retained across a reconnect.
+            let initial = state["status"] == "unknown";
             state["status"] = json!("loading");
             state["nextPollAt"] = Value::Null;
-            self.emit("slurm", &state);
+            self.emit_slurm(&state, initial);
         }
         let username = text(&*self.profile.lock().await, "username");
         let command = squeue_command(&username, &scope);
         let mut query_succeeded = false;
-        let mut result = match command {
+        let result = match command {
             Ok(command) => match self.exec(&command, false).await {
                 Ok(output) => {
                     query_succeeded = true;
@@ -3649,28 +3677,25 @@ impl Monitor {
         if self.executor.supports_streams() {
             self.reconcile_streams(&result, &username, epoch).await;
         }
-        if let Ok(jobs) = &mut result {
-            if jobs.iter().any(has_slurm_allocation) {
-                let gpu_command = slurm_queue_command(SQUEUE_GPU_COMMAND, &username, &scope);
-                if let Ok(command) = gpu_command {
-                    // Older Slurm installations may omit GRES allocation details.
-                    if let Ok(output) = self.exec(&command, false).await {
-                        apply_slurm_gpu_indices(&output, jobs);
-                    }
-                }
-            }
-        }
         let mut state = self.slurm.lock().await;
         // The scope may change while this response waits for the state lock.
         if self.cancel.is_cancelled() || epoch != self.slurm_epoch.load(Ordering::SeqCst) {
             return;
         }
+        let mut jobs_changed = false;
+        let mut enrich = false;
         match result {
             Ok(jobs) => {
                 let first = state["availability"] != "available";
+                enrich = jobs.iter().any(has_slurm_allocation);
+                clear_slurm_gpu_indices(&mut state);
+                jobs_changed = state["jobs"].as_array() != Some(&jobs);
+                if jobs_changed {
+                    state["jobs"] = Value::Array(jobs);
+                }
                 merge(
                     &mut state,
-                    json!({"availability":"available","status":"ready","jobs":jobs,"lastUpdated":now(),"error":null,"availabilityReason":null}),
+                    json!({"availability":"available","status":"ready","lastUpdated":queue_checked_at,"error":null,"availabilityReason":null}),
                 );
                 if first {
                     self.event("info", "Slurm 作业查询已启用");
@@ -3695,6 +3720,7 @@ impl Monitor {
                     json!({"status":"error","error":message,"availabilityReason":message}),
                 );
                 if state["availability"] == "unavailable" {
+                    jobs_changed = state["jobs"].as_array().is_some_and(|jobs| !jobs.is_empty());
                     state["jobs"] = json!([]);
                     state["lastUpdated"] = Value::Null;
                 }
@@ -3708,12 +3734,15 @@ impl Monitor {
                     SLURM_INTERVAL_SEC * 1000
                 }
         );
-        self.emit("slurm", &state);
+        self.emit_slurm(&state, jobs_changed);
         let available = state["availability"] == "available";
         let own = running_for_user(state["jobs"].as_array().unwrap(), &username);
         let ready = state["status"] == "ready";
         drop(state);
         let profile = self.profile.lock().await;
+        if self.cancel.is_cancelled() || epoch != self.slurm_epoch.load(Ordering::SeqCst) {
+            return;
+        }
         let mut finished = false;
         if ready {
             let mut cache = self.running.lock().await;
@@ -3768,6 +3797,56 @@ impl Monitor {
                 }),
             );
             *current = next;
+            self.emit("gpu", &current);
+        }
+        if enrich {
+            let monitor = self.clone();
+            let token = request.clone();
+            tokio::spawn(async move {
+                monitor.enrich_slurm(&username, &scope, epoch, queue_checked_at, token).await;
+            });
+        }
+    }
+    async fn enrich_slurm(
+        &self, user: &str, scope: &str, epoch: u64, checked_at: u64, request: CancellationToken,
+    ) {
+        let Ok(command) = slurm_queue_command(SQUEUE_GPU_COMMAND, user, scope) else { return };
+        let Ok(output) = exec_with(&self.executor, &request, &command, false).await else { return };
+        let Ok(data) = serde_json::from_str::<Value>(&output) else { return };
+        let profile = self.profile.lock().await;
+        let mut state = self.slurm.lock().await;
+        // Replacement and cancellation for a same-scope refresh occur under this lock.
+        if request.is_cancelled() || epoch != self.slurm_epoch.load(Ordering::SeqCst)
+            || state["scope"] != scope || state["status"] != "ready"
+        {
+            return;
+        }
+        let jobs = state["jobs"].as_array_mut().unwrap();
+        let updates = apply_slurm_gpu_indices(&data, jobs);
+        if updates.is_empty() {
+            return;
+        }
+        self.emit("slurm-indices", &json!({"scope":scope,"updates":updates}));
+        let mut running = self.running.lock().await;
+        let Some((at, cached)) = running.as_mut() else { return };
+        // Never revive a cleared cache or advance the primary sample's lifetime.
+        if *at != checked_at {
+            return;
+        }
+        *cached = running_for_user(jobs, user);
+        drop(running);
+        drop(state);
+        let node = self.node_gpu.lock().await;
+        let mut current = self.gpu.lock().await;
+        if current["nodeProjection"] == true && current["scopeMode"] == "slurm-job"
+            && current["status"] == "ready" && node["status"] == "ready"
+            && !request.is_cancelled() && epoch == self.slurm_epoch.load(Ordering::SeqCst)
+        {
+            let mut view = node.clone();
+            view["nextPollAt"] = current["nextPollAt"].clone();
+            view["initialConfirming"] = current["initialConfirming"].clone();
+            self.project_personal(&mut view, &profile, true).await;
+            *current = view;
             self.emit("gpu", &current);
         }
     }
@@ -3856,7 +3935,7 @@ impl Monitor {
         tokens.insert(token.clone(), confirmation);
         token
     }
-    pub async fn action(&self, method: &str, args: &[Value]) -> Result<Value, String> {
+    pub async fn action(self: &Arc<Self>, method: &str, args: &[Value]) -> Result<Value, String> {
         self.connected()?;
         match method {
             "prepare-gpu-process-stop" | "stop-gpu-process" => {
@@ -3973,7 +4052,7 @@ impl Monitor {
         job_log_response(&output, shared)
     }
 
-    async fn job_action(&self, method: &str, args: &[Value]) -> Result<Value, String> {
+    async fn job_action(self: &Arc<Self>, method: &str, args: &[Value]) -> Result<Value, String> {
         let job_id = args
             .first()
             .and_then(Value::as_str)
@@ -5584,6 +5663,11 @@ mod tests {
         assert!(executor.commands.lock().await.is_empty());
         assert!(monitor.initialize_slurm_scope("invalid").await.is_err());
         monitor.refresh_slurm().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while executor.commands.lock().await.len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
         assert_eq!(executor.commands.lock().await.as_slice(), &[SQUEUE_COMMAND, SQUEUE_GPU_COMMAND]);
     }
     #[tokio::test]

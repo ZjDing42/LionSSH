@@ -27,6 +27,7 @@ impl Export {
                 let mut result = Vec::new();
                 let root = Location {
                     profile_id: None,
+                    file_target: None,
                     path: self.directory.path().to_string_lossy().into_owned(),
                 };
                 let mut stack = Vec::new();
@@ -39,14 +40,10 @@ impl Export {
                     stack.push((source.clone(), root.child(&name)?));
                 }
                 while let Some((source, local)) = stack.pop() {
-                    let session = self
-                        .service
-                        .files
-                        .session(
-                            &self.service,
-                            source.profile_id.as_ref().ok_or("只能拖出服务器文件")?,
-                        )
-                        .await?;
+                    let id = source.profile_id.as_ref().ok_or("只能拖出服务器文件")?;
+                    let connection = self.service.file_connection(id)?;
+                    source.check(&connection)?;
+                    let session = self.service.files.session_for(id, connection).await?;
                     let metadata = session
                         .symlink_metadata(source.path.clone())
                         .await
@@ -90,7 +87,17 @@ impl Export {
         self.prepared.get_or_init(|| async {
             let value = self.service.files.transfers.enqueue(&self.service, &json!({"sources":self.sources,"target":{"profileId":null,"path":self.directory.path()},"nativeDrop":true})).await?;
             let ids: Vec<String> = serde_json::from_value(value).map_err(|e| e.to_string())?;
-            self.service.files.transfers.wait(&ids).await
+            self.service.files.transfers.wait(&ids).await.map_err(|error| {
+                if error == crate::transfers::EXPIRED_DRAG {
+                    crate::locale::text(
+                        self.service.resolved_language(),
+                        crate::transfers::EXPIRED_DRAG,
+                        "The SSH destination changed. Cancel this transfer and drag the files out again.",
+                    ).to_owned()
+                } else {
+                    error
+                }
+            })
         }).await.clone()
     }
 }
@@ -98,15 +105,16 @@ impl Export {
 pub async fn start(
     window: tauri::WebviewWindow,
     service: Arc<Service>,
-    sources: Vec<Location>,
+    mut sources: Vec<Location>,
 ) -> Result<(), String> {
     if sources.is_empty() || sources.len() > 256 {
         return Err("每次拖放请选择 1–256 个项目".into());
     }
     for source in &sources {
         files::valid_path(&source.path)?;
-        service.file_connection(source.profile_id.as_ref().ok_or("只能拖出服务器文件")?)?;
+        source.profile_id.as_ref().ok_or("只能拖出服务器文件")?;
     }
+    Location::bind(&service, &mut sources)?;
     #[cfg(target_os = "macos")]
     {
         use tauri::{Listener, Manager};

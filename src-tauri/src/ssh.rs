@@ -112,21 +112,42 @@ impl Drop for CommandStream {
     }
 }
 
+type GuardedExecChannel = (russh::ChannelReadHalf, ExecChannelGuard);
+
 /// Unlike dropping a russh channel, dropping this guard explicitly sends CLOSE.
-/// It also covers a caller dropping/aborting the command future during upload.
-struct InputChannelGuard {
+/// A caller may cancel the command future during exec, output or upload.
+struct ExecChannelGuard {
     writer: Arc<russh::ChannelWriteHalf<client::Msg>>,
     armed: bool,
 }
 
-impl InputChannelGuard {
+impl ExecChannelGuard {
+    fn split(channel: Channel<client::Msg>) -> GuardedExecChannel {
+        let (reader, writer) = channel.split();
+        let guard = Self {
+            writer: Arc::new(writer),
+            armed: true,
+        };
+        (reader, guard)
+    }
+
+    fn into_stream(mut self, reader: russh::ChannelReadHalf) -> CommandStream {
+        let stream = CommandStream {
+            reader,
+            writer: self.writer.clone(),
+        };
+        // CommandStream now owns the EOF followed by CLOSE sequence.
+        self.armed = false;
+        stream
+    }
+
     async fn close(&mut self) {
         let _ = timeout(Duration::from_secs(1), self.writer.close()).await;
         self.armed = false;
     }
 }
 
-impl Drop for InputChannelGuard {
+impl Drop for ExecChannelGuard {
     fn drop(&mut self) {
         if self.armed {
             let writer = self.writer.clone();
@@ -1583,10 +1604,24 @@ fn parse_rules(values: Vec<Value>) -> Result<Vec<TunnelConfig>, String> {
 }
 
 impl Connection {
+    fn start_exec_channel(
+        &self,
+    ) -> tokio::sync::oneshot::Receiver<Result<GuardedExecChannel, russh::Error>> {
+        let handle = self.handle.clone();
+        let (opened, received) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            // Guard before handoff: cancellation can drop a queued success
+            // even after send returned Ok and before the receiver polled it.
+            let result = handle.channel_open_session().await.map(ExecChannelGuard::split);
+            let _ = opened.send(result);
+        });
+        received
+    }
+
     async fn open_exec_channel(
         &self,
         deadline: tokio::time::Instant,
-    ) -> Result<Channel<client::Msg>, String> {
+    ) -> Result<GuardedExecChannel, String> {
         for attempt in 0..=CHANNEL_OPEN_RETRY_DELAYS_MS.len() {
             if self.is_closed() {
                 return Err("SSH 连接已关闭".into());
@@ -1594,16 +1629,7 @@ impl Connection {
             if tokio::time::Instant::now() >= deadline {
                 return Err("SSH 通道建立超时".into());
             }
-            let handle = self.handle.clone();
-            let (opened, received) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
-                let result = handle.channel_open_session().await;
-                // A cancelled query can receive a late open confirmation. Close
-                // that channel explicitly instead of leaving it on the server.
-                if let Err(Ok(channel)) = opened.send(result) {
-                    let _ = timeout(Duration::from_secs(1), channel.close()).await;
-                }
-            });
+            let received = self.start_exec_channel();
             let open_result = tokio::select! {
                 biased;
                 _ = self.shared.closed.cancelled() => return Err("SSH 连接已关闭".into()),
@@ -1642,14 +1668,10 @@ impl Executor for Connection {
     }
 
     async fn open_stream(&self, command: &str) -> Result<CommandStream, String> {
-        let channel = self
+        let (reader, guard) = self
             .open_exec_channel(tokio::time::Instant::now() + CHANNEL_TIMEOUT)
             .await?;
-        let (reader, writer) = channel.split();
-        let stream = CommandStream {
-            reader,
-            writer: Arc::new(writer),
-        };
+        let stream = guard.into_stream(reader);
         stream
             .writer
             .exec(true, command)
@@ -1668,16 +1690,16 @@ impl Executor for Connection {
             return Err("SSH 未连接".into());
         }
         let deadline = tokio::time::Instant::now() + duration;
-        let mut channel = self.open_exec_channel(deadline).await?;
+        let (mut reader, mut guard) = self.open_exec_channel(deadline).await?;
         let operation = async {
-            channel
+            guard.writer
                 .exec(true, command)
                 .await
                 .map_err(|e| e.to_string())?;
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let mut exit_code = None;
-            while let Some(message) = channel.wait().await {
+            while let Some(message) = reader.wait().await {
                 match message {
                     ChannelMsg::Data { data } => {
                         if stdout.len().saturating_add(data.len()) > max_output {
@@ -1724,9 +1746,7 @@ impl Executor for Connection {
             _ = self.shared.closed.cancelled() => Err("SSH 连接已关闭".into()),
             result = tokio::time::timeout_at(deadline, operation) => result.unwrap_or_else(|_| Err("远程指令执行超时".into())),
         };
-        // Explicitly close even on timeout/cancellation; dropping a bare russh
-        // Channel does not otherwise guarantee that the remote command ends.
-        let _ = timeout(Duration::from_secs(1), channel.close()).await;
+        guard.close().await;
         result
     }
 
@@ -1751,13 +1771,8 @@ impl Executor for Connection {
         if !metadata.is_file() || metadata.len() != input_size {
             return Err("上传文件长度与预期不符".into());
         }
-        let channel = self.open_exec_channel(deadline).await?;
-        let (mut reader, writer) = channel.split();
-        let writer = Arc::new(writer);
-        let mut guard = InputChannelGuard {
-            writer: writer.clone(),
-            armed: true,
-        };
+        let (mut reader, mut guard) = self.open_exec_channel(deadline).await?;
+        let writer = &guard.writer;
         let input_complete = AtomicBool::new(false);
         let operation = async {
             writer
@@ -2548,6 +2563,27 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn loopback_dropping_unclaimed_exec_open_closes_the_channel() {
+        let (connection, observed, server) = input_fixture().await;
+        let received = connection.start_exec_channel();
+        // Observe a completed handoff without consuming the queued channel.
+        timeout(Duration::from_secs(3), async {
+            while received.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(observed.active.lock().unwrap().len(), 1);
+        drop(received);
+        wait_input_channels_closed(&observed).await;
+        assert_eq!(observed.closed.load(Ordering::Acquire), 1);
+        assert!(!connection.is_closed());
+        connection.close().await;
+        server.cancel();
     }
 
     #[tokio::test]

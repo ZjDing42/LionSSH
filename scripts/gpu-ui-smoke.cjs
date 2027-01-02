@@ -46,6 +46,72 @@ async function fixture(page) {
   });
 }
 
+async function checkCountdown(page) {
+  const counters = await page.evaluate(async () => {
+    const { state, send } = window.__gpuUi;
+    const dateFormat = Intl.DateTimeFormat;
+    const numberFormat = Number.prototype.toLocaleString;
+    const now = Date.now;
+    const original = { ...state.gpu };
+    const result = { dates: 0, priorities: 0 };
+    const priority = 7654321;
+    try {
+      Intl.DateTimeFormat = new Proxy(dateFormat, {
+        construct(target, args) { result.dates++; return new target(...args); },
+      });
+      Number.prototype.toLocaleString = function (...args) {
+        if (Number(this) === priority) result.priorities++;
+        return numberFormat.apply(this, args);
+      };
+      const start = now();
+      state.gpu.lastUpdated = start;
+      state.gpu.nextPollAt = start + 5000;
+      state.slurm = { availability: 'available', status: 'ready', scope: 'mine', lastUpdated: start,
+        jobs: Array.from({ length: 100 }, (_, i) => ({
+          id: String(i + 1), partition: 'gpu', name: 'train', user: 'user', priority,
+          stateCode: 'R', stateLabel: 'running', stateTone: 'positive', elapsed: '0:01', nodes: 1, nodeList: 'gpu01',
+        })),
+      };
+      state.events = Array.from({ length: 40 }, (_, i) => ({ id: String(i), time: start - i, level: 'info', message: 'test' }));
+      send();
+      await Promise.resolve();
+      result.initial = result.priorities;
+      result.events = document.querySelectorAll('.event-line').length;
+      const read = () => document.querySelector('[data-testid=gpu-countdown]').textContent;
+      const ring = document.querySelector('[data-testid=gpu-progress-ring]');
+      result.startProgress = Number(ring.dataset.progress);
+      result.before = read();
+      result.priorities = 0;
+      await new Promise(resolve => setTimeout(resolve, 2100));
+      result.after = read();
+      result.endProgress = Number(ring.dataset.progress);
+      result.animations = ring.querySelector('.gpu-progress-value').getAnimations().length;
+      Date.now = () => start + 6000;
+      document.dispatchEvent(new Event('visibilitychange'));
+      await Promise.resolve();
+      result.resumed = read();
+      result.resumedProgress = Number(ring.dataset.progress);
+      return result;
+    } finally {
+      Date.now = now;
+      Intl.DateTimeFormat = dateFormat;
+      Number.prototype.toLocaleString = numberFormat;
+      state.gpu = original;
+      state.events = [];
+      delete state.slurm;
+      send();
+    }
+  });
+  assert.ok(counters.initial > 0 && counters.events === 40);
+  assert.notEqual(counters.before, counters.after);
+  assert.ok(counters.startProgress > counters.endProgress && counters.endProgress > 0, 'ring advances with countdown');
+  assert.equal(counters.animations, 0, 'no continuous SVG repaint between updates');
+  assert.equal(counters.resumedProgress, 0, 'visibility change realigns the ring to the deadline');
+  assert.equal(counters.resumed, '0 秒');
+  assert.equal(counters.priorities, 0, 'countdown must not render the job table');
+  assert.equal(counters.dates, 0, 'reuse cached date formatters for jobs and events');
+}
+
 async function inspect(page, language, clamps = false) {
   const rows = await page.locator('.gpu-detail').evaluateAll(cards => cards.map(card => {
     const measure = selector => {
@@ -105,6 +171,7 @@ async function main() {
     await fixture(page);
     await page.goto(pathToFileURL(path.join(root, 'dist/index.html')).href);
     await page.getByTestId('gpu-card').waitFor();
+    await checkCountdown(page);
     const toggle = page.getByTestId('gpu-scope-toggle');
     assert.equal((await toggle.innerText()).trim(), '全部');
     await toggle.locator('svg').click();

@@ -7,12 +7,16 @@ const test = require('node:test');
 const ts = require('typescript');
 const { EditorState, Transaction } = require('@codemirror/state');
 const { history, undo, redo, isolateHistory } = require('@codemirror/commands');
-const exportsObject = {};
-const file = path.join(__dirname, '../src/file-newlines.ts');
-vm.runInNewContext(ts.transpileModule(fs.readFileSync(file, 'utf8'), {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-}).outputText, { exports: exportsObject, require }, { filename: file });
-const { createFileDocument } = exportsObject;
+function load(name, imports = {}) {
+  const file = path.join(__dirname, '../src', name + '.ts');
+  const exports = {};
+  vm.runInNewContext(ts.transpileModule(fs.readFileSync(file, 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText, { exports, require: id => imports[id] ?? require(id) }, { filename: file });
+  return exports;
+}
+const versions = load('file-version');
+const { createFileDocument } = load('file-newlines', { './file-version': versions });
 
 function editor(source) {
   const document = createFileDocument(source);
@@ -86,4 +90,89 @@ test('mixed newline edits match raw string splices through repeated undo and red
   }
   for (let i = snapshots.length - 2; i >= 0; i--) { assert.equal(undo(e.view), true); assert.equal(e.text(), snapshots[i]); }
   for (let i = 1; i < snapshots.length; i++) { assert.equal(redo(e.view), true); assert.equal(e.text(), snapshots[i]); }
+});
+
+test('large document edits publish immutable versions without serializing lines until requested', t => {
+  const source = '0123456789012345678\r'.repeat(250000);
+  const e = editor(source);
+  const snapshot = () => e.document.snapshot(e.view.state);
+  const original = snapshot();
+  const { Text } = require('@codemirror/state');
+  const lines = t.mock.method(Text.prototype, 'iterLines');
+  for (let i = 0; i < 21; i++) {
+    e.edit({ changes: { from: e.view.state.doc.length, insert: 'x' } });
+    assert.equal(snapshot().equals(original), false);
+  }
+  const pendingSave = snapshot();
+  e.edit({ changes: { from: e.view.state.doc.length, insert: '!' } });
+  const newest = snapshot();
+  assert.equal(newest.equals(pendingSave), false);
+  assert.equal(lines.mock.callCount(), 0, 'edits and dirty checks did not iterate lines');
+  assert.equal(pendingSave.serialize(), source + 'x'.repeat(21));
+  assert.equal(newest.serialize(), source + 'x'.repeat(21) + '!');
+  const reads = lines.mock.callCount();
+  assert.ok(reads > 0);
+  assert.equal(e.text(), newest.serialize());
+  assert.equal(lines.mock.callCount(), reads, 'unchanged snapshots use their cached string');
+  undo(e.view);
+  assert.ok(snapshot().equals(pendingSave));
+  for (let i = 0; i < 21; i++) undo(e.view);
+  assert.ok(snapshot().equals(original));
+  assert.equal(lines.mock.callCount(), reads, 'undo to clean needs no serialization');
+});
+
+test('dirty comparison checks separator changes even when displayed lines match', () => {
+  const e = editor('a\rb\nc\r\n');
+  const saved = e.document.snapshot(e.view.state);
+  e.edit(e.document.replace(e.view.state, versions.fileVersion('a\nb\rc\r\n')));
+  const current = e.document.snapshot(e.view.state);
+  assert.equal(current.equals(saved), false);
+  const switched = editor(current);
+  switched.edit({ changes: { from: 0, insert: 'last' } });
+  assert.equal(switched.text(), 'lasta\nb\rc\r\n');
+  undo(e.view);
+  assert.ok(e.document.snapshot(e.view.state).equals(saved));
+  assert.equal(e.text(), 'a\rb\nc\r\n');
+});
+
+test('adjacent standalone CR and LF compare clean against one CRLF without changing the displayed lines', () => {
+  const e = editor('q\r\nA\rX\nB');
+  const snapshot = () => e.document.snapshot(e.view.state);
+  e.edit({ changes: { from: 4, to: 5 } });
+  const saved = snapshot();
+  assert.equal(saved.serialize(), 'q\r\nA\r\nB');
+  assert.equal(e.view.state.doc.lines, 4);
+  e.edit({ changes: { from: 3, to: 5, insert: '\n' } });
+  const current = snapshot();
+  assert.ok(current.equals(saved) && saved.equals(current));
+  assert.equal(current.serialize(), saved.serialize());
+  assert.equal(e.view.state.doc.lines, 3);
+  assert.equal(editor(current).view.state.doc.lines, 3);
+  undo(e.view);
+  assert.equal(e.view.state.doc.lines, 4);
+  assert.ok(snapshot().equals(current));
+  undo(e.view);
+  assert.equal(snapshot().equals(saved), false);
+  redo(e.view); redo(e.view);
+  assert.ok(snapshot().equals(saved));
+  assert.equal(e.view.state.doc.lines, 3);
+});
+
+test('mixed line editing, newlines and undo use tree comparisons without serializing', t => {
+  const e = editor('q\r\nA\rX\nB\r\n'.repeat(10000));
+  const snapshot = () => e.document.snapshot(e.view.state);
+  const saved = snapshot();
+  const lines = t.mock.method(require('@codemirror/state').Text.prototype, 'iterLines');
+  for (const changes of [
+    { from: 4, to: 5, insert: 'Y' },
+    { from: 4, insert: '\n' },
+    { from: 1, to: 2 },
+    [{ from: 1, to: 2 }, { from: 7, to: 8, insert: '\n\n' }],
+  ]) {
+    e.edit({ changes });
+    assert.equal(snapshot().equals(saved), false);
+    undo(e.view);
+    assert.ok(snapshot().equals(saved));
+  }
+  assert.equal(lines.mock.callCount(), 0);
 });

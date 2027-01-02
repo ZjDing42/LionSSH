@@ -149,6 +149,7 @@ impl Drop for RemoteDrag {
 }
 fn emit_remote(window: &tauri::WebviewWindow, kind: &str, x: f64, y: f64, sources: Vec<Location>) {
     let label = window.label();
+    let sources: Vec<_> = sources.iter().map(Location::public).collect();
     let _ = window.emit_to(
         EventTarget::webview_window(label),
         "lion:file-drop",
@@ -281,6 +282,7 @@ mod tests {
         })).unwrap())).unwrap();
         let source = Location {
             profile_id: Some("server".into()),
+            file_target: None,
             path: "/home/tester/A".into(),
         };
         let drag = state.begin_remote(42, vec![source]);

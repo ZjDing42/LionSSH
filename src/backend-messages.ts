@@ -55,6 +55,9 @@ SSH 未连接|SSH is not connected
 不支持的独立窗口类型|Unsupported detached window type
 保存独立窗口内容失败，已保留当前窗口|Could not save the detached workspace. The window has been kept open.
 目标文件已变化，请重新确认|The destination file changed. Please confirm again.
+SSH 目标已变化，请重新连接原服务器后继续，或取消并重新传输|The SSH destination changed. Reconnect to the original server to resume, or cancel and start a new transfer.
+SSH 目标已变化，请取消任务后重新拖出|The SSH destination changed. Cancel this transfer and drag the files out again.
+无法确认旧任务的 SSH 目标，请取消并重新传输|The SSH destination of this older transfer cannot be verified. Cancel it and start a new transfer.
 同名文件已变化，请重新确认|The file conflict changed. Please check the current files and try again.
 任务管理器尚未就绪，请稍后重试|Task manager is not ready; retry shortly
 任务管理器操作参数格式不正确|Invalid task manager request arguments

@@ -2208,7 +2208,7 @@ html.reordering-servers * {
 .gpu-progress-ring > svg:not(.gpu-progress-center) { display: block; width: 42px; height: 42px; overflow: visible; }
 .gpu-progress-track, .gpu-progress-value { fill: none; stroke-width: 3; }
 .gpu-progress-track { stroke: var(--progress-track); }
-.gpu-progress-value { stroke: currentColor; transition: stroke-dasharray .1s linear; }
+.gpu-progress-value { stroke: currentColor; }
 .gpu-progress-center { position: absolute; width: 18px; height: 18px; top: calc(50% - 9px); left: calc(50% - 9px); background: transparent; }
 .gpu-progress-ring.sampling > svg:not(.gpu-progress-center) { animation: spin .9s linear infinite; }
 :root .clock-circle.gpu-progress-ring.paused { color: var(--text-subtle); }

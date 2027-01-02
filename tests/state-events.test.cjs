@@ -8,7 +8,7 @@ const ts = require('typescript');
 const vm = require('node:vm');
 const { localSshServer } = require('./helpers/local-ssh.cjs');
 const { ServiceHarness } = require('./helpers/service-harness.cjs');
-const { queueCommand, mineQueue } = require('./helpers/slurm-output.cjs');
+const { queueCommand, mineQueue, allQueue } = require('./helpers/slurm-output.cjs');
 const { profile } = require('./helpers/fixtures.cjs');
 
 function loadModule(name, context = {}) {
@@ -169,14 +169,45 @@ test('main window debounces return checks and retrieves only missed profiles', a
   stop();
 });
 
-test('desktop state packets keep 1000 unchanged Slurm jobs out of GPU refreshes and match reconnect snapshots',
-  { timeout: 35_000 }, async t => {
+test('Slurm patches preserve older rows and recover a missing or mismatched job revision', async () => {
+  let receive, latest;
+  const first = state('q', 1);
+  first.slurm.scope = 'mine';
+  first.slurm.jobs = [{ id: '1', user: 'a' }, { id: '2', user: 'b' }];
+  const restored = { ...first, revision: 5 };
+  const stream = createStateStream(cb => { receive = cb; return () => {}; }, async () => restored);
+  const stop = stream.subscribe(value => { latest = value; });
+  receive(first);
+  const indices = { scope: 'mine', updates: [{ index: 0, id: '1', user: 'a', cluster: null, gpuIndices: [5] }] };
+  receive({ ...packet('q', 1, 2, {}), slurmIndices: indices });
+  assert.deepEqual(latest.slurm.jobs[0].gpuIndices, [5]);
+  assert.equal(first.slurm.jobs[0].gpuIndices, undefined);
+  assert.equal(latest.slurm.jobs[1], first.slurm.jobs[1]);
+  receive({ ...packet('q', 2, 3, {}), slurmIndices: { ...indices, scope: 'all' } });
+  receive({ ...packet('q', 4, 5, {}), slurmIndices: indices });
+  await tick();
+  assert.equal(latest, restored);
+  stop();
+});
+
+test('desktop state packets keep 1000 unchanged Slurm jobs out of GPU and queue refreshes and match reconnect snapshots',
+  { timeout: 60_000 }, async t => {
     const output = path.resolve(__dirname, '../test-output');
     await fs.mkdir(output, { recursive: true });
     const dir = await fs.mkdtemp(path.join(output, 'state-events-'));
     const queue = mineQueue.split('\n')[0] + '\n' + Array.from({ length: 1000 }, (_, i) =>
       '1|' + (5000 + i) + '|gpu|user' + (i % 80) + '|PD|0:00|1|(Resources)|training_' + i + '\n').join('');
-    const ssh = await localSshServer({ squeueResponse: c => c === queueCommand ? queue : mineQueue, computeRows: '\n' });
+    let all = queue;
+    let queriesWithIndices = 0;
+    const ssh = await localSshServer({
+      squeueResponse: c => c === queueCommand ? all : mineQueue,
+      squeueGpuResponse: () => {
+        const index = ++queriesWithIndices;
+        return { delayMs: index === 2 || index === 3 ? 2000 : 0,
+          stdout: JSON.stringify({ jobs: [{ job_id: 4201, user_name: 'tester', gres_detail: ['gpu:1(IDX:' + index + ')'] }] }) };
+      },
+      computeRows: '\n',
+    });
     const backend = new ServiceHarness(dir, { env: { LION_TEST_STATE_PATCHES: '1', LION_STORAGE_DISABLED: '1' } });
     t.after(async () => {
       try { await backend.stop(); } finally { await ssh.close(); }
@@ -209,6 +240,7 @@ test('desktop state packets keep 1000 unchanged Slurm jobs out of GPU refreshes 
     await backend.invoke('connect', profileId, { password: 'test-password' });
     await backend.trust(profileId);
     await ready();
+    await backend.waitFor(() => { flush(); return latest.slurm.jobs[0]?.gpuIndices?.[0] === 1; });
     await backend.invoke('set-slurm-scope', profileId, 'all');
     await backend.waitFor(() => {
       flush();
@@ -229,6 +261,12 @@ test('desktop state packets keep 1000 unchanged Slurm jobs out of GPU refreshes 
       assert.equal(latest.slurm.jobs, jobs);
     }
     assert.equal(ssh.stats.slurmCommands.length, queries);
+    await backend.invoke('refresh-slurm', profileId);
+    const repeated = flush();
+    assert.deepEqual(repeated.map(p => p.slurmMeta?.status), ['loading', 'ready']);
+    t.diagnostic('Unchanged 1000-job Slurm refresh JSON bytes ' + Buffer.byteLength(JSON.stringify(repeated)));
+    assert.ok(JSON.stringify(repeated).length < 2000);
+    assert.equal(latest.slurm.jobs, jobs);
     assert.deepEqual(structuredClone(latest), await backend.invoke('state-snapshot', profileId));
     assert.deepEqual(await backend.invoke('state-snapshot'), { [profileId]: latest.revision });
     const detached = await backend.invoke('detached-state-snapshot', profileId);
@@ -236,12 +274,43 @@ test('desktop state packets keep 1000 unchanged Slurm jobs out of GPU refreshes 
     assert.equal(detached.revision, latest.revision);
     assert.equal(detached.slurm, undefined);
     assert.equal(await backend.invoke('state-snapshot', 'absent'), null);
+    all = allQueue;
+    const refresh = backend.invoke('refresh-slurm', profileId);
+    await backend.waitFor(() => queriesWithIndices === 2, 'delayed all-scope GRES');
+    await backend.waitFor(() => {
+      flush();
+      return latest.slurm.status === 'ready' && latest.slurm.jobs.length === 3;
+    }, 'primary queue before GRES', 1000);
+    assert.equal(latest.slurm.jobs[0].gpuIndices, undefined);
+    const change = backend.invoke('set-slurm-scope', profileId, 'mine');
+    await backend.waitFor(() => queriesWithIndices === 3, 'scope change before older GRES', 1000);
+    const next = backend.invoke('refresh-slurm', profileId);
+    let indices;
+    await backend.waitFor(() => {
+      indices ||= flush().find(p => p.slurmIndices);
+      return indices;
+    }, 'same-scope refresh supersedes delayed GRES', 1000);
+    await Promise.all([refresh, change, next]);
+    assert.equal(indices.slurmIndices.updates.length, 1);
+    assert.equal(indices.changes.slurm, undefined);
+    await new Promise(resolve => setTimeout(resolve, 2100));
+    assert.ok(!flush().some(p => p.slurmIndices), 'stale queries must not patch the new queue');
+    assert.equal(latest.slurm.scope, 'mine');
+    assert.deepEqual(latest.slurm.jobs[0].gpuIndices, [4]);
+    await backend.invoke('refresh-slurm', profileId);
+    const before = updates.length;
+    const same = flush();
+    assert.deepEqual(same.slice(0, 2).map(p => p.slurmMeta?.status), ['loading', 'ready']);
+    assert.equal(updates[before + 1].slurm.jobs[0].gpuIndices, undefined);
+    await backend.waitFor(() => { flush(); return latest.slurm.jobs[0]?.gpuIndices?.[0] === 5; });
+    assert.deepEqual(structuredClone(latest), await backend.invoke('state-snapshot', profileId));
     await backend.invoke('disconnect', profileId);
     flush();
     assert.equal(latest.status, 'disconnected');
     assert.deepEqual(structuredClone(latest), await backend.invoke('state-snapshot', profileId));
     await backend.invoke('connect', profileId, { password: 'test-password' });
     await ready();
+    await backend.waitFor(() => { flush(); return latest.slurm.jobs[0]?.gpuIndices?.[0] === 6; });
     assert.deepEqual(structuredClone(latest), await backend.invoke('state-snapshot', profileId));
     assert.deepEqual(recoveries, []);
     stop();

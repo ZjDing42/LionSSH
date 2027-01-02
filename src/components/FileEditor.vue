@@ -10,8 +10,9 @@ import { tags } from '@lezer/highlight';
 import { languages } from '@codemirror/language-data';
 import { language as interfaceLanguage, t } from '../i18n';
 import { createFileDocument } from '../file-newlines';
-const props = defineProps<{ modelValue: string; path: string; disabled: boolean; active: boolean }>();
-const emit = defineEmits<{ 'update:modelValue': [value: string]; save: []; error: [value: string] }>();
+import type { FileVersion } from '../file-version';
+const props = defineProps<{ modelValue: FileVersion; path: string; disabled: boolean; active: boolean }>();
+const emit = defineEmits<{ 'update:modelValue': [value: FileVersion]; save: []; error: [value: string] }>();
 const root = ref<HTMLDivElement>();
 const menuRoot = ref<HTMLDivElement>();
 const menu = ref<{ x: number; y: number; ready: boolean; selected: boolean; undo: boolean; redo: boolean } | null>(null);
@@ -117,7 +118,7 @@ onMounted(() => {
     ])), language.of([]), phrases.of(translatedPhrases()), editable.of(editableExtensions()),
     ...fileDocument.extensions,
     keymap.of([{ key: 'Mod-s', preventDefault: true, run: () => { emit('save'); return true; } }, indentWithTab]),
-    EditorView.updateListener.of(update => { if (update.docChanged) emit('update:modelValue', fileDocument.serialize(update.state)); }),
+    EditorView.updateListener.of(update => { if (update.docChanged) emit('update:modelValue', fileDocument.snapshot(update.state)); }),
     EditorView.contentAttributes.of({ 'aria-label': props.path, spellcheck: 'false' }),
   ] }) });
   void loadLanguage();
@@ -126,7 +127,7 @@ watch(() => props.path, loadLanguage);
 watch(() => props.disabled, () => editor?.dispatch({ effects: editable.reconfigure(editableExtensions()) }));
 watch(() => [props.path, props.active, props.disabled], () => { clipboardGeneration++; menu.value = null; }, { flush: 'sync' });
 watch(() => interfaceLanguage.value.resolved, updatePhrases);
-watch(() => props.modelValue, value => { if (editor && value !== fileDocument.serialize(editor.state)) editor.dispatch(fileDocument.replace(editor.state, value)); });
+watch(() => props.modelValue, value => { if (editor && !value.equals(fileDocument.snapshot(editor.state))) editor.dispatch(fileDocument.replace(editor.state, value)); });
 onBeforeUnmount(() => { window.removeEventListener('keydown', closeMenuOnEscape, true); generation++; clipboardGeneration++; editor?.destroy(); editor = undefined; });
 </script>
 <template>

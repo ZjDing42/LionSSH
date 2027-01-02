@@ -6,7 +6,7 @@ use crate::{
 };
 use russh_sftp::{
     client::error::Error as SftpError,
-    protocol::{FileAttributes, OpenFlags, Packet, StatusCode},
+    protocol::{FileAttributes, OpenFlags, Packet, SftpHandle, StatusCode},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -37,6 +37,9 @@ const SAMPLE_WINDOW: u64 = 1024 * 1024;
 const PERSIST_INTERVAL: Duration = Duration::from_secs(3);
 const PERSIST_BYTES: u64 = 16 * 1024 * 1024;
 const PERSIST_VERSION: u32 = 1;
+const CHANGED_TARGET: &str = "SSH 目标已变化，请重新连接原服务器后继续，或取消并重新传输";
+pub(crate) const EXPIRED_DRAG: &str = "SSH 目标已变化，请取消任务后重新拖出";
+const UNKNOWN_TARGET: &str = "无法确认旧任务的 SSH 目标，请取消并重新传输";
 const MAX_JOBS: usize = 512;
 const ROOTS_PER_BATCH: usize = 256;
 
@@ -60,9 +63,44 @@ fn roots_per_job(count: usize, available: usize) -> Result<usize, String> {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Location {
     pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) file_target: Option<String>,
     pub path: String,
 }
 impl Location {
+    // Capture the authenticated route before the first await. A native drag
+    // may already have bound its source before the OS requested the bytes.
+    pub(crate) fn bind<'a>(
+        service: &Service,
+        locations: impl IntoIterator<Item = &'a mut Self>,
+    ) -> Result<(), String> {
+        let mut routes = HashMap::new();
+        for location in locations {
+            let Some(id) = &location.profile_id else { continue };
+            if !routes.contains_key(id) {
+                routes.insert(id.clone(), service.file_connection(id)?.file_target.clone());
+            }
+            let route = &routes[id];
+            if location.file_target.as_ref().is_some_and(|old| old != route) {
+                return Err(CHANGED_TARGET.into());
+            }
+            location.file_target = Some(route.clone());
+        }
+        Ok(())
+    }
+    pub(crate) fn check(&self, connection: &crate::ssh::Connection) -> Result<(), &'static str> {
+        match &self.file_target {
+            None => Err(UNKNOWN_TARGET),
+            Some(target) if *target != connection.file_target => Err(CHANGED_TARGET),
+            Some(_) => Ok(()),
+        }
+    }
+    fn bound(&self) -> bool {
+        self.profile_id.is_none() || self.file_target.is_some()
+    }
+    pub(crate) fn public(&self) -> Value {
+        json!({"profileId": self.profile_id, "path": self.path})
+    }
     pub(crate) fn child(&self, name: &str) -> Result<Self, String> {
         files::valid_name(name)?;
         let path = if self.profile_id.is_some() {
@@ -84,6 +122,7 @@ impl Location {
         };
         Ok(Self {
             profile_id: self.profile_id.clone(),
+            file_target: self.file_target.clone(),
             path,
         })
     }
@@ -100,6 +139,7 @@ impl Location {
     fn parent(&self) -> Self {
         Self {
             profile_id: self.profile_id.clone(),
+            file_target: self.file_target.clone(),
             path: if self.profile_id.is_some() {
                 files::parent(&self.path).into()
             } else {
@@ -144,8 +184,10 @@ impl Disk {
     async fn connect(service: &Arc<Service>, at: &Location) -> Result<Self, String> {
         files::valid_path(&at.path)?;
         if let Some(id) = &at.profile_id {
+            let connection = service.file_connection(id)?;
+            at.check(&connection)?;
             Ok(Self::Remote(
-                service.files.transfer_session(service, id).await?,
+                service.files.transfer_session(service, id, connection).await?,
             ))
         } else {
             if !Path::new(&at.path).is_absolute() {
@@ -222,7 +264,7 @@ impl Disk {
                 let mut names = Vec::new();
                 let mut read_error = None;
                 loop {
-                    match t.raw.readdir(handle.as_str()).await {
+                    match t.raw.readdir(handle.as_bytes()).await {
                         Ok(batch) => {
                             for entry in batch.files {
                                 if !matches!(entry.filename.as_str(), "." | "..") {
@@ -302,7 +344,7 @@ impl Disk {
                 let res = t
                     .raw
                     .fsetstat(
-                        handle.as_str(),
+                        handle.as_bytes(),
                         FileAttributes {
                             size: Some(size),
                             ..FileAttributes::empty()
@@ -461,7 +503,7 @@ enum RangeReader {
     Local(fs::File),
     Remote {
         sftp: Arc<TransferSftp>,
-        handle: String,
+        handle: SftpHandle,
         closed: bool,
     },
     #[cfg(test)]
@@ -564,7 +606,7 @@ impl RangeReader {
                                 job.check_active()?;
                                 let chunk = (gap_end - cursor).min(effective_read_len) as u32;
                                 let gap_data =
-                                    match sftp.raw.read(handle.as_str(), cursor, chunk).await {
+                                    match sftp.raw.read(handle.as_bytes(), cursor, chunk).await {
                                         Ok(data) => data.data,
                                         Err(SftpError::Status(status))
                                             if status.status_code == StatusCode::Eof =>
@@ -607,7 +649,7 @@ impl RangeReader {
             closed,
         } = &mut self
         {
-            if !*closed && !handle.is_empty() {
+            if !*closed {
                 *closed = true;
                 let _ = tokio::time::timeout(
                     Duration::from_secs(2),
@@ -626,7 +668,7 @@ impl Drop for RangeReader {
             closed,
         } = self
         {
-            if !*closed && !handle.is_empty() {
+            if !*closed {
                 *closed = true;
                 let raw = sftp.raw.clone();
                 let handle = std::mem::take(handle);
@@ -760,6 +802,41 @@ impl Drop for StreamingGuard<'_> {
         self.0.store(false, Ordering::SeqCst);
     }
 }
+// A native drop uses a temporary directory owned by the OS drag operation.
+// Once the operation returns an error it cannot accept a resumed download.
+fn mark_expired_drag(state: &mut Value) {
+    if state["nativeDrop"] == true && (state["error"] == CHANGED_TARGET || state["error"] == EXPIRED_DRAG) {
+        state["requiresNewDrag"] = json!(true);
+        state["error"] = json!(EXPIRED_DRAG);
+    }
+}
+
+// Shutdown and restart discard transient connection errors, but an unsafe
+// destination still requires action until the user explicitly resumes.
+fn clear_transient_error(state: &mut Value) {
+    mark_expired_drag(state);
+    if state["error"] != CHANGED_TARGET && state["error"] != UNKNOWN_TARGET && state["error"] != EXPIRED_DRAG {
+        state["error"] = Value::Null;
+    }
+}
+
+// Check both endpoints even when the first one is still offline.
+fn connections_ready(service: &Service, locations: [&Location; 2]) -> Result<bool, &'static str> {
+    let mut ready = true;
+    for location in locations {
+        if let Some(id) = &location.profile_id {
+            if !location.bound() {
+                return Err(UNKNOWN_TARGET);
+            }
+            match service.file_connection(id) {
+                Ok(connection) => location.check(&connection)?,
+                Err(_) => ready = false,
+            }
+        }
+    }
+    Ok(ready)
+}
+
 fn location_matches_profile(location: &Location, profile_id: &str) -> bool {
     location.profile_id.as_deref() == Some(profile_id)
 }
@@ -786,16 +863,19 @@ impl Transfers {
         let mut pending_cleanup = Vec::new();
         if let Some(path) = storage.as_deref() {
             let loaded = load_persisted(path);
-            pending_cleanup = loaded.pending_cleanup;
+            pending_cleanup = loaded.pending_cleanup.into_iter().filter(Location::bound).collect();
             for saved in loaded.jobs {
                 let mut state = saved.state;
-                let failed = state["status"].as_str() == Some("failed");
+                let unknown = !saved.source.bound() || !saved.target.bound();
+                let failed = !unknown && state["status"].as_str() == Some("failed");
                 let status = if failed { "failed" } else { "paused" };
                 state["status"] = json!(status);
                 state["speed"] = json!(0);
                 state["remaining"] = Value::Null;
-                if !failed {
-                    state["error"] = Value::Null;
+                if unknown {
+                    state["error"] = json!(UNKNOWN_TARGET);
+                } else if !failed {
+                    clear_transient_error(&mut state);
                 }
                 let elapsed = Elapsed::from_saved(saved.elapsed);
                 state["elapsed"] = json!(elapsed.total());
@@ -880,7 +960,7 @@ impl Transfers {
             }
             if status != "failed" {
                 state["status"] = json!("paused");
-                state["error"] = Value::Null;
+                clear_transient_error(&mut state);
             }
             state["speed"] = json!(0);
             state["remaining"] = Value::Null;
@@ -957,6 +1037,9 @@ impl Transfers {
             .map_err(|e| format!("保存传输进度任务失败：{e}"))?
     }
     fn queue_cleanup(&self, location: Location) {
+        if !location.bound() {
+            return;
+        }
         let mut pending = self.pending_cleanup.lock().unwrap();
         if !pending.contains(&location) {
             pending.push(location);
@@ -1174,6 +1257,9 @@ impl Transfers {
                 match rt.state["status"].as_str().unwrap_or("") {
                     "completed" => {}
                     "cancelled" => return Err("传输已取消".into()),
+                    "paused" if rt.state["error"].is_string() => {
+                        return Err(rt.state["error"].as_str().unwrap().into());
+                    }
                     "failed" => return Err(rt.state["error"].as_str().unwrap_or("传输失败").into()),
                     _ => complete = false,
                 }
@@ -1192,7 +1278,7 @@ impl Transfers {
         if self.closing.load(Ordering::SeqCst) {
             return Err("应用正在关闭".into());
         }
-        let sources: Vec<Location> =
+        let mut sources: Vec<Location> =
             serde_json::from_value(args["sources"].clone()).map_err(|_| "传输来源无效")?;
         let mut target: Location =
             serde_json::from_value(args["target"].clone()).map_err(|_| "传输目标无效")?;
@@ -1205,6 +1291,7 @@ impl Transfers {
         } else {
             return Err("传输记录已满，请清除已完成任务".into());
         };
+        Location::bind(service, std::iter::once(&mut target).chain(&mut sources))?;
         let disk = Disk::connect(service, &target).await?;
         target.path = disk.canonical(&target.path).await?;
         if disk.stat(&target.path).await?.is_none_or(|s| s.kind != 1) {
@@ -1231,16 +1318,12 @@ impl Transfers {
             if !canonical_parents.contains_key(&key) {
                 let disk = Disk::connect(service, &source).await?;
                 let path = disk.canonical(&parent.path).await?;
-                canonical_parents.insert(key.clone(), (disk, Location { path, ..parent }));
+                canonical_parents.insert(key.clone(), Location { path, ..parent });
             }
-            let (disk, parent) = &canonical_parents[&key];
+            let parent = &canonical_parents[&key];
             let source = parent.child(&label)?;
             let destination = target.child(single_name.as_deref().unwrap_or(&label))?;
-            // Batched scans check every source in prepare under the worker
-            // semaphore so a high-latency listing can be paused or cancelled.
-            if width == 1 && disk.stat(&source.path).await?.is_none() {
-                return Err("来源文件已不存在".into());
-            }
+            // All source LSTATs run in prepare under the worker semaphore.
             if source.profile_id == destination.profile_id
                 && destination
                     .path
@@ -1266,7 +1349,7 @@ impl Transfers {
             } else {
                 "copy"
             };
-            let mut state = json!({"id":id,"name":label,"source":source,"target":destination,"direction":direction,"status":"queued","total":null,"transferred":0,"skipped":0,"nativeDrop":args["nativeDrop"] == true,"speed":0,"elapsed":0,"remaining":null,"error":null,"createdAt":crate::service::now(),"currentPath":source.path});
+            let mut state = json!({"id":id,"name":label,"source":source.public(),"target":destination.public(),"direction":direction,"status":"queued","total":null,"transferred":0,"skipped":0,"nativeDrop":args["nativeDrop"] == true,"speed":0,"elapsed":0,"remaining":null,"error":null,"createdAt":crate::service::now(),"currentPath":source.path});
             if chunk.len() > 1 {
                 state["sourceCount"] = json!(chunk.len());
             }
@@ -1303,9 +1386,11 @@ impl Transfers {
         self.cleanup_local();
         let ids: Vec<_> = pending.iter().map(|j| j.id.clone()).collect();
         self.request_persist();
-        for job in pending {
+        for job in &pending {
             let initial_state = job.runtime.lock().unwrap().state.clone();
             service.file_event(initial_state);
+        }
+        for job in pending {
             self.start(service, job);
         }
         Ok(json!(ids))
@@ -1329,10 +1414,13 @@ impl Transfers {
             .get(id)
             .cloned()
             .ok_or("传输任务不存在")?;
-        let status = job.runtime.lock().unwrap().state["status"]
-            .as_str()
-            .unwrap_or("")
-            .to_owned();
+        let status = {
+            let rt = job.runtime.lock().unwrap();
+            if rt.state["requiresNewDrag"] == true && matches!(action, "pause" | "resume" | "retry") {
+                return Err(EXPIRED_DRAG.into());
+            }
+            rt.state["status"].as_str().unwrap_or("").to_owned()
+        };
         if ["completed", "cancelled"].contains(&status.as_str()) && action != "dismiss" {
             return Err("传输任务已经结束".into());
         }
@@ -1345,8 +1433,19 @@ impl Transfers {
                 }
             }
             "resume" | "retry" => {
-                job.desired.store(0, Ordering::SeqCst);
-                job.update(service, "queued", None);
+                if let Err(reason) = connections_ready(service, [&job.source, &job.target]) {
+                    self.pause_for_target(service, &job, reason);
+                    return Ok(Value::Null);
+                }
+                {
+                    // A sibling can invalidate the drag during the connection check.
+                    let mut rt = job.runtime.lock().unwrap();
+                    if rt.state["requiresNewDrag"] == true {
+                        return Err(EXPIRED_DRAG.into());
+                    }
+                    job.desired.store(0, Ordering::SeqCst);
+                    job.update_locked(service, &mut rt, "queued", None);
+                }
                 self.request_persist();
                 self.start(service, job.clone());
             }
@@ -1649,6 +1748,41 @@ impl Transfers {
         }
         Ok(())
     }
+    fn pause_for_target(self: &Arc<Self>, service: &Service, job: &Job, reason: &str) {
+        let native_drop = job.runtime.lock().unwrap().state["nativeDrop"] == true;
+        if reason == CHANGED_TARGET && native_drop {
+            // The OS requests all files in one drag through a single temporary
+            // directory. Returning an error ends that promise for every item.
+            // Snapshot the batch first, then lock only one runtime at a time.
+            let batch: Vec<_> = self.jobs.lock().unwrap().values()
+                .filter(|other| other.batch == job.batch)
+                .cloned()
+                .collect();
+            for other in batch {
+                let mut rt = other.runtime.lock().unwrap();
+                if rt.state["nativeDrop"] != true || rt.state["requiresNewDrag"] == true
+                    || matches!(rt.state["status"].as_str(), Some("completed" | "cancelled"))
+                {
+                    continue;
+                }
+                if other.desired.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+                    || other.desired.load(Ordering::SeqCst) == 1
+                {
+                    other.update_locked(service, &mut rt, "paused", Some(EXPIRED_DRAG.into()));
+                    other.wake.notify_one();
+                }
+            }
+            self.request_persist();
+            return;
+        }
+        // Do not override cancellation or shutdown.
+        if job.desired.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+            || job.desired.load(Ordering::SeqCst) == 1
+        {
+            job.update(service, "paused", Some(reason.into()));
+            self.request_persist();
+        }
+    }
     async fn reconnect(
         self: &Arc<Self>,
         service: &Service,
@@ -1663,53 +1797,64 @@ impl Transfers {
         if desired == 3 {
             return Err(SHUTDOWN.into());
         }
-        for location in locations {
-            if let Some(id) = &location.profile_id {
-                service.files.invalidate(id);
+        match connections_ready(service, locations) {
+            Err(reason) => self.pause_for_target(service, job, reason),
+            Ok(ready) => {
+                for location in locations {
+                    if let Some(id) = &location.profile_id {
+                        service.files.invalidate(id);
+                    }
+                }
+                if ready {
+                    return Err(error);
+                }
+                job.update(service, "waiting", Some(error));
+                self.request_persist();
             }
         }
-        if locations.iter().all(|location| {
-            location
-                .profile_id
-                .as_ref()
-                .is_none_or(|id| service.file_connection(id).is_ok())
-        }) {
-            return Err(error);
-        }
-        job.update(service, "waiting", Some(error));
-        self.request_persist();
         loop {
             job.ready().await?;
-            if locations.iter().all(|location| {
-                location
-                    .profile_id
-                    .as_ref()
-                    .is_none_or(|id| service.file_connection(id).is_ok())
-            }) {
-                return Ok(());
+            match connections_ready(service, locations) {
+                Err(reason) => self.pause_for_target(service, job, reason),
+                Ok(true) => return Ok(()),
+                Ok(false) => {
+                    tokio::select! { _ = tokio::time::sleep(Duration::from_secs(1)) => {}, _ = job.wake.notified() => {} }
+                }
             }
-            tokio::select! { _ = tokio::time::sleep(Duration::from_secs(1)) => {}, _ = job.wake.notified() => {} }
         }
     }
     async fn prepare(&self, service: &Arc<Service>, job: &Job, plan: &mut Plan) -> Result<(), String> {
         let _slot = self.slot(job).await?;
         job.update(service, "scanning", None);
+        connections_ready(service, [&job.source, &job.target])?;
         let source = Disk::connect(service, &job.source).await?;
         let mut stack: Vec<_> = plan.extra_roots.iter().rev().cloned().collect();
         stack.push((job.source.clone(), job.target.clone()));
         let mut steps = Vec::new();
         let mut total = 0u64;
         while let Some((from, to)) = stack.pop() {
-            match job.desired.load(Ordering::SeqCst) {
-                1 => return Err(REOPEN.into()),
-                3 => return Err(SHUTDOWN.into()),
-                _ => {}
-            }
-            job.ready().await?;
+            job.check_active()?;
             if !plan.extra_roots.is_empty() {
                 job.set_batch_paths(&from, &to);
             }
-            let stamp = source.stat(&from.path).await?.ok_or("来源已不存在")?;
+            // LSTAT owns no handle. Drop it on pause/cancel, but keep the
+            // same request across stale wakeups. Directory reads still close
+            // their handles before returning.
+            let stamp = {
+                let lookup = source.stat(&from.path);
+                tokio::pin!(lookup);
+                loop {
+                    let notified = job.wake.notified();
+                    job.check_active()?;
+                    tokio::select! {
+                        _ = notified => continue,
+                        result = &mut lookup => {
+                            job.check_active()?;
+                            break result?.ok_or("来源已不存在")?;
+                        }
+                    }
+                }
+            };
             if stamp.kind == 3 {
                 return Err(format!("不能传输特殊文件：{}", from.path));
             }
@@ -1828,7 +1973,7 @@ impl Transfers {
                             if step.source.profile_id == job.source.profile_id
                                 && step.source.path == job.source.path
                             {
-                                job.runtime.lock().unwrap().state["target"] = json!(step.target);
+                                job.runtime.lock().unwrap().state["target"] = step.target.public();
                             }
                             break;
                         }
@@ -2226,7 +2371,7 @@ impl Transfers {
                     }
                 } else if let Some((src_sftp, src_handle)) = remote_src.as_ref() {
                     let req = (to_read as u32).min(src_sftp.read_len.max(1) as u32);
-                    match src_sftp.raw.read(src_handle.as_str(), submitted, req).await {
+                    match src_sftp.raw.read(src_handle.as_bytes(), submitted, req).await {
                         Ok(d) if !d.data.is_empty() => Ok(d.data),
                         Ok(_) => Err("来源文件在传输期间缩短".into()),
                         Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => {
@@ -2316,7 +2461,7 @@ impl Transfers {
             let trunc_res = tokio::time::timeout(
                 Duration::from_secs(2),
                 dst_sftp.raw.fsetstat(
-                    write_handle.as_str(),
+                    &write_handle,
                     FileAttributes {
                         size: Some(acked),
                         ..FileAttributes::empty()
@@ -2343,9 +2488,9 @@ impl Transfers {
         let budget = Duration::from_secs(2);
         if dst_sftp.fsync {
             if interrupt == Some(SHUTDOWN) {
-                let _ = tokio::time::timeout(budget, dst_sftp.raw.fsync(write_handle.as_str()))
+                let _ = tokio::time::timeout(budget, dst_sftp.raw.fsync(&write_handle))
                     .await;
-            } else if let Err(e) = dst_sftp.raw.fsync(write_handle.as_str()).await {
+            } else if let Err(e) = dst_sftp.raw.fsync(&write_handle).await {
                 let _ = tokio::time::timeout(budget, dst_sftp.raw.close(write_handle)).await;
                 return Err(e.to_string());
             }
@@ -2504,7 +2649,7 @@ impl Transfers {
                                 let chunk = (gap_end - written).min(effective_read_len) as u32;
                                 let gap_data = match src_sftp
                                     .raw
-                                    .read(src_handle.as_str(), written, chunk)
+                                    .read(src_handle.as_bytes(), written, chunk)
                                     .await
                                 {
                                     Ok(d) => d.data,
@@ -2665,8 +2810,8 @@ impl Transfers {
 #[allow(clippy::too_many_arguments)]
 async fn return_err_close_remote(
     dst_sftp: &Arc<TransferSftp>,
-    write_handle: String,
-    remote_src: Option<(Arc<TransferSftp>, String)>,
+    write_handle: SftpHandle,
+    remote_src: Option<(Arc<TransferSftp>, SftpHandle)>,
     in_flight: &mut VecDeque<(u64, u64, JoinHandle<Result<(), String>>)>,
     acked: u64,
     step: &mut Step,
@@ -2685,7 +2830,7 @@ async fn return_err_close_remote(
     let _ = tokio::time::timeout(
         Duration::from_secs(2),
         dst_sftp.raw.fsetstat(
-            write_handle.as_str(),
+            &write_handle,
             FileAttributes {
                 size: Some(acked),
                 ..FileAttributes::empty()
@@ -2798,7 +2943,7 @@ impl Job {
         let elapsed = rt.elapsed.total();
         rt.state["transferred"] = json!(transferred);
         rt.state["status"] = json!("paused");
-        rt.state["error"] = Value::Null;
+        clear_transient_error(&mut rt.state);
         rt.state["speed"] = json!(0);
         rt.state["remaining"] = Value::Null;
         rt.state["elapsed"] = json!(elapsed);
@@ -2806,6 +2951,19 @@ impl Job {
     }
     fn update(&self, service: &Service, status: &str, error: Option<String>) {
         let mut rt = self.runtime.lock().unwrap();
+        // A worker may still report its previous state as it drains.
+        if rt.state["requiresNewDrag"] == true && !matches!(status, "completed" | "cancelled") {
+            return;
+        }
+        self.update_locked(service, &mut rt, status, error);
+    }
+    fn update_locked(
+        &self,
+        service: &Service,
+        rt: &mut JobRuntime,
+        status: &str,
+        error: Option<String>,
+    ) {
         let desired = self.desired.load(Ordering::SeqCst);
         let effective_status =
             if ["running", "scanning", "waiting", "queued", "conflict"].contains(&status) && desired == 1 {
@@ -2829,6 +2987,9 @@ impl Job {
             }
         }
         rt.state["error"] = json!(error);
+        if effective_status == "paused" {
+            mark_expired_drag(&mut rt.state);
+        }
         rt.state["elapsed"] = json!(elapsed);
         if effective_status != "running" {
             rt.state["speed"] = json!(0);
@@ -2985,13 +3146,29 @@ mod tests {
     }
 
     #[test]
+    fn changed_ssh_target_expires_only_temporary_native_drops() {
+        let mut drag = json!({"nativeDrop": true, "error": CHANGED_TARGET});
+        let mut download = json!({"nativeDrop": false, "error": CHANGED_TARGET});
+        let mut paused = json!({"nativeDrop": true, "error": null});
+        for state in [&mut drag, &mut download, &mut paused] {
+            clear_transient_error(state);
+            clear_transient_error(state);
+        }
+        assert_eq!(drag["error"], EXPIRED_DRAG);
+        assert_eq!(drag["requiresNewDrag"], true);
+        assert_eq!(download["error"], CHANGED_TARGET);
+        assert!(download["requiresNewDrag"].is_null());
+        assert!(paused["requiresNewDrag"].is_null());
+    }
+
+    #[test]
     fn pending_batch_survives_restart_before_scan_and_legacy_plans_still_load() {
         let legacy = json!({"steps":[],"index":0,"completed":0,"skipped":0,"prepared":false});
         let mut plan: Plan = serde_json::from_value(legacy.clone()).unwrap();
         assert_eq!(serde_json::to_value(&plan).unwrap(), legacy);
         plan.extra_roots.push((
-            Location { profile_id: Some("alpha".into()), path: "/data/a".into() },
-            Location { profile_id: Some("beta".into()), path: "/work/a".into() },
+            Location { profile_id: Some("alpha".into()), file_target: Some("alpha-route".into()), path: "/data/a".into() },
+            Location { profile_id: Some("beta".into()), file_target: Some("beta-route".into()), path: "/work/a".into() },
         ));
         let persisted = serde_json::to_value(plan.to_persisted()).unwrap();
         let restored: Plan = serde_json::from_value(persisted).unwrap();
@@ -3001,10 +3178,12 @@ mod tests {
     fn test_job(id: &str, status: &str, path: &str, part: Option<&str>) -> Arc<Job> {
         let source = Location {
             profile_id: None,
+            file_target: None,
             path: path.into(),
         };
         let target = Location {
             profile_id: Some("alpha".into()),
+            file_target: Some("alpha-route".into()),
             path: "/remote/file.bin".into(),
         };
         let step = Step {
@@ -3018,6 +3197,7 @@ mod tests {
             offset: 512,
             part: part.map(|p| Location {
                 profile_id: Some("alpha".into()),
+                file_target: Some("alpha-route".into()),
                 path: p.into(),
             }),
             approved: true,
@@ -3065,6 +3245,7 @@ mod tests {
     fn remote_names_cannot_escape_local_download_directory() {
         let root = Location {
             profile_id: None,
+            file_target: None,
             path: std::env::temp_dir().to_string_lossy().into_owned(),
         };
         for bad in ["..", "../escape", "/escape"] {
@@ -3177,6 +3358,7 @@ mod tests {
         }
         transfers.queue_cleanup(Location {
             profile_id: Some("alpha".into()),
+            file_target: Some("alpha-route".into()),
             path: "/remote/.lion-orphan.part".into(),
         });
         transfers.persist().unwrap();
@@ -3219,10 +3401,12 @@ mod tests {
         let make_step = |name: &str| Step {
             source: Location {
                 profile_id: None,
+                file_target: None,
                 path: format!("C:\\tmp\\{name}"),
             },
             target: Location {
                 profile_id: Some("alpha".into()),
+                file_target: Some("alpha-route".into()),
                 path: format!("/remote/{name}"),
             },
             stamp: Stamp {
@@ -3252,6 +3436,7 @@ mod tests {
         step1.offset = 42;
         step1.part = Some(Location {
             profile_id: Some("alpha".into()),
+            file_target: Some("alpha-route".into()),
             path: "/remote/.lion-b.part".into(),
         });
         job.sync_step(1, &step1, 100, 0);
@@ -3280,10 +3465,12 @@ mod tests {
         let make_step = |name: &str| Step {
             source: Location {
                 profile_id: None,
+                file_target: None,
                 path: format!("C:\\tmp\\{name}"),
             },
             target: Location {
                 profile_id: Some("alpha".into()),
+                file_target: Some("alpha-route".into()),
                 path: format!("/remote/{name}"),
             },
             stamp: Stamp {

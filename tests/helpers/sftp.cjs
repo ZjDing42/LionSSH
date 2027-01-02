@@ -4,8 +4,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { utils: { sftp: { STATUS_CODE: S, OPEN_MODE: M } } } = require('ssh2');
 function serveSftp(sftp, root, options, stats) {
-  const handles = new Map(); let sequence = 0, closed = false;
-  stats.sftp ||= { reads: [], writes: [], opens: 0, requests: [] };
+  const handles = new Map(); let sequence = options.sftpHandleStart ?? 0, closed = false;
+  stats.sftp ||= { reads: [], writes: [], opens: 0, requests: [], closedHandles: [] };
   const originalSend = sftp._protocol.channelData.bind(sftp._protocol);
   const protocol = Object.create(sftp._protocol);
   protocol.channelData = (id, buffer) => {
@@ -29,7 +29,14 @@ function serveSftp(sftp, root, options, stats) {
   const get = key => { const value = key.length === 4 && handles.get(key.readUInt32BE()); if (!value) throw Error('Invalid handle'); return value; };
   on('REALPATH', (id, name) => { const full = fs.realpathSync(local(name)); const remote = '/' + path.relative(root, full).split(path.sep).join('/'); sftp.name(id, [{ filename: remote, longname: remote, attrs: attrs(fs.statSync(full)) }]); });
   on('STAT', (id, name) => sftp.attrs(id, attrs(fs.statSync(local(name)))));
-  on('LSTAT', (id, name) => sftp.attrs(id, attrs(fs.lstatSync(local(name)))));
+  on('LSTAT', (id, name) => {
+    const reply = () => {
+      if (closed) return;
+      try { sftp.attrs(id, attrs(fs.lstatSync(local(name)))); }
+      catch (error) { status(id, error); }
+    };
+    if (options.sftpLstat) options.sftpLstat(name, reply); else reply();
+  });
   on('OPENDIR', (id, name) => sftp.handle(id, handle({ directory: local(name), done: false })));
   on('READDIR', (id, key) => { const h = get(key); if (h.done) return sftp.status(id, S.EOF); h.done = true;
     sftp.name(id, fs.readdirSync(h.directory).map(name => ({ filename: name, longname: name, attrs: attrs(fs.lstatSync(path.join(h.directory, name))) }))); });
@@ -96,6 +103,7 @@ function serveSftp(sftp, root, options, stats) {
     const finish = () => {
       if (h.fd !== undefined) { fs.closeSync(h.fd); h.fd = undefined; }
       handles.delete(key.readUInt32BE());
+      stats.sftp.closedHandles.push(key.toString('hex'));
       status(id);
     };
     h.closing = true;

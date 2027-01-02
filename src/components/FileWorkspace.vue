@@ -6,11 +6,22 @@ import FileTransfers from './FileTransfers.vue';
 import { t, message } from '../i18n';
 import type { LionApi, Profile, ServerState } from '../types';
 import type { FileContent, FileDeleteProgress, FileDrop, FileEntry, FileListing, FileLocation, FileTransfer } from '../file-types';
+import { fileVersion, type FileVersion } from '../file-version';
 import { FILE_ROW_HEIGHT, fileWindow, pruneListings, selectionRoots } from '../file-tree';
 const FileEditor = defineAsyncComponent(() => import('./FileEditor.vue'));
 const props = defineProps<{ visible: boolean; api: LionApi | undefined; profileId: string; profiles: Profile[]; states: Record<string, ServerState>; disabled: boolean; detached?: boolean; detachedProfileIds?: string[] }>();
 const emit = defineEmits<{ back: []; connect: []; detach: []; snapshotChange: [snapshot: unknown] }>();
-interface Tab extends FileContent { path: string; name: string; text: string; saved: string; loading: boolean; saving: boolean; error: string; zoom: number }
+interface Tab extends Omit<FileContent, 'text'> { path: string; name: string; text: FileVersion; saved: FileVersion; loading: boolean; saving: boolean; error: string; zoom: number }
+function versions(text = '', saved = text) {
+  const current = fileVersion(text);
+  return { text: current, saved: text === saved ? current : fileVersion(saved) };
+}
+function edit(tab: Tab, value: FileVersion) {
+  // Equal file contents can have distinct visible line boundaries. Keep the
+  // current editor version when marking clean, including across tab switches.
+  if (value.equals(tab.saved)) tab.saved = value;
+  tab.text = value;
+}
 interface SnapshotTab { kind: 'text' | 'image'; path: string; name: string; text?: string; saved?: string; clean?: boolean; reload?: boolean; encoding?: string; revision?: string; size?: number; zoom?: number; data?: string }
 interface Group { path: string; input: string; tree: Record<string, FileEntry[]>; expanded: string[]; selected: string[]; anchor: string; tabs: Tab[]; active: string; loading: string[]; initialized: boolean; treeLoaded: boolean; navigation: number; error: string }
 const groups = reactive<Record<string, Group>>({});
@@ -305,7 +316,7 @@ async function readTab(profileId: string, current: Group, tab: Tab) {
   try {
     const content = await request<FileContent>('read', { profileId, path: tab.path });
     if (!current.tabs.includes(tab)) return;
-    Object.assign(tab, content, { text: content.text || '', saved: content.text || '' });
+    Object.assign(tab, content, versions(content.text));
     if (!props.visible || profileId !== props.profileId || tab !== active.value) releasePreview(tab);
   } catch (error) {
     if (current.tabs.includes(tab)) tab.error = errorText(error);
@@ -319,7 +330,7 @@ function reloadPendingFiles(profileId: string) {
   const current = groups[profileId];
   if (!current) return;
   for (const tab of current.tabs) {
-    if (tab.kind === 'image' ? !tab.data && props.visible && tab === active.value : tab.loading && !tab.text) {
+    if (tab.kind === 'image' ? !tab.data && props.visible && tab === active.value : tab.loading && !tab.text.serialize()) {
       void readTab(profileId, current, tab);
     }
   }
@@ -366,7 +377,7 @@ function exportSnapshot(profileId = props.profileId) {
     active: current.active,
     sidebarWidth: sidebarWidth.value,
     tabs: current.tabs
-      .filter(tab => !tab.loading || (tab.kind === 'image' && !tab.data) || (tab.kind === 'text' && !tab.text))
+      .filter(tab => !tab.loading || (tab.kind === 'image' && !tab.data) || (tab.kind === 'text' && !tab.text.serialize()))
       .map((tab): SnapshotTab => {
         if (tab.kind === 'image') {
           return {
@@ -380,7 +391,7 @@ function exportSnapshot(profileId = props.profileId) {
           };
         }
         const clean = tab.text === tab.saved;
-        if (clean && (tab.loading || tab.text.length > COMPACT_TEXT_LIMIT)) {
+        if (clean && (tab.loading || tab.text.serialize().length > COMPACT_TEXT_LIMIT)) {
           return {
             kind: 'text',
             path: tab.path,
@@ -396,8 +407,8 @@ function exportSnapshot(profileId = props.profileId) {
           kind: 'text',
           path: tab.path,
           name: tab.name,
-          text: tab.text,
-          ...(clean ? { clean: true } : { saved: tab.saved }),
+          text: tab.text.serialize(),
+          ...(clean ? { clean: true } : { saved: tab.saved.serialize() }),
           encoding: tab.encoding,
           revision: tab.revision,
           size: tab.size,
@@ -427,8 +438,7 @@ function restoreSnapshot(profileId: string, raw: unknown) {
           kind: 'image',
           path: item.path,
           name: item.name,
-          text: '',
-          saved: '',
+          ...versions(),
           data: hasData ? item.data : '',
           encoding: item.encoding,
           revision: item.revision,
@@ -444,8 +454,7 @@ function restoreSnapshot(profileId: string, raw: unknown) {
           kind: 'text',
           path: item.path,
           name: item.name,
-          text: '',
-          saved: '',
+          ...versions(),
           encoding: item.encoding,
           revision: item.revision,
           size: item.size ?? 0,
@@ -461,8 +470,7 @@ function restoreSnapshot(profileId: string, raw: unknown) {
         kind: 'text',
         path: item.path,
         name: item.name,
-        text,
-        saved,
+        ...versions(text, saved),
         encoding: item.encoding,
         revision: item.revision,
         size: item.size ?? 0,
@@ -510,7 +518,7 @@ function listUnsaved(profileId?: string) {
 }
 function getDraft(profileId: string, path: string) {
   const tab = groups[profileId]?.tabs.find(t => t.path === path && t.kind === 'text');
-  return tab ? { text: tab.text, encoding: tab.encoding || 'utf8' } : undefined;
+  return tab ? { text: tab.text.serialize(), encoding: tab.encoding || 'utf8' } : undefined;
 }
 async function saveUnsaved(profileId?: string) {
   for (const id of new Set(listUnsaved(profileId).map(file => file.profileId))) {
@@ -598,17 +606,20 @@ async function open(entry: FileEntry, id = props.profileId) {
     return;
   }
   if (current.tabs.length >= 32) { current.error = t('请先关闭一些文件标签（最多 32 个）'); return; }
-  const tab: Tab = reactive({ path: entry.path, name: entry.name, kind: 'text', size: entry.size || 0, text: '', saved: '', loading: true, saving: false, error: '', zoom: 1 });
+  const tab: Tab = reactive({ path: entry.path, name: entry.name, kind: 'text', size: entry.size || 0, ...versions(), loading: true, saving: false, error: '', zoom: 1 });
   current.tabs.push(tab);
   current.active = entry.path;
   await readTab(id, current, tab);
 }
 async function save(tab: Tab, id = props.profileId): Promise<boolean> {
   if (tab.saving || tab.kind !== 'text' || tab.saved === tab.text) return tab.saved === tab.text;
-  tab.saving = true; const text = tab.text;
+  tab.saving = true; const version = tab.text;
   try {
-    const result = await request<{ revision: string; size: number }>('save', { profileId: id, path: tab.path, text, encoding: tab.encoding, revision: tab.revision });
-    tab.saved = text; tab.revision = result.revision; tab.size = result.size; tab.error = ''; return true;
+    const result = await request<{ revision: string; size: number }>('save', { profileId: id, path: tab.path, text: version.serialize(), encoding: tab.encoding, revision: tab.revision });
+    tab.saved = version;
+    edit(tab, tab.text);
+    tab.revision = result.revision; tab.size = result.size; tab.error = '';
+    return tab.text === tab.saved;
   } catch (error) { tab.error = errorText(error); return false; }
   finally { tab.saving = false; }
 }
@@ -962,7 +973,7 @@ onBeforeUnmount(() => { unmounted = true; clearTimeout(snapshotTimer); clearTime
       <main class="files-content">
         <div class="files-tabs" role="tablist" :aria-label="t('打开的文件')"><div v-for="tab in group.tabs" :key="tab.path" class="files-tab" :class="{ active: group.active === tab.path }" role="tab" :aria-selected="group.active === tab.path" :title="tab.path" tabindex="0" @click="group.active = tab.path" @keydown.enter="group.active = tab.path"><FileIcon :name="tab.name" :size="14" /><span>{{ tab.name }}</span><span v-if="tab.text !== tab.saved" class="files-dirty" :title="t('未保存')">●</span><button class="icon-button" :title="t('关闭文件')" :disabled="tab.saving" @click.stop="close(tab)"><Icon name="close" :size="13" /></button></div></div>
         <div v-if="active" class="files-content-toolbar"><span :title="active.path">{{ active.path }}</span><template v-if="active.kind === 'image'"><button class="icon-button" :title="t('缩小')" @click="active.zoom = Math.max(.1, active.zoom - .25)">−</button><button class="files-zoom" :title="t('恢复缩放')" @click="active.zoom = 1">{{ Math.round(active.zoom * 100) }}%</button><button class="icon-button" :title="t('放大')" @click="active.zoom = Math.min(5, active.zoom + .25)">+</button></template><button v-else class="icon-button" :title="t('保存（Ctrl+S）')" :disabled="!connected || active.loading || active.saving || active.text === active.saved" @click="save(active)"><Icon name="save" :size="16" /></button></div>
-        <div class="files-panes"><template v-for="tab in group.tabs" :key="JSON.stringify([profileId, tab.path])"><div v-show="group.active === tab.path" class="files-pane" role="tabpanel"><div v-if="tab.loading" class="files-empty">{{ t('正在打开文件…') }}</div><template v-else><div v-if="tab.error" class="files-notice error" role="alert">{{ tab.error }}</div><div v-if="tab.kind === 'image'" class="files-image" @wheel="zoomImage(tab, $event)"><img v-if="tab.data && visible && group.active === tab.path" :src="tab.data" :alt="tab.name" :style="{ width: `${tab.zoom * 100}%`, maxWidth: `${tab.zoom * 100}%` }" draggable="false" /></div><FileEditor v-else-if="tab.revision" v-model="tab.text" :path="tab.path" :active="visible && group.active === tab.path" :disabled="!connected || tab.saving" @save="save(tab)" @error="tab.error = $event" /></template></div></template><div v-if="!group.tabs.length" class="files-empty"><Icon name="folder" :size="48" /><strong>{{ t('选择文件开始浏览') }}</strong><span>{{ t('文本可编辑 · 图片可预览') }}</span></div></div>
+        <div class="files-panes"><template v-for="tab in group.tabs" :key="JSON.stringify([profileId, tab.path])"><div v-show="group.active === tab.path" class="files-pane" role="tabpanel"><div v-if="tab.loading" class="files-empty">{{ t('正在打开文件…') }}</div><template v-else><div v-if="tab.error" class="files-notice error" role="alert">{{ tab.error }}</div><div v-if="tab.kind === 'image'" class="files-image" @wheel="zoomImage(tab, $event)"><img v-if="tab.data && visible && group.active === tab.path" :src="tab.data" :alt="tab.name" :style="{ width: `${tab.zoom * 100}%`, maxWidth: `${tab.zoom * 100}%` }" draggable="false" /></div><FileEditor v-else-if="tab.revision" :model-value="tab.text" @update:model-value="edit(tab, $event)" :path="tab.path" :active="visible && group.active === tab.path" :disabled="!connected || tab.saving" @save="save(tab)" @error="tab.error = $event" /></template></div></template><div v-if="!group.tabs.length" class="files-empty"><Icon name="folder" :size="48" /><strong>{{ t('选择文件开始浏览') }}</strong><span>{{ t('文本可编辑 · 图片可预览') }}</span></div></div>
         <footer class="files-status"><span>{{ active?.kind === 'image' ? t('图片预览') : active?.encoding?.toUpperCase() || 'SFTP' }}</span><span v-if="active?.text !== active?.saved">{{ t('未保存') }}</span><span class="files-status-end">{{ profile?.name }}</span></footer>
       </main>
       <FileTransfers :tasks="visibleTasks" :profile-id="profileId" :profiles="profiles" :api="api" :disabled="disabled" @error="(value, id) => { getGroup(id || props.profileId).error = value; }" />

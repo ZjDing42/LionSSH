@@ -8,14 +8,15 @@ const { ServiceHarness } = require('./helpers/service-harness.cjs');
 const { localSshServer } = require('./helpers/local-ssh.cjs');
 const { profile, delay } = require('./helpers/fixtures.cjs');
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
-async function fixture(t) {
+async function fixture(t, options = {}) {
   const root = path.resolve(__dirname, '../test-output'); await fs.mkdir(root, { recursive: true });
   const directory = await fs.mkdtemp(path.join(root, 'files-backend-'));
   const remote = path.join(directory, 'remote'), other = path.join(directory, 'other'), local = path.join(directory, 'local');
   await Promise.all([remote, other].map(r => fs.mkdir(path.join(r, 'home/tester'), { recursive: true }))); await fs.mkdir(local);
-  const first = await localSshServer({ sftpRoot: remote, sftpReadDelay: 6 });
+  const first = await localSshServer({ ...options, sftpRoot: remote, sftpReadDelay: 6 });
   const second = await localSshServer({ sftpRoot: other });
-  const backend = new ServiceHarness(path.join(directory, 'data'));
+  const dataDir = path.join(directory, 'data');
+  let backend = new ServiceHarness(dataDir);
   t.after(async () => { await backend.stop(); await first.close(); await second.close(); assert.equal(path.dirname(directory), root); await fs.rm(directory, { recursive: true, force: true }); });
   await backend.invoke('initial');
   for (const [id, ssh] of [['alpha', first], ['beta', second]]) {
@@ -31,8 +32,186 @@ async function fixture(t) {
   };
   const done = id => job(id, t => { if (t.status === 'failed') throw Error(t.error); return t.status === 'completed'; });
   const start = async (sourceId, source, targetId, target) => (await call('transfer', { sources: [{ profileId: sourceId, path: source }], target: { profileId: targetId, path: target } }))[0];
-  return { call, job, done, start, backend, first, remote, other, local };
+  async function restart(edit) {
+    await backend.stop();
+    const file = path.join(dataDir, 'transfers.json');
+    const saved = JSON.parse(await fs.readFile(file, 'utf8'));
+    if (edit) await fs.writeFile(file, JSON.stringify(edit(saved)));
+    backend = new ServiceHarness(dataDir);
+    await backend.invoke('initial');
+    return saved;
+  }
+  return { call, job, done, start, get backend() { return backend; }, restart, first, second, remote, other, local };
 }
+
+async function reconnectAlpha(f, server) {
+  await f.backend.invoke('save-profile', profile(server, { id: 'alpha', name: 'Renamed' }));
+  const index = f.backend.messages.length;
+  await f.backend.invoke('connect', 'alpha', { password: 'test-password' });
+  const event = await f.backend.waitFor(messages => messages.slice(index).find(m =>
+    m.payload?.profileId === 'alpha' && (m.event === 'lion:host-key' || m.payload.status === 'connected')));
+  if (event.event === 'lion:host-key') await f.backend.trust('alpha', true, index);
+  await f.backend.state('alpha', state => state.status === 'connected');
+}
+
+for (const count of [255, 256, 257]) {
+  test(`download queues all ${count} selections before source LSTAT replies and bounds scanning`, { timeout: 90000 }, async t => {
+    const held = [];
+    const f = await fixture(t, { sftpLstat: (name, reply) => held.push({ name, reply }) });
+    const sources = Array.from({ length: count }, (_, i) => ({ profileId: 'alpha', path: '/home/tester/' + i }));
+    await Promise.all(sources.map(source => fs.writeFile(path.join(f.remote, source.path), 'content')));
+    const target = { profileId: null, path: f.local };
+    const ids = await f.call('transfer', { sources, target });
+    assert.equal(ids.length, count <= 256 ? count : 2);
+    const events = f.backend.messages.filter(m => m.event === 'lion:files');
+    assert.deepEqual(events.slice(0, ids.length).map(m => m.payload.status), ids.map(() => 'queued'));
+    await f.backend.waitFor(() => held.length >= Math.min(3, ids.length), 'limited concurrent LSTATs');
+    assert.equal(held.length, Math.min(3, ids.length));
+    // The grouped selection has only two workers. Add independent requests
+    // so the same three-slot limit and two replacements are observable.
+    if (ids.length === 2) await f.call('transfer', { sources: sources.slice(2, 5), target });
+    await f.backend.waitFor(() => held.length >= 3, 'all scan slots occupied');
+    const scanning = (await f.call('transfers')).filter(job => job.status === 'scanning');
+    assert.equal(scanning.length, 3);
+    assert.equal(held.length, 3);
+    const [cancelled, paused] = scanning;
+    await f.call('control', { id: cancelled.id, action: 'cancel' });
+    await f.backend.waitFor(() => held.length >= 4, 'cancellation releases a slot before LSTAT returns');
+    await f.job(cancelled.id, job => job.status === 'cancelled');
+    await f.call('control', { id: paused.id, action: 'pause' });
+    await f.backend.waitFor(() => held.length >= 5, 'pause releases a slot before LSTAT returns');
+    await f.job(paused.id, job => job.status === 'paused');
+    assert.equal(held.length, 5);
+    for (const job of [cancelled, paused]) held.find(request => request.name === job.source.path).reply();
+    assert.deepEqual(await fs.readdir(f.local), []);
+  });
+}
+
+test('an invalid source fails independently after queueing', { timeout: 60000 }, async t => {
+  const f = await fixture(t);
+  await fs.writeFile(path.join(f.remote, 'home/tester/valid'), 'valid');
+  const sources = ['missing', 'valid'].map(name => ({ profileId: 'alpha', path: '/home/tester/' + name }));
+  const [bad, good] = await f.call('transfer', { sources, target: { profileId: null, path: f.local } });
+  await f.job(bad, job => job.status === 'failed' && job.error.includes('来源已不存在'));
+  await f.done(good);
+  assert.equal(await fs.readFile(path.join(f.local, 'valid'), 'utf8'), 'valid');
+});
+
+test('restored upload and deferred cancellation cleanup stay bound to the original SSH target', { timeout: 120000 }, async t => {
+  const f = await fixture(t);
+  f.first.setSftpFailure(true);
+  const file = path.join(f.local, 'restore');
+  await fs.writeFile(file, 'private');
+  const id = await f.start(null, file, 'alpha', '/home/tester');
+  await f.job(id, task => task.status === 'failed');
+  const saved = await f.restart();
+  const step = saved.jobs[0].plan.steps[0];
+  assert.match(step.part.fileTarget, /^[a-f0-9]{64}$/);
+  assert.equal(step.part.fileTarget, saved.jobs[0].target.fileTarget);
+  const original = path.join(f.remote, step.part.path);
+  const unrelated = path.join(f.other, step.part.path);
+  await fs.writeFile(unrelated, 'keep');
+  await reconnectAlpha(f, f.second);
+  await f.call('control', { id, action: 'retry' });
+  await f.job(id, task => task.status === 'paused' && task.error?.includes('SSH 目标已变化'));
+  await f.call('control', { id, action: 'cancel' });
+  await f.job(id, task => task.status === 'cancelled');
+  const cleanup = await f.restart();
+  assert.deepEqual(cleanup.pendingCleanup, [step.part]);
+  await reconnectAlpha(f, f.second);
+  await f.call('list', { profileId: 'alpha', path: '/home/tester' });
+  await reconnectAlpha(f, f.first);
+  const deadline = Date.now() + 5000;
+  while (await fs.stat(original).then(() => true, () => false)) {
+    if (Date.now() > deadline) throw Error('Original partial file not removed');
+    await delay(50);
+  }
+  assert.equal(await fs.readFile(unrelated, 'utf8'), 'keep');
+});
+
+test('legacy transfers without an SSH target cannot resume or remove a remote partial file', { timeout: 90000 }, async t => {
+  const f = await fixture(t);
+  f.first.setSftpFailure(true);
+  const file = path.join(f.local, 'legacy');
+  await fs.writeFile(file, 'private');
+  const id = await f.start(null, file, 'alpha', '/home/tester');
+  await f.job(id, task => task.status === 'failed');
+  const saved = await f.restart(snapshot => {
+    snapshot.pendingCleanup = [snapshot.jobs[0].plan.steps[0].part];
+    return JSON.parse(JSON.stringify(snapshot, (key, value) => key === 'fileTarget' ? undefined : value));
+  });
+  const part = path.join(f.remote, saved.jobs[0].plan.steps[0].part.path);
+  const blocked = task => task.status === 'paused' && task.error?.includes('无法确认旧任务');
+  await f.job(id, blocked);
+  f.first.setSftpFailure(false);
+  await reconnectAlpha(f, f.first);
+  await f.call('control', { id, action: 'resume' });
+  await f.job(id, blocked);
+  await f.call('control', { id, action: 'cancel' });
+  await f.job(id, task => task.status === 'cancelled');
+  assert.ok((await fs.stat(part)).isFile());
+  assert.deepEqual(await fs.readdir(path.join(f.remote, 'home/tester')), [path.basename(part)]);
+});
+
+test('waiting upload, failed download and cross-server copy never retarget after a profile edit', { timeout: 90000 }, async t => {
+  const f = await fixture(t);
+  const home = '/home/tester';
+  const local = path.join(f.local, 'upload');
+  await fs.writeFile(local, 'private');
+  await fs.writeFile(path.join(f.other, 'home/tester/download'), 'wrong server');
+  const download = await f.start('alpha', home + '/download', null, f.local);
+  const copy = await f.start('alpha', home + '/copy', 'beta', home);
+  await fs.writeFile(path.join(f.remote, 'home/tester/finished'), 'done');
+  const dragFiles = names => f.call('transfer', {
+    sources: names.map(name => ({ profileId: 'alpha', path: home + '/' + name })),
+    target: { profileId: null, path: f.local }, nativeDrop: true,
+  });
+  const [drag, sibling, finished] = await dragFiles(['drag', 'sibling', 'finished']);
+  const [separate] = await dragFiles(['other-drag']);
+  await f.done(finished);
+  await Promise.all([download, copy, drag, sibling, separate].map(id => f.job(id, job => job.status === 'failed')));
+  for (const id of [drag, sibling, separate]) await f.call('control', { id, action: 'pause' });
+  f.first.setSftpFailure(true);
+  const upload = await f.start(null, local, 'alpha', home);
+  await f.job(upload, job => job.status === 'failed');
+  await f.backend.invoke('disconnect', 'alpha');
+  await f.call('control', { id: upload, action: 'retry' });
+  await f.job(upload, job => job.status === 'waiting');
+  await reconnectAlpha(f, f.second);
+  for (const id of [download, copy]) await f.call('control', { id, action: 'retry' });
+  await f.call('control', { id: drag, action: 'resume' });
+  for (const id of [drag, sibling]) {
+    const expired = await f.job(id, job => job.status === 'paused' && job.requiresNewDrag);
+    assert.match(expired.error, /请取消任务后重新拖出/);
+  }
+  const tasks = await f.call('transfers');
+  assert.equal(tasks.find(job => job.id === finished).status, 'completed');
+  assert.ok(!tasks.find(job => job.id === separate).requiresNewDrag);
+  for (const id of [upload, download, copy]) {
+    await f.job(id, job => job.status === 'paused' && job.error?.includes('SSH 目标已变化'));
+  }
+  assert.deepEqual(await fs.readdir(path.join(f.other, 'home/tester')), ['download']);
+  assert.deepEqual((await fs.readdir(f.local)).sort(), ['finished', 'upload']);
+  await f.restart();
+  const restored = (await f.call('transfers')).find(task => task.id === upload);
+  assert.equal(restored.status, 'paused');
+  assert.match(restored.error, /SSH 目标已变化/);
+  f.first.setSftpFailure(false);
+  await reconnectAlpha(f, f.first);
+  for (const id of [drag, sibling]) {
+    for (const action of ['resume', 'retry']) {
+      await assert.rejects(f.call('control', { id, action }), /请取消任务后重新拖出/);
+    }
+    await f.call('control', { id, action: 'cancel' });
+    await f.job(id, job => job.status === 'cancelled');
+  }
+  await fs.writeFile(path.join(f.remote, 'home/tester/other-drag'), 'separate');
+  await f.call('control', { id: separate, action: 'resume' });
+  await f.done(separate);
+  await f.call('control', { id: upload, action: 'resume' });
+  assert.equal((await f.done(upload)).error, null);
+  assert.equal(await fs.readFile(path.join(f.remote, 'home/tester/upload'), 'utf8'), 'private');
+});
 
 test('three pending conflicts leave unrelated transfers free to run', { timeout: 60000 }, async t => {
   const f = await fixture(t);
@@ -477,19 +656,10 @@ test('file revisions survive reconnect but never apply to an identical file on a
   await assert.rejects(save(hash('original')), /SSH 目标/);
   const replacement = await localSshServer({ sftpRoot: f.other });
   t.after(() => replacement.close());
-  async function reconnect(server) {
-    await f.backend.invoke('save-profile', profile(server, { id: 'alpha' }));
-    const index = f.backend.messages.length;
-    await f.backend.invoke('connect', 'alpha', { password: 'test-password' });
-    const event = await f.backend.waitFor(messages => messages.slice(index).find(m =>
-      m.payload?.profileId === 'alpha' && (m.event === 'lion:host-key' || m.payload.status === 'connected')));
-    if (event.event === 'lion:host-key') await f.backend.trust('alpha', true, index);
-    await f.backend.state('alpha', state => state.status === 'connected');
-  }
-  await reconnect(replacement);
+  await reconnectAlpha(f, replacement);
   await assert.rejects(save(opened.revision), /SSH 目标/);
   assert.equal(await fs.readFile(other, 'utf8'), 'original');
-  await reconnect(f.first);
+  await reconnectAlpha(f, f.first);
   const saved = await save(opened.revision);
   assert.equal(await fs.readFile(original, 'utf8'), 'edited');
   assert.equal((await f.call('read', args)).revision, saved.revision);

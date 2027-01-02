@@ -1,4 +1,4 @@
-import type { ServerState } from './types';
+import type { ServerState, SlurmState } from './types';
 
 type StateChange = {
   profileId: string;
@@ -6,14 +6,44 @@ type StateChange = {
   revision: number;
   changes: Partial<Omit<ServerState, 'profileId' | 'revision'>>;
   resetPolling?: boolean;
+  slurmMeta?: Omit<SlurmState, 'jobs'>;
+  slurmIndices?: {
+    scope: SlurmState['scope'];
+    updates: { index: number; id: string; user: string; cluster: string | null; gpuIndices: number[] }[];
+  };
 };
 export type StateEvent = StateChange | ServerState;
 type Listener = (state: ServerState) => void;
 
-function applyChange(previous: ServerState, packet: StateChange): ServerState {
+function applyChange(previous: ServerState, packet: StateChange): ServerState | undefined {
   // Monitor payloads replace the entire module. A shallow merge inside a
   // module would retain stale optional errors, warnings or job details.
   const state = { ...previous, ...packet.changes, revision: packet.revision };
+  if (packet.slurmMeta) {
+    if (!previous.slurm || previous.slurm.scope !== packet.slurmMeta.scope) return;
+    let jobs = previous.slurm.jobs;
+    // A ready metadata packet starts a new sample with identical primary rows.
+    // Old allocation details are invalid until this sample's own GRES arrives.
+    if (packet.slurmMeta.status === 'ready' && jobs.some(job => job.gpuIndices)) {
+      jobs = jobs.map(job => {
+        if (!job.gpuIndices) return job;
+        const row = { ...job };
+        delete row.gpuIndices;
+        return row;
+      });
+    }
+    state.slurm = { ...packet.slurmMeta, jobs };
+  }
+  if (packet.slurmIndices) {
+    if (!previous.slurm || previous.slurm.scope !== packet.slurmIndices.scope) return;
+    const jobs = previous.slurm.jobs.slice();
+    for (const { index, id, user, cluster, gpuIndices } of packet.slurmIndices.updates) {
+      const job = jobs[index];
+      if (!job || job.id !== id || job.user !== user || (job.cluster ?? null) !== cluster) return;
+      jobs[index] = { ...job, gpuIndices };
+    }
+    state.slurm = { ...previous.slurm, jobs };
+  }
   if (packet.resetPolling) {
     state.gpu = { ...state.gpu, status: 'unknown', nextPollAt: null };
     if (state.slurm) state.slurm = { ...state.slurm, status: 'unknown', nextPollAt: null };
@@ -93,7 +123,9 @@ export function createStateStream(
       recover(packet.profileId, packet.revision);
       return;
     }
-    accept(applyChange(previous, packet), true);
+    const state = applyChange(previous, packet);
+    if (state) accept(state, true);
+    else recover(packet.profileId, packet.revision);
   }
 
   function subscribe(callback: Listener) {
