@@ -41,16 +41,92 @@ test('three pending conflicts leave unrelated transfers free to run', { timeout:
     await fs.writeFile(path.join(f.remote, 'home/tester', name), name);
     await fs.writeFile(path.join(f.local, name), 'existing');
     const id = await f.start('alpha', '/home/tester/' + name, null, f.local);
-    await f.job(id, task => task.status === 'conflict');
-    pending.push(id);
+    pending.push(await f.job(id, task => task.status === 'conflict'));
   }
   await fs.writeFile(path.join(f.other, 'home/tester/free'), 'ready');
   await f.done(await f.start('beta', '/home/tester/free', null, f.local));
   assert.equal(await fs.readFile(path.join(f.local, 'free'), 'utf8'), 'ready');
-  for (const id of pending) {
-    await f.call('control', { id, action: 'resolve', decision: 'skip' });
+  for (const { id, conflictId } of pending) {
+    await f.call('control', { id, conflictId, action: 'resolve', decision: 'skip' });
     await f.done(id);
   }
+});
+
+test('a large selection is grouped, preserves conflicts and supports pause and retry', { timeout: 90000 }, async t => {
+  const f = await fixture(t);
+  const target = { profileId: 'alpha', path: '/home/tester' };
+  const destination = path.join(f.remote, 'home/tester');
+  const names = Array.from({ length: 257 }, (_, i) => 'batch-' + String(i).padStart(3, '0'));
+  const sources = names.map(name => ({ profileId: null, path: path.join(f.local, name) }));
+  await Promise.all(sources.slice(0, -1).map(({ path: source }, i) =>
+    i === 0 || i === 1 ? fs.writeFile(source, 'fresh') : fs.mkdir(source)));
+  await fs.writeFile(path.join(destination, names[0]), 'old');
+  await fs.writeFile(path.join(destination, names[1]), 'old');
+  const ids = await f.call('transfer', { sources, target });
+  assert.equal(ids.length, 2);
+  const [first, second] = ids;
+  const conflict = await f.job(first, task => task.status === 'conflict');
+  const failed = await f.job(second, task => task.status === 'failed');
+  assert.equal(conflict.sourceCount + failed.sourceCount, 257);
+  assert.equal(conflict.currentPath, '/home/tester/' + names[0]);
+  assert.ok(conflict.currentSource.endsWith(names[0]));
+  assert.ok(conflict.conflictId);
+  assert.ok(failed.currentPath.endsWith(names.at(-1)));
+  await assert.rejects(f.call('control', { id: first, action: 'resolve', decision: 'overwrite' }));
+  await f.call('control', { id: first, conflictId: conflict.conflictId, action: 'resolve', decision: 'skip' });
+  const next = await f.job(first, task => task.status === 'conflict' && task.currentPath.endsWith(names[1]));
+  assert.ok(next.currentSource.endsWith(names[1]));
+  assert.equal(next.currentTarget, next.currentPath);
+  assert.notEqual(next.conflictId, conflict.conflictId);
+  // An old window cannot authorize overwriting this file or the rest of the batch.
+  await assert.rejects(f.call('control', { id: first, conflictId: conflict.conflictId, action: 'resolve', decision: 'overwrite', all: true }));
+  await f.call('control', { id: first, conflictId: next.conflictId, action: 'resolve', decision: 'keep' });
+  await fs.writeFile(sources.at(-1).path, 'last');
+  await f.call('control', { id: second, action: 'retry' });
+  await f.call('control', { id: second, action: 'pause' });
+  await f.job(second, task => task.status === 'paused');
+  await f.call('control', { id: second, action: 'resume' });
+  await Promise.all(ids.map(f.done));
+  assert.equal(await fs.readFile(path.join(destination, names[0]), 'utf8'), 'old');
+  assert.equal(await fs.readFile(path.join(destination, names[1]), 'utf8'), 'old');
+  assert.equal(await fs.readFile(path.join(destination, names[1] + ' (1)'), 'utf8'), 'fresh');
+  assert.equal(await fs.readFile(path.join(destination, names.at(-1)), 'utf8'), 'last');
+  assert.equal((await fs.readdir(destination)).length, 258);
+  const repeated = await f.call('transfer', { sources, target });
+  for (const id of repeated) {
+    await f.job(id, task => task.status === 'conflict');
+    await f.call('control', { id, action: 'cancel' });
+    await f.job(id, task => task.status === 'cancelled');
+  }
+});
+
+test('two windows cannot reuse a conflict answer for another source with the same destination', { timeout: 60000 }, async t => {
+  const f = await fixture(t);
+  const target = { profileId: 'alpha', path: '/home/tester' };
+  const destination = path.join(f.remote, 'home/tester/shared.txt');
+  await fs.writeFile(destination, 'original');
+  const sources = [];
+  for (const name of ['first', 'second']) {
+    const dir = path.join(f.local, name);
+    await fs.mkdir(dir);
+    const file = path.join(dir, 'shared.txt');
+    await fs.writeFile(file, name);
+    sources.push({ profileId: null, path: file });
+  }
+  const ids = await f.call('transfer', { sources: Array.from({ length: 257 }, (_, i) => sources[i % 2]), target });
+  const id = ids[0];
+  const first = await f.job(id, task => task.status === 'conflict');
+  const answer = { id, action: 'resolve', conflictId: first.conflictId, decision: 'skip' };
+  const results = await Promise.allSettled([f.call('control', answer), f.call('control', answer)]);
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+  const second = await f.job(id, task => task.status === 'conflict' && task.conflictId !== first.conflictId);
+  assert.equal(first.currentPath, second.currentPath);
+  assert.ok(first.currentSource.endsWith(path.join('first', 'shared.txt')));
+  assert.ok(second.currentSource.endsWith(path.join('second', 'shared.txt')));
+  await assert.rejects(f.call('control', { ...answer, decision: 'overwrite', all: true }));
+  await f.call('control', { ...answer, conflictId: second.conflictId, all: true });
+  await Promise.all(ids.map(f.done));
+  assert.equal(await fs.readFile(destination, 'utf8'), 'original');
 });
 
 test('SFTP browse, completions, UTF text editing, safe save and file mutations reuse SSH', { timeout: 60000 }, async t => {
@@ -111,8 +187,9 @@ test('recursive upload/download, cross-server copy and same-directory keep-both 
   await f.done(await f.start('alpha', '/home/tester/bundle', null, download));
   assert.equal(hash(await fs.readFile(path.join(download, 'bundle/data.bin'))), hash(bytes));
   assert.equal((await fs.stat(path.join(download, 'bundle/empty'))).isDirectory(), true);
-  const duplicate = await f.start('alpha', '/home/tester/bundle', 'alpha', '/home/tester'); await f.job(duplicate, t => t.status === 'conflict');
-  await f.call('control', { id: duplicate, action: 'resolve', decision: 'keep', all: false }); await f.done(duplicate);
+  const duplicate = await f.start('alpha', '/home/tester/bundle', 'alpha', '/home/tester');
+  const { conflictId } = await f.job(duplicate, t => t.status === 'conflict');
+  await f.call('control', { id: duplicate, conflictId, action: 'resolve', decision: 'keep', all: false }); await f.done(duplicate);
   assert.equal(hash(await fs.readFile(path.join(f.remote, 'home/tester/bundle (1)/data.bin'))), hash(bytes));
 });
 
@@ -170,16 +247,16 @@ test('active disconnect resumes, failed writes retry, overwrite is atomic and sk
   await fs.writeFile(path.join(f.remote, 'home/tester/retry.bin'), 'original');
   f.first.setSftpFailure(true);
   const retry = await f.start(null, path.join(f.local, 'retry.bin'), 'alpha', '/home/tester');
-  await f.job(retry, task => task.status === 'conflict');
-  await f.call('control', { id: retry, action: 'resolve', decision: 'overwrite' });
+  const retryPrompt = await f.job(retry, task => task.status === 'conflict');
+  await f.call('control', { id: retry, conflictId: retryPrompt.conflictId, action: 'resolve', decision: 'overwrite' });
   await f.job(retry, task => task.status === 'failed');
   assert.equal(await fs.readFile(path.join(f.remote, 'home/tester/retry.bin'), 'utf8'), 'original');
   f.first.setSftpFailure(false);
   await f.call('control', { id: retry, action: 'retry' }); await f.done(retry);
   assert.equal(hash(await fs.readFile(path.join(f.remote, 'home/tester/retry.bin'))), hash(bytes));
   const skip = await f.start(null, path.join(f.local, 'retry.bin'), 'alpha', '/home/tester');
-  await f.job(skip, task => task.status === 'conflict');
-  await f.call('control', { id: skip, action: 'resolve', decision: 'skip' });
+  const skipPrompt = await f.job(skip, task => task.status === 'conflict');
+  await f.call('control', { id: skip, conflictId: skipPrompt.conflictId, action: 'resolve', decision: 'skip' });
   const result = await f.done(skip); assert.equal(result.transferred, 0); assert.equal(result.skipped, bytes.length);
 });
 
@@ -383,4 +460,37 @@ test('faults: mid-pipeline write failure truncates cleanly, lost rename reply re
     if (Date.now() > fileDeadline) throw Error('transfers.json was not removed after pending cleanup');
     await delay(50);
   }
+});
+
+test('file revisions survive reconnect but never apply to an identical file on a different SSH target', { timeout: 60000 }, async t => {
+  const f = await fixture(t);
+  const args = { profileId: 'alpha', path: '/home/tester/draft.txt' };
+  const original = path.join(f.remote, 'home/tester/draft.txt');
+  const other = path.join(f.other, 'home/tester/draft.txt');
+  await fs.writeFile(original, 'original');
+  await fs.writeFile(other, 'original');
+  const opened = await f.call('read', args);
+  const save = (revision, profileId = 'alpha') => f.call('save', {
+    ...args, profileId, revision, encoding: opened.encoding, text: 'edited',
+  });
+  await assert.rejects(save(opened.revision, 'beta'), /SSH 目标/);
+  await assert.rejects(save(hash('original')), /SSH 目标/);
+  const replacement = await localSshServer({ sftpRoot: f.other });
+  t.after(() => replacement.close());
+  async function reconnect(server) {
+    await f.backend.invoke('save-profile', profile(server, { id: 'alpha' }));
+    const index = f.backend.messages.length;
+    await f.backend.invoke('connect', 'alpha', { password: 'test-password' });
+    const event = await f.backend.waitFor(messages => messages.slice(index).find(m =>
+      m.payload?.profileId === 'alpha' && (m.event === 'lion:host-key' || m.payload.status === 'connected')));
+    if (event.event === 'lion:host-key') await f.backend.trust('alpha', true, index);
+    await f.backend.state('alpha', state => state.status === 'connected');
+  }
+  await reconnect(replacement);
+  await assert.rejects(save(opened.revision), /SSH 目标/);
+  assert.equal(await fs.readFile(other, 'utf8'), 'original');
+  await reconnect(f.first);
+  const saved = await save(opened.revision);
+  assert.equal(await fs.readFile(original, 'utf8'), 'edited');
+  assert.equal((await f.call('read', args)).revision, saved.revision);
 });

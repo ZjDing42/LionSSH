@@ -15,7 +15,7 @@
 | Feature | What it does |
 | --- | --- |
 | Multiple SSH connections | Use passwords, keyboard-interactive authentication, private keys or an SSH agent. Configure host key checks for destinations and jump hosts. |
-| SSH config import | Select hosts from a local SSH config file and optionally enable one-way sync. Turn off sync before editing connection settings manually. |
+| SSH config import | Select hosts from a local SSH config file and optionally enable one-way sync. Review affected connections before switching files. Turn off sync before editing connection settings manually. |
 | Multi-hop SSH | Add and reorder jump hosts, configure credentials for each hop, and test each hop or the target before saving. |
 | Port tunnels | Manage forward and reverse tunnels with multiple rules, failure detection, and automatic recovery. |
 | NVIDIA GPU monitoring | See GPU usage, idle counts, process owners and per-GPU process details; confirm before ending your own processes. Supports scheduled checks, pause, and manual refresh. |
@@ -66,6 +66,8 @@ Open remote terminals inside the app for everyday commands, with colored output,
 
 Open **Tools → File manager** on a device to browse over SFTP using its existing SSH connection.
 
+- Before quitting, installing an update or removing a device, review unsaved files across windows. If a server is offline, save a local copy of each draft you need. Drafts held in memory cannot survive a crash.
+- Large transfers can group multiple sources in one queue entry. For more than 256 top-level items, use Download instead of dragging out to the desktop.
 - The remote path field offers directory suggestions, Enter to navigate and Tab to complete. Click a folder to expand/collapse it; use the right-arrow button on its selected row to enter it. Double-clicking does not change the current directory. The tree supports multiple selection, inline creation/renaming, icon tooltips and context menus.
 - Material Icon Theme icons distinguish common file types in the tree and open tabs. Folder icons reflect expanded/collapsed states, and icons update as you create or rename files. Only the required SVGs are bundled for offline use.
 - Open multiple text/image tabs. Text editing includes syntax highlighting, undo/redo, cut/copy/paste, Ctrl/Cmd+S, and search/replace with localized labels and light/dark themes. LF, CRLF and CR line endings, including mixed training logs, display correctly and retain their original separators when editing or undoing. Closing dirty tabs prompts to save; externally changed remote files cannot be silently overwritten.
@@ -80,7 +82,7 @@ Tool panels use the available window width with fixed side margins. Personal sto
 
 ## Download
 
-**[Download the latest release](https://github.com/ZjDing42/LionSSH/releases/latest)** · [v1.16.0 release notes](.github/release-notes/v1.16.0.md)
+**[Download the latest release](https://github.com/ZjDing42/LionSSH/releases/latest)** · [v1.17.1 release notes](.github/release-notes/v1.17.1.md)
 
 | Platform | Package |
 | --- | --- |

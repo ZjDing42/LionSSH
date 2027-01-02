@@ -87,6 +87,8 @@ const output = path.join(root, 'test-output');
         onState: callback => { onState = callback; return () => {}; }, onTheme: callback => { onTheme = callback; return () => {}; }, onHostKey: callback => { onHostKey = callback; return () => {}; }, onShutdown: () => () => {}, onBackendError: callback => { onBackendError = callback; return () => {}; },
         onUpdate: callback => { onUpdate = callback; return () => {}; },
         openUpdateDownload: async () => record('openUpdateDownload'),
+        draftReview: async () => [],
+        stateSnapshot: async () => ({}),
         installUpdate: async () => {
           record('installUpdate');
           window.mock.setUpdate({ status: 'downloading', downloaded: 25, total: 100, error: null });

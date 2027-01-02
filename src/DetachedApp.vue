@@ -28,7 +28,9 @@ const loading = ref(true);
 const startupError = ref('');
 const connectNotice = ref('');
 const flushing = ref(false);
+const reviewing = ref(false);
 const workspaceRef = ref<{
+  saveUnsaved?: (id?: string) => Promise<void>;
   exportSnapshot?: (id?: string) => unknown;
   restoreSnapshot?: (id: string, snap: unknown) => unknown;
   settleSaves?: (id?: string) => Promise<void>;
@@ -84,17 +86,25 @@ async function tryApplyPendingSnapshot() {
   }
 }
 function handleSnapshotChange(snapshot: unknown) {
-  if (!api?.saveDetachedSnapshot || disposed || loading.value) return;
+  if (!api?.saveDetachedSnapshot || disposed || loading.value || reviewing.value) return;
   if (pendingEnvelope && !snapshotApplied) return;
   void api.saveDetachedSnapshot(snapshot).catch(() => {});
 }
-async function handleFlush(token: string) {
+async function handleFlush(token: string, save = false) {
   flushing.value = true;
   let snapshot: unknown;
   try {
     await workspaceRef.value?.settleSaves?.(props.profileId);
+    let saveError: string | undefined;
+    if (save) {
+      try { await workspaceRef.value?.saveUnsaved?.(props.profileId); }
+      catch (error) { saveError = cleanError(error); }
+    }
     if (workspaceRef.value?.exportSnapshot && (snapshotApplied || !pendingEnvelope)) {
       snapshot = workspaceRef.value.exportSnapshot(props.profileId);
+      if (saveError && snapshot && typeof snapshot === 'object') {
+        snapshot = { ...snapshot, saveError };
+      }
     }
   } catch (error) {
     connectNotice.value = cleanError(error);
@@ -120,8 +130,11 @@ async function initialize() {
     ]);
     if (disposed) return;
     profiles.value = initial.profiles;
-    for (const key of Object.keys(states)) delete states[key];
-    for (const state of initial.states || []) states[state.profileId] = state;
+    for (const state of initial.states || []) {
+      if (!states[state.profileId] || (state.revision ?? 0) > (states[state.profileId]?.revision ?? 0)) {
+        states[state.profileId] = state;
+      }
+    }
     if (initial.theme && themeRevision === startingThemeRevision) applyTheme(initial.theme);
     receiveAppearance(initial.appearance);
     if (initial.language && languageRevision === startingLanguageRevision) receiveLanguage(initial.language);
@@ -160,6 +173,7 @@ let removeLanguage: (() => void) | undefined;
 let removeShutdown: (() => void) | undefined;
 let removeFlush: (() => void) | undefined;
 let removeCloseRequest: (() => void) | undefined;
+let removeDraftReview: (() => void) | undefined;
 let removeProfileUpdated: (() => void) | undefined;
 
 onMounted(() => {
@@ -184,6 +198,12 @@ onMounted(() => {
     });
     removeFlush = api.onDetachedFlush?.(req => { void handleFlush(req.token); });
     removeCloseRequest = api.onDetachedCloseRequest?.(req => { void handleFlush(req.token); });
+    if (props.kind === 'files') {
+      removeDraftReview = api.onDraftReview?.(({ action, token }) => {
+        reviewing.value = action !== 'release';
+        if (reviewing.value) void handleFlush(token, action === 'save');
+      });
+    }
   }
   void initialize();
 });
@@ -195,6 +215,7 @@ onUnmounted(() => {
   removeShutdown?.();
   removeFlush?.();
   removeCloseRequest?.();
+  removeDraftReview?.();
   removeProfileUpdated?.();
   systemTheme.removeEventListener('change', systemThemeChanged);
   window.removeEventListener('languagechange', systemLanguageChanged);
@@ -225,7 +246,7 @@ onUnmounted(() => {
       <h2>{{ t('未找到该服务器配置。') }}</h2>
     </section>
   </main>
-  <div v-else class="detached-shell" :inert="Boolean(shutdown) || flushing" :aria-busy="Boolean(shutdown)">
+  <div v-else class="detached-shell" :inert="Boolean(shutdown) || flushing || reviewing" :aria-busy="Boolean(shutdown) || reviewing">
     <div v-if="connectNotice || awaitingTrust" class="detached-notice" data-testid="detached-connect-notice" role="alert">
       <Icon name="alert" :size="16" />
       <span>{{ connectNotice ? message(connectNotice) : t('需要输入凭据或确认服务器指纹，请前往主窗口完成连接。') }}</span>
@@ -254,7 +275,7 @@ onUnmounted(() => {
       :profile-id="profileId"
       :profiles="profiles"
       :states="states"
-      :disabled="Boolean(shutdown)"
+      :disabled="Boolean(shutdown) || flushing || reviewing"
       @connect="requestConnection(profile)"
       @snapshot-change="handleSnapshotChange"
     />

@@ -49,6 +49,8 @@ let disposed = false;
 let reading = false;
 let drained = false;
 let pollFailures = 0;
+let idleReads = 0;
+let wakeAfterRead = false;
 let pendingBytes = 0;
 let queuedReplayBytes = 0;
 const queuedReplayInputs: QueuedReplayInput[] = [];
@@ -185,7 +187,10 @@ function writeBytesNow(bytes: Uint8Array) {
   for (let offset = 0; offset < bytes.length; offset += 32768) {
     const part = bytes.slice(offset, offset + 32768);
     writes = writes.then(async () => {
-      if (!disposed && writable.value) await props.api!.writeTerminal(props.session.profileId, props.session.id, encodeBytes(part));
+      if (disposed || !writable.value) return;
+      await props.api!.writeTerminal(props.session.profileId, props.session.id, encodeBytes(part));
+      // Native waiting reads already wake on the remote echo.
+      if (!props.api?.waitTerminal) wakeReader();
     }).catch(error => { if (!disposed && !props.disabled) emit('error', cleanError(error)); })
       .finally(() => { pendingBytes -= part.length; });
   }
@@ -284,9 +289,19 @@ function sendBytes(bytes: Uint8Array) {
   if (!props.api?.writeTerminal || !writable.value || disposed || replaying || !bytes.length) return;
   writeBytesNow(bytes);
 }
-function schedulePoll(delay = props.active ? 100 : 500) {
+function schedulePoll(delay: number) {
   clearTimeout(pollTimer);
   if (!disposed && !drained && !props.disabled) pollTimer = setTimeout(() => void poll(), delay);
+}
+function wakeReader() {
+  idleReads = 0;
+  if (!reading) schedulePoll(0);
+  else if (!props.api?.waitTerminal) wakeAfterRead = true;
+}
+function idleDelay() {
+  // Web previews and older bridges have immediate reads only. Reset their
+  // backoff on input, tab activation or the next chunk of real output.
+  return props.active ? Math.min(800, 50 * 2 ** idleReads) : Math.min(5000, 400 * 2 ** idleReads);
 }
 async function renderBytes(data: Uint8Array) {
   if (!terminal || disposed || !data.length) return;
@@ -299,15 +314,22 @@ async function renderBytes(data: Uint8Array) {
 async function poll() {
   if (disposed || drained || reading || props.disabled || !props.api?.readTerminal) return;
   reading = true;
-  let immediate = false;
+  let delay = 0;
   try {
-    const result = await props.api.readTerminal(props.session.profileId, props.session.id, cursor);
+    // Always capture the initial replay boundary immediately, even for an
+    // empty terminal. Otherwise the first live VT query could become history.
+    const { api, session } = props;
+    const waitMs = Math.min(15_000, (props.active ? 5000 : 10_000) * 2 ** idleReads);
+    const result = api.waitTerminal && replayTarget !== undefined && !replaying
+      ? await api.waitTerminal(session.profileId, session.id, cursor, waitMs)
+      : await api.readTerminal(session.profileId, session.id, cursor);
     if (disposed) return;
     const endCursor = typeof result.endCursor === 'number' ? result.endCursor : result.cursor;
     if (replayTarget === undefined) replayTarget = endCursor;
     const truncated = result.startCursor > cursor;
     const data = decodeBytes(result.data);
-    drained = ['exited', 'error'].includes(result.session.status) && data.length === 0;
+    const finished = result.session.status === 'exited' || result.session.status === 'error';
+    drained = finished && data.length === 0;
     if (replaying) {
       if (truncated) {
         vtState = 'ground';
@@ -365,13 +387,21 @@ async function poll() {
     cursor = result.cursor;
     emit('session', result.session);
     pollFailures = 0;
-    immediate = (replaying && cursor < replayTarget) || data.length >= 65536;
+    idleReads = data.length ? 0 : Math.min(5, idleReads + 1);
+    // Drain any backlog before waiting. Briefly coalesce live bursts while
+    // preserving the one-read-at-a-time backpressure from xterm.write.
+    if (!finished && cursor >= endCursor && cursor >= replayTarget && data.length < 65536) {
+      delay = api.waitTerminal && result.session.status === 'running'
+        ? data.length ? (props.active ? 8 : 32) : 0
+        : idleDelay();
+    }
   } catch (error) {
     pollFailures += 1;
     if (!disposed && !props.disabled && pollFailures === 1) emit('error', cleanError(error));
   } finally {
     reading = false;
-    schedulePoll(pollFailures ? Math.min(5000, pollFailures * 1000) : immediate ? 0 : props.active ? 100 : 500);
+    schedulePoll(pollFailures ? Math.min(5000, pollFailures * 1000) : wakeAfterRead ? 0 : delay);
+    wakeAfterRead = false;
   }
 }
 async function flushResize() {
@@ -401,7 +431,7 @@ async function activate() {
   if (props.active && !disposed) {
     fit();
     terminal?.focus();
-    if (!reading) schedulePoll(0);
+    wakeReader();
   }
 }
 onMounted(() => {
@@ -515,9 +545,12 @@ onMounted(() => {
   schedulePoll(0);
 });
 watch(() => appearanceTheme?.value, palette => { if (terminal && palette) terminal.options.theme = palette; });
-watch(() => props.active, active => { if (active) void activate(); else schedulePoll(); });
+watch(() => props.active, active => {
+  if (active) void activate();
+  else if (!reading && !props.api?.waitTerminal) schedulePoll(idleDelay());
+});
 watch(writable, value => { if (terminal) terminal.options.disableStdin = !value; if (value) fit(); else clearReplayInput(); });
-watch(() => props.disabled, disabled => { if (disabled) { clearTimeout(pollTimer); clearReplayInput(); } else schedulePoll(0); });
+watch(() => props.disabled, disabled => { if (disabled) { clearTimeout(pollTimer); clearReplayInput(); } else wakeReader(); });
 watch(() => [props.active, writable.value, props.disabled] as const, () => {
   clipboardGeneration += 1;
   if (!replaying && !renderingLiveTail && queuedReplayInputs.length > 0) flushReplayInput();

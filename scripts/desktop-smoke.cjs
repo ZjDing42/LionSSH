@@ -33,6 +33,69 @@ function inspectExistingApps() {
   return { identities: running, existingInstances: running.filter(item => !running.some(parent => parent.pid === item.parent)).length };
 }
 
+async function verifyDetachedDrafts(app, id, remote) {
+  const filename = 'draft.txt';
+  const local = path.join(remote, 'home', 'tester', filename);
+  const file = '/home/tester/' + filename;
+  await fs.writeFile(local, 'original');
+  const open = async text => {
+    const opened = await app.invoke('files', 'read', { profileId: id, path: file });
+    await app.invoke('detached-open', 'files', id, {
+      path: '/home/tester', active: file, tabs: [{
+        kind: 'text', name: filename, path: file, text, saved: opened.text,
+        encoding: opened.encoding, revision: opened.revision, size: opened.size,
+      }],
+    });
+    // The editor consumes the handoff record before accepting a review.
+    const deadline = Date.now() + 15000;
+    while (true) {
+      const record = await app.invoke('detached-peek-snapshot', 'files', id);
+      if (!record || record.snapshot.sidebarWidth !== undefined) break;
+      assert.ok(Date.now() < deadline, 'detached editor must restore the handoff');
+      await delay(60);
+    }
+  };
+  await open('unsaved');
+  await app.page.getByRole('button', { name: /^(移除设备|Remove device)$/ }).click();
+  await app.page.locator('.confirm-modal .button.danger').click();
+  const dialog = app.page.getByTestId('draft-review');
+  await dialog.waitFor();
+  assert.ok((await dialog.innerText()).includes(file));
+  await dialog.getByRole('button', { name: /^(取消|Cancel)$/ }).click();
+  await app.page.locator('.confirm-modal').waitFor({ state: 'hidden' });
+  assert.equal((await app.invoke('state-snapshot', id)).status, 'connected');
+  const review = await app.invoke('draft-review', 'check', id);
+  assert.deepEqual(review.map(entry => entry.path), [file]);
+  await assert.rejects(app.invoke('detached-reclaim', 'files', id));
+  await fs.writeFile(local, 'external');
+  const blocked = await app.invoke('draft-review', 'save', id);
+  assert.equal(blocked[0].path, file);
+  assert.match(blocked[0].error, /draft\.txt/);
+  assert.equal(await fs.readFile(local, 'utf8'), 'external');
+  await app.invoke('draft-review', 'release', id);
+  const closed = await app.invoke('detached-reclaim', 'files', id);
+  assert.equal(closed.snapshot.tabs[0].text, 'unsaved');
+  const closedReview = await app.invoke('draft-review', 'check');
+  assert.deepEqual(closedReview.map(entry => entry.path), [file]);
+  assert.equal((await app.invoke('draft-review', 'save')).length, 1, 'closed drafts also check for external changes');
+  await fs.writeFile(local, 'original');
+  assert.deepEqual(await app.invoke('draft-review', 'save'), []);
+  assert.equal(await fs.readFile(local, 'utf8'), 'unsaved');
+  await app.invoke('draft-review', 'release');
+  const saved = await app.invoke('detached-peek-snapshot', 'files', id);
+  assert.equal(saved.snapshot.tabs[0].clean, true);
+  assert.equal(await app.invoke('detached-commit-snapshot', 'files', id, saved.revision), true);
+  await open('second edit');
+  assert.equal((await app.invoke('draft-review', 'check')).length, 1);
+  assert.deepEqual(await app.invoke('draft-review', 'save'), []);
+  assert.equal(await fs.readFile(local, 'utf8'), 'second edit');
+  await app.invoke('draft-review', 'release');
+  const clean = await app.invoke('detached-reclaim', 'files', id);
+  assert.equal(clean.snapshot.tabs[0].clean, true);
+  assert.equal(await app.invoke('detached-commit-snapshot', 'files', id, clean.revision), true);
+  return { cancelRemoveKeepsSession: true, liveConflict: true, liveSave: true, protectedHandoff: true, closedConflict: true, closedRetry: true };
+}
+
 async function launch(dataDir, errors, verification) {
   const port = await freePort();
   let exited = false;
@@ -200,8 +263,11 @@ async function main() {
   const id = 'desktop-smoke-device';
   try {
     const password = `fixture-${randomUUID()}`;
+    const remote = path.join(fixture, 'sftp');
+    await fs.mkdir(path.join(remote, 'home', 'tester'), { recursive: true });
     ssh = await localSshServer({
       password,
+      sftpRoot: remote,
       terminalEnabled: true,
       summaryOutput: makeSummary({
         cards: [
@@ -344,6 +410,7 @@ async function main() {
     const screenshot = path.join(output, 'desktop-smoke-connected.png');
     await app.page.screenshot({ path: screenshot, animations: 'disabled', fullPage: true });
     report.screenshot = screenshot;
+    report.drafts = await verifyDetachedDrafts(app, id, remote);
     await app.invoke('disconnect', id);
     await pollState(app, id, state => state.status === 'disconnected', '断开连接');
     const terminalDeadline = Date.now() + 10_000;

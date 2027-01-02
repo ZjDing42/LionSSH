@@ -29,7 +29,7 @@ use windows::{
     },
 };
 
-fn paths(data: Ref<'_, IDataObject>) -> Option<Vec<PathBuf>> {
+fn paths(data: Ref<'_, IDataObject>, count_only: bool) -> Option<Vec<PathBuf>> {
     let format = FORMATETC {
         cfFormat: CF_HDROP.0,
         ptd: std::ptr::null_mut(),
@@ -41,8 +41,10 @@ fn paths(data: Ref<'_, IDataObject>) -> Option<Vec<PathBuf>> {
         let mut medium = data.as_ref()?.GetData(&format).ok()?;
         let drop = HDROP(medium.u.hGlobal.0);
         let count = DragQueryFileW(drop, u32::MAX, None);
-        let result = if count == 0 || count > 256 {
+        let result = if count == 0 || count as usize > super::MAX_DROP_PATHS {
             None
+        } else if count_only {
+            Some(Vec::new())
         } else {
             Some(
                 (0..count)
@@ -128,8 +130,10 @@ impl IDropTarget_Impl for Target_Impl {
             .as_ref()
             .and_then(|data| data.cast::<IUnknown>().ok())
             .and_then(|identity| self.state.remote_sources(identity.as_raw() as usize));
-        self.valid
-            .store(remote.is_some() || paths(data).is_some(), Ordering::Relaxed);
+        self.valid.store(
+            remote.is_some() || paths(data, true).is_some(),
+            Ordering::Relaxed,
+        );
         *self.remote.lock().unwrap() = remote;
         self.effect(point, effect, "enter");
         Ok(())
@@ -160,7 +164,7 @@ impl IDropTarget_Impl for Target_Impl {
             if let Some(sources) = self.remote.lock().unwrap().clone() {
                 let (x, y) = self.point(point);
                 emit_remote(&self.window, "drop", x, y, sources);
-            } else if let Some(paths) = paths(data) {
+            } else if let Some(paths) = paths(data, false) {
                 let (x, y) = self.point(point);
                 emit(&self.window, "drop", x, y, paths);
             } else {

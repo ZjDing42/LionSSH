@@ -33,7 +33,11 @@ pub fn path(settings: &Value) -> PathBuf {
 pub fn settings(value: &Value) -> Value {
     let p = path(value);
     let config = Config::load(&p);
-    json!({"path":value["sshConfigPath"],"defaultPath":path(&Value::Null),"resolvedPath":p,"exists":p.is_file(),"hostCount":config.as_ref().map_or(0,|c|c.aliases.len()),"error":config.err()})
+    settings_from(value, &config)
+}
+pub fn settings_from(value: &Value, config: &Res<Config>) -> Value {
+    let p = path(value);
+    json!({"path":value["sshConfigPath"],"defaultPath":path(&Value::Null),"resolvedPath":p,"exists":p.is_file(),"hostCount":config.as_ref().map_or(0,|c|c.aliases.len()),"error":config.as_ref().err()})
 }
 fn words(line: &str) -> Res<Vec<String>> {
     let mut out = vec![];
@@ -118,10 +122,17 @@ pub struct Config {
 }
 impl Config {
     pub fn load(p: &Path) -> Res<Self> {
-        let mut c = Self::default();
         if p.try_exists().map_err(|_| IO)? {
-            c.read(p, &mut vec![], &[])?
+            Self::load_required(p)
+        } else {
+            Ok(Self::default())
         }
+    }
+    // A missing default file is allowed. An explicitly selected file must
+    // actually be read, otherwise a typo would unlink all synchronized hosts.
+    pub fn load_required(p: &Path) -> Res<Self> {
+        let mut c = Self::default();
+        c.read(p, &mut vec![], &[])?;
         Ok(c)
     }
     fn read(&mut self, p: &Path, stack: &mut Vec<PathBuf>, parents: &[Vec<String>]) -> Res<()> {

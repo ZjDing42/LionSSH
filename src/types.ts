@@ -347,6 +347,7 @@ export interface TaskManagerUiSnapshot {
 
 export interface ServerState {
   profileId: string;
+  revision?: number;
   status: string;
   error?: string;
   gpu: {
@@ -408,6 +409,14 @@ export interface ShutdownNotice { phase: 'closing'; message: string }
 export type DetachedKind = 'terminal' | 'files' | 'tasks';
 export interface DetachedWindowEntry { profileId: string; kind: DetachedKind; label: string }
 export interface DetachedFlushRequest { token: string }
+export interface DraftEntry { profileId: string; path: string; saving: boolean; detached?: boolean; error?: string }
+export interface DraftWorkspace {
+  listUnsaved(profileId?: string): DraftEntry[];
+  saveUnsaved(profileId?: string): Promise<void>;
+  settleSaves(profileId?: string): Promise<void>;
+  getDraft(profileId: string, path: string): {text: string; encoding: string} | undefined;
+}
+export type DraftAction = 'check' | 'save' | 'release';
 export interface DetachedSnapshotEnvelope { revision: number; snapshot: unknown }
 
 export interface UpdateState {
@@ -435,6 +444,11 @@ export interface SshConfigSettings {
   hostCount: number;
   error: string | null;
 }
+export interface SshConfigPreview {
+  devices: string[];
+  unlinked: string[];
+  token: string;
+}
 export interface SshConfigHost extends Partial<JumpHost> {
   alias: string;
   jumpCount?: number;
@@ -443,7 +457,8 @@ export interface SshConfigHost extends Partial<JumpHost> {
 }
 export interface LionApi {
   getSshConfigSettings(): Promise<SshConfigSettings>;
-  setSshConfigPath(path: string | null): Promise<SshConfigSettings>;
+  setSshConfigPath(path: string | null, token?: string): Promise<SshConfigSettings>;
+  previewSshConfigPath?(path: string | null): Promise<SshConfigPreview>;
   pickSshConfigFile(): Promise<string | null>;
   listSshConfigHosts(): Promise<SshConfigHost[]>;
   setGpuScope(id: string, scope: GpuScope): Promise<Profile>;
@@ -477,6 +492,11 @@ export interface LionApi {
   onDetachedWindows?(callback: (entries: DetachedWindowEntry[]) => void): () => void;
   onDetachedFlush?(callback: (request: DetachedFlushRequest) => void): () => void;
   onDetachedCloseRequest?(callback: (request: DetachedFlushRequest) => void): () => void;
+  onDraftReview?(callback: (event: {action: DraftAction; token: string}) => void): () => void;
+  reviewDrafts?(action: DraftAction, profileId?: string): Promise<DraftEntry[]>;
+  saveLocalCopy?(file: {name: string; text: string; encoding: string}): Promise<boolean>;
+  onQuitRequested?(callback: () => void): () => void;
+  confirmQuit?(): Promise<void>;
   onProfileUpdated?(callback: (profile: Profile) => void): () => void;
   getUpdateState?(): Promise<UpdateState>;
   checkUpdate?(): Promise<UpdateState>;
@@ -510,6 +530,7 @@ export interface LionApi {
   listTerminals(profileId: string): Promise<TerminalSession[]>;
   openTerminal(profileId: string, cols: number, rows: number): Promise<TerminalSession>;
   readTerminal(profileId: string, id: string, cursor: number): Promise<TerminalRead>;
+  waitTerminal?(profileId: string, id: string, cursor: number, waitMs: number): Promise<TerminalRead>;
   writeTerminal(profileId: string, id: string, data: string): Promise<void>;
   resizeTerminal(profileId: string, id: string, cols: number, rows: number): Promise<void>;
   renameTerminal(profileId: string, id: string, title: string): Promise<TerminalSession>;
@@ -524,7 +545,7 @@ export interface LionApi {
   onState(callback: (state: ServerState) => void): () => void;
   onHostKey(callback: (request: HostKeyRequest) => void): () => void;
   onTheme(callback: (theme: ThemeState) => void): () => void;
-  onShutdown(callback: (notice: ShutdownNotice) => void): () => void;
+  onShutdown(callback: (notice: ShutdownNotice | null) => void): () => void;
   onBackendError?(callback: (error: { message: string }) => void): () => void;
 }
 

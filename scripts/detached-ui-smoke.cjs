@@ -209,6 +209,7 @@ const root = path.resolve(__dirname, '..');
             profiles: clone(profiles),
             states: clone(Object.values(states)),
             version: '1.13.3',
+            update: { version: '1.17.1', status: 'available' },
             theme: { preference: 'dark', resolved: 'dark' },
             language,
             detachedWindows: clone(detachedWindows),
@@ -226,7 +227,23 @@ const root = path.resolve(__dirname, '..');
             ), char => char.charCodeAt(0));
           },
           onLanguage: cb => { onLanguage = cb; return () => {}; },
-          onShutdown: () => () => {},
+          onShutdown: cb => { window.detachedMock.shutdown = cb; return () => {}; },
+          onQuitRequested: cb => { window.detachedMock.quit = cb; return () => {}; },
+          onDraftReview: cb => { window.detachedMock.review = cb; return () => {}; },
+          reviewDrafts: async (action, id) => {
+            window.detachedMock.calls.push(['reviewDrafts', action, id]);
+            if (action !== 'check') return [];
+            return Object.entries(snapshots).flatMap(([key, envelope]) => {
+              const [kind, profileId] = key.split(':');
+              if (kind !== 'files' || id && id !== profileId) return [];
+              return envelope.snapshot.tabs.filter(tab => typeof tab.saved === 'string' && tab.text !== tab.saved)
+                .map(tab => ({profileId, path:tab.path, detached:true, saving:false}));
+            });
+          },
+          saveLocalCopy: async file => { window.detachedMock.calls.push(['localCopy', file]); return true; },
+          confirmQuit: async () => { window.detachedMock.calls.push(['confirmedQuit']); },
+          installUpdate: async () => { window.detachedMock.calls.push(['install']); throw Error('mock update failed'); },
+          deleteProfile: async id => { window.detachedMock.calls.push(['remove', id]); },
           setTheme: async preference => ({ preference, resolved: preference === 'dark' ? 'dark' : 'light' }),
           setLanguage: async preference => ({ preference, resolved: preference === 'en' ? 'en' : 'zh' }),
           listTerminals: async profileId => {
@@ -288,6 +305,7 @@ const root = path.resolve(__dirname, '..');
               return { kind: 'text', text: 'original-content', encoding: 'utf-8', revision: 'rev-1', size: 16 };
             }
             if (action === 'save') {
+              if (window.detachedMock.failSave) throw Error('Remote revision conflict');
               return { revision: 'rev-2', size: 16 };
             }
             throw Error(`unexpected action ${action}: ${JSON.stringify(args)}`);
@@ -475,6 +493,16 @@ const root = path.resolve(__dirname, '..');
     assert.equal('saved' in (cleanSnapTab || {}), false, 'clean text tab omits duplicate saved field');
     assert.equal('data' in (imgSnapTab || {}), false, 'image tab omits base64 data in snapshot');
     assert.ok(dirtySnapTab?.text.includes('unsaved-line'), 'detachFiles must capture unsaved draft text');
+    const review = mainPage.getByTestId('draft-review');
+    await mainPage.evaluate(() => window.detachedMock.quit());
+    await review.waitFor();
+    assert.match(await review.innerText(), /notes.txt/);
+    await review.getByRole('button', { name: '另存到本地', exact: true }).click();
+    await review.getByText('已保存副本').waitFor();
+    assert.ok(await mainPage.evaluate(() => window.detachedMock.calls.some(c => c[0] === 'localCopy' && c[1].text.includes('unsaved-line'))));
+    await mainPage.keyboard.press('Escape');
+    await review.waitFor({state:'hidden'});
+    assert.equal(await mainPage.evaluate(() => window.detachedMock.calls.some(c => c[0] === 'confirmedQuit')), false);
 
     // Simulate rapid switch while already in files view: enter files on Beta first, switch to Alpha with delayed reclaim, immediately switch back to Beta before Alpha resolves, then return to Alpha -> Alpha's unsaved draft & image tab must still restore and image reloads!
     await mainPage.click('button.server-item:has-text("Beta 服务器")');
@@ -511,6 +539,30 @@ const root = path.resolve(__dirname, '..');
     await mainPage.click('button.server-item:has-text("Alpha 服务器")');
     await mainPage.click('[data-testid="tool-files"]');
     await mainPage.waitForFunction(() => document.querySelector('.cm-content[aria-label="/work/notes.txt"]')?.textContent?.includes('still-safe-draft'));
+    // Ensure every destructive entry point checks all matching editors, even when hidden.
+    await mainPage.getByTestId('files-back').click();
+    await mainPage.getByTestId('install-update').click();
+    await review.waitFor();
+    assert.equal(await mainPage.evaluate(() => window.detachedMock.calls.some(c => c[0] === 'install')), false);
+    await review.getByTestId('draft-discard').click();
+    await mainPage.waitForFunction(() => window.detachedMock.calls.some(c => c[0] === 'install'));
+    await mainPage.getByRole('button', {name:'移除设备',exact:true}).click();
+    await mainPage.getByRole('button', {name:'确认移除',exact:true}).click();
+    await review.waitFor();
+    assert.match(await review.innerText(), /移除设备前保存/);
+    await review.getByText('取消').click();
+    assert.equal(await mainPage.evaluate(() => window.detachedMock.calls.some(c => c[0] === 'remove')), false);
+    await mainPage.evaluate(() => { window.detachedMock.failSave = true; window.detachedMock.quit(); });
+    await review.getByTestId('draft-save').click();
+    await review.getByRole('alert').waitFor();
+    assert.match(await review.innerText(), /revision conflict/);
+    assert.equal(await mainPage.evaluate(() => window.detachedMock.calls.some(c => c[0] === 'confirmedQuit')), false);
+    await mainPage.evaluate(() => { window.detachedMock.failSave = false; });
+    await review.getByTestId('draft-save').click();
+    await mainPage.waitForFunction(() => window.detachedMock.calls.some(c => c[0] === 'confirmedQuit'));
+    await mainPage.getByTestId('shutdown-overlay').waitFor();
+    assert.equal(await mainPage.locator('.app-shell').evaluate(el => el.inert), true);
+    assert.ok(await mainPage.evaluate(() => window.detachedMock.calls.some(c => c[0] === 'fileRequest' && c[1] === 'save' && c[2].text === 'still-safe-draft')));
     await mainPage.close();
 
     // 2. Test standalone detached terminal URL + live profile rename + multi-chunk tmux query replay suppression
@@ -892,6 +944,17 @@ const root = path.resolve(__dirname, '..');
     await filesPage.waitForFunction(() => window.detachedMock.calls.some(c => c[0] === 'ackDetachedFlush' && c[1] === 'tok-close-1'));
     const ackCall = await filesPage.evaluate(() => window.detachedMock.calls.find(c => c[0] === 'ackDetachedFlush' && c[1] === 'tok-close-1'));
     assert.equal(ackCall[2].tabs[0].text, 'draft-from-detached', 'close request must flush Option A unsaved draft');
+    await filesPage.evaluate(() => window.detachedMock.review({action:'check',token:'test-review'}));
+    await filesPage.waitForFunction(() => window.detachedMock.calls.some(c => c[0] === 'ackDetachedFlush' && c[1] === 'test-review'));
+    assert.ok(await filesPage.locator('.detached-shell').evaluate(el => el.inert));
+    await filesPage.evaluate(() => window.detachedMock.review({action:'save',token:'test-save'}));
+    await filesPage.waitForFunction(() => window.detachedMock.calls.some(c => c[0] === 'ackDetachedFlush' && c[1] === 'test-save' && c[2].tabs[0].clean));
+    await filesPage.evaluate(() => window.detachedMock.review({action:'release'}));
+    assert.equal(await filesPage.locator('.files-dirty').count(), 0);
+    await filesPage.evaluate(() => window.detachedMock.shutdown({phase:'closing',message:'mock'}));
+    assert.ok(await filesPage.locator('.detached-shell').evaluate(el => el.inert));
+    await filesPage.evaluate(() => window.detachedMock.shutdown(null));
+    assert.equal(await filesPage.locator('.detached-shell').evaluate(el => el.inert), false, 'failed update unfreezes the detached editor');
 
     // User gesture inside the page so browser would evaluate beforeunload if a listener existed
     await filesPage.locator('.files-tab').first().click();

@@ -122,6 +122,49 @@ test('interactive SSH terminals preserve PTY bytes, independent tabs, titles and
   assert.deepEqual(await Promise.all(files.map(file => fs.readFile(path.join(dir, file), 'utf8'))), before, 'transient terminal sessions and output do not change the existing data format');
 });
 
+test('idle terminal reads wake on output and exit without blocking writes, closes or sibling readers', { timeout: 30_000 }, async t => {
+  const { backend, ssh, input } = await fixture(t, { terminalGreeting: 'READY\r\n' });
+  const id = input.id;
+  const first = await backend.invoke('terminal-open', id, 80, 24);
+  const greeting = await readUntil(backend, id, first.id, bytes => bytes.toString().endsWith('READY\r\n'));
+  const wait = (cursor, ms = 15_000) => backend.invoke('terminal-read', id, first.id, cursor, ms);
+  const other = profile(ssh, { id: 'terminal-other', autoReconnect: false });
+  await backend.invoke('save-profile', other);
+  await assert.rejects(backend.invoke('terminal-read', other.id, first.id, greeting.cursor, 15_000));
+  await assert.rejects(wait(greeting.cursor, 15_001));
+  await assert.rejects(wait(greeting.cursor, -1));
+  const timeout = await wait(greeting.cursor, 40);
+  assert.equal(timeout.cursor, greeting.cursor);
+  assert.equal(timeout.data, '');
+
+  const pending = [wait(greeting.cursor), wait(greeting.cursor)];
+  let returned = false;
+  const reads = Promise.all(pending).then(values => { returned = true; return values; });
+  await delay(100);
+  assert.equal(returned, false, 'no periodic empty responses while waiting');
+  const data = Buffer.from('echo 中文 🦁\r');
+  await backend.invoke('terminal-write', id, first.id, data.toString('base64'));
+  const [a, b] = await reads;
+  assert.equal(a.startCursor, greeting.cursor);
+  assert.deepEqual(Buffer.from(a.data, 'base64'), data);
+  assert.deepEqual(a, b);
+
+  const exit = wait(a.cursor);
+  await delay(50);
+  ssh.exitTerminal(1, 19);
+  const ended = await exit;
+  assert.equal(ended.session.status, 'exited');
+  assert.equal(ended.session.exitCode, 19);
+  assert.equal(ended.data, '');
+
+  const second = await backend.invoke('terminal-open', id, 80, 24);
+  const ready = await readUntil(backend, id, second.id, bytes => bytes.toString().endsWith('READY\r\n'));
+  const rejected = assert.rejects(backend.invoke('terminal-read', id, second.id, ready.cursor, 15_000), /终端不存在或已关闭/);
+  await delay(50);
+  await backend.invoke('terminal-close', id, second.id);
+  await rejected;
+});
+
 test('terminal output is bounded with byte cursors and remains readable after SSH disconnect', { timeout: 40_000 }, async t => {
   const { backend, ssh, input } = await fixture(t, { terminalGreeting: 'READY\r\n' });
   const id = input.id;

@@ -105,7 +105,10 @@ extern "C-unwind" fn drop(
         return Bool::NO;
     }
     let paths = paths(info);
-    if state.accepts(window.label(), x, y) && !paths.is_empty() && paths.len() <= 256 {
+    if state.accepts(window.label(), x, y)
+        && !paths.is_empty()
+        && paths.len() <= super::MAX_DROP_PATHS
+    {
         emit(&window, "drop", x, y, paths);
         Bool::YES
     } else {

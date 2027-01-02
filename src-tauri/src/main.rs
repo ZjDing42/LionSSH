@@ -31,7 +31,7 @@ use std::{
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, TrayIconBuilder, TrayIconEvent},
-    Manager, WebviewWindowBuilder,
+    Emitter, EventTarget, Manager, WebviewWindowBuilder,
 };
 use tauri_plugin_opener::OpenerExt;
 
@@ -44,12 +44,25 @@ fn show_window(app: &tauri::AppHandle) {
     }
 }
 
+fn request_quit(app: &tauri::AppHandle, service: &Arc<Service>) {
+    if service.quitting.load(Ordering::SeqCst) {
+        return;
+    }
+    if !service.editors_used.load(Ordering::SeqCst) {
+        service.quit(app);
+        return;
+    }
+    // Never force-close an editor on a missing or delayed renderer response.
+    show_window(app);
+    let _ = app.emit_to(EventTarget::webview_window("main"), "lion:quit-requested", ());
+}
+
 // JSON escaping can use six bytes per text byte, plus the file metadata.
 const FILE_SAVE_REQUEST_LIMIT: usize = files::TEXT_LIMIT * 6 + 64 * 1024;
 const DETACHED_SNAPSHOT_REQUEST_LIMIT: usize = 256 * 1024 * 1024;
 
 fn validate_request_size(method: &str, args: &[Value]) -> Result<(), String> {
-    let limit = if method == "files" && args.first().and_then(Value::as_str) == Some("save") {
+    let limit = if method == "draft-local-copy" || (method == "files" && args.first().and_then(Value::as_str) == Some("save")) {
         FILE_SAVE_REQUEST_LIMIT
     } else if matches!(
         method,
@@ -108,6 +121,39 @@ async fn lion_request(
         return Err("应用正在关闭".into());
     }
     validate_request_size(&method, &args)?;
+    if method == "draft-review" {
+        let action = args.first().and_then(Value::as_str).ok_or("文件操作参数无效")?;
+        let profile = args.get(1).and_then(Value::as_str);
+        return detached.review_drafts(&app, state.inner(), action, profile).await;
+    }
+    if method == "draft-local-copy" {
+        let draft = args.first().ok_or("文件操作参数无效")?;
+        let text = files::field(draft, "text")?;
+        let bytes = files::encode_text(text, files::field(draft, "encoding")?)?;
+        let name = files::field(draft, "name")?.rsplit(['/', '\\']).next().unwrap_or("draft.txt");
+        let Some(file) = rfd::AsyncFileDialog::new().set_file_name(name).save_file().await else {
+            return Ok(Value::Bool(false));
+        };
+        let path = file.path().to_path_buf();
+        tauri::async_runtime::spawn_blocking(move || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+            temp.write_all(&bytes)?;
+            temp.as_file().sync_all()?;
+            temp.persist(path)?;
+            Ok(())
+        }).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+        return Ok(Value::Bool(true));
+    }
+    if method == "quit-confirmed" {
+        state.quit(&app);
+        return Ok(Value::Null);
+    }
+    if method == "initial" {
+        if let Some(key) = &window_key {
+            return state.detached_initial(&key.profile_id).await;
+        }
+    }
     if [
         "get-update-state",
         "check-update",
@@ -137,7 +183,6 @@ async fn lion_request(
                     return Err("应用正在关闭".into());
                 }
                 state.shutdown().await;
-                state.finished.store(true, Ordering::SeqCst);
                 let installed = tauri::async_runtime::spawn_blocking(move || prepared.install())
                     .await
                     .map_err(|error| error.to_string())
@@ -145,11 +190,13 @@ async fn lion_request(
                 match installed {
                     Ok(updater::InstallDisposition::Exit) => {
                         updates.stop();
+                        state.finished.store(true, Ordering::SeqCst);
                         app.exit(0);
                         Ok(Value::Null)
                     }
                     Ok(updater::InstallDisposition::Restart) => {
                         updates.stop();
+                        state.finished.store(true, Ordering::SeqCst);
                         app.restart();
                     }
                     Err(error) => {
@@ -384,6 +431,9 @@ async fn lion_request(
         return Err("不支持的应用操作".into());
     }
     if method == "files" {
+        if args.first().and_then(Value::as_str) == Some("read") {
+            state.editors_used.store(true, Ordering::SeqCst);
+        }
         if let Some(ref key) = window_key {
             if args.len() != 2 {
                 return Err("文件操作参数格式不正确".into());
@@ -397,19 +447,7 @@ async fn lion_request(
                     .get("id")
                     .and_then(Value::as_str)
                     .ok_or("传输任务标识无效")?;
-                let control_action = args[1].get("action").and_then(Value::as_str).unwrap_or("");
-                let allowed = if control_action == "decide" && args[1]["all"] == true {
-                    state
-                        .files
-                        .transfers
-                        .all_batch_jobs_belong_to_profile(id, &key.profile_id)
-                } else {
-                    state
-                        .files
-                        .transfers
-                        .job_belongs_to_profile(id, &key.profile_id)
-                };
-                if !allowed {
+                if !state.files.transfers.can_control(id, &args[1], &key.profile_id) {
                     return Err("独立文件窗口无权操作其他服务器的传输任务".into());
                 }
             }
@@ -430,20 +468,10 @@ async fn lion_request(
     };
     let mut result = state.request(&method, args).await?;
     if method == "initial" {
-        if let Some(ref key) = window_key {
-            if let Some(profiles) = result.get_mut("profiles").and_then(Value::as_array_mut) {
-                profiles.retain(|p| p["id"].as_str() == Some(key.profile_id.as_str()));
-            }
-            if let Some(states) = result.get_mut("states").and_then(Value::as_array_mut) {
-                states.retain(|s| s["profileId"].as_str() == Some(key.profile_id.as_str()));
-            }
-            result["pendingHostKeys"] = serde_json::json!([]);
-        } else {
-            result["update"] = app.state::<Arc<updater::UpdateManager>>().state();
-            result["detachedWindows"] = serde_json::json!(detached.list());
-            service::apply_theme(&app, &result["theme"]);
-            apply_language(&app, &result["language"]);
-        }
+        result["update"] = app.state::<Arc<updater::UpdateManager>>().state();
+        result["detachedWindows"] = serde_json::json!(detached.list());
+        service::apply_theme(&app, &result["theme"]);
+        apply_language(&app, &result["language"]);
     } else if method == "set-theme" {
         service::apply_theme(&app, &result);
     } else if method == "delete-profile" {
@@ -502,7 +530,7 @@ fn install_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
             "open" => show_window(app),
             "quit" => {
                 if let Some(state) = app.try_state::<Arc<Service>>() {
-                    state.quit(app);
+                    request_quit(app, &state);
                 }
             }
             _ => {}
@@ -648,11 +676,13 @@ fn main() {
                     if service.finished.load(Ordering::SeqCst) {
                         return;
                     }
+                    // Keep every editor alive during install. A failed update
+                    // can still resume in these exact windows.
+                    api.prevent_close();
+                    if service.quitting.load(Ordering::SeqCst) {
+                        return;
+                    }
                     if window.label() != "main" {
-                        if service.quitting.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        api.prevent_close();
                         if let Some(detached) =
                             app.try_state::<Arc<detached::DetachedManager>>()
                         {
@@ -660,15 +690,11 @@ fn main() {
                         }
                         return;
                     }
-                    api.prevent_close();
-                    if service.quitting.load(Ordering::SeqCst) {
-                        return;
-                    }
                     if service.tray_available.load(Ordering::SeqCst) {
                         let _ = window.hide();
                         let _ = window.set_skip_taskbar(true);
                     } else {
-                        service.quit(app);
+                        request_quit(app, &service);
                     }
                 }
                 tauri::WindowEvent::ThemeChanged(theme) => {
@@ -713,7 +739,7 @@ fn main() {
                     if !service.finished.load(Ordering::SeqCst) =>
                 {
                     api.prevent_exit();
-                    service.quit(app);
+                    request_quit(app, &service);
                 }
                 tauri::RunEvent::Exit => {
                     if let Some(updates) = app.try_state::<Arc<updater::UpdateManager>>() {

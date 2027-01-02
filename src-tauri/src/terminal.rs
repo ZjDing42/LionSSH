@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
     time::timeout,
 };
@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 const OUTPUT_LIMIT: usize = 2 * 1024 * 1024;
 const READ_LIMIT: usize = 64 * 1024;
+const MAX_WAIT_MS: u64 = 15_000;
 const INPUT_LIMIT: usize = 64 * 1024;
 const MAX_PER_PROFILE: usize = 16;
 const MAX_TOTAL: usize = 64;
@@ -112,6 +113,7 @@ enum Command {
 
 struct Terminal {
     state: Mutex<State>,
+    changed: Notify,
     sequence: u64,
     commands: mpsc::Sender<Command>,
     cancel: CancellationToken,
@@ -124,7 +126,11 @@ impl Terminal {
     }
 
     fn output(&self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
         self.state.lock().unwrap().output.append(data);
+        self.changed.notify_waiters();
     }
 
     fn finish(&self, error: Option<String>) {
@@ -132,6 +138,8 @@ impl Terminal {
         if state.session.status == "opening" || state.session.status == "running" {
             state.session.status = if error.is_some() { "error" } else { "exited" }.into();
             state.session.error = error;
+            drop(state);
+            self.changed.notify_waiters();
         }
     }
 
@@ -267,6 +275,7 @@ impl TerminalManager {
                     },
                     output: Output::default(),
                 }),
+                changed: Notify::new(),
                 sequence,
                 commands: sender,
                 cancel: self.cancelled.lock().unwrap().child_token(),
@@ -301,13 +310,45 @@ impl TerminalManager {
         let state = terminal.state.lock().unwrap();
         let end_cursor = state.output.end;
         let (data, cursor, start_cursor) = state.output.read(cursor)?;
+        let session = state.session.clone();
+        drop(state);
         Ok(TerminalRead {
             data: STANDARD.encode(data),
             cursor,
             start_cursor,
             end_cursor,
-            session: state.session.clone(),
+            session,
         })
+    }
+
+    /// A single outstanding read per pane coalesces bursts without sending a
+    /// webview event for every packet. Readers keep independent byte cursors.
+    pub async fn read_wait(
+        &self,
+        profile_id: &str,
+        id: &str,
+        cursor: u64,
+        wait_ms: u64,
+    ) -> Result<TerminalRead, String> {
+        if wait_ms > MAX_WAIT_MS {
+            return Err("终端操作参数格式不正确".into());
+        }
+        let terminal = self.get(profile_id, id)?;
+        // notify_waiters also wakes Notified futures created before their
+        // first poll. Register first so a write between check and await wins.
+        let changed = terminal.changed.notified();
+        let idle = {
+            let state = terminal.state.lock().unwrap();
+            cursor == state.output.end && cursor <= MAX_CURSOR && state.session.status == "running"
+        };
+        if idle && wait_ms > 0 {
+            tokio::select! {
+                _ = terminal.cancel.cancelled() => {},
+                _ = timeout(Duration::from_millis(wait_ms), changed) => {},
+            }
+        }
+        // Recheck registration after a possible close, removal or shutdown.
+        self.read(profile_id, id, cursor)
     }
 
     pub async fn write(&self, profile_id: &str, id: &str, data: &str) -> Result<(), String> {
@@ -354,7 +395,10 @@ impl TerminalManager {
         let mut state = terminal.state.lock().unwrap();
         state.session.title = title.into();
         state.session.default_title_number = None;
-        Ok(state.session.clone())
+        let session = state.session.clone();
+        drop(state);
+        terminal.changed.notify_waiters();
+        Ok(session)
     }
 
     pub async fn close(&self, profile_id: &str, id: &str) -> Result<(), String> {
@@ -519,6 +563,7 @@ async fn run(
         return;
     }
     terminal.state.lock().unwrap().session.status = "running".into();
+    terminal.changed.notify_waiters();
     let _ = ready.send(Ok(()));
     let (mut reader, writer) = channel.split();
     let writer_terminal = terminal.clone();
@@ -608,6 +653,8 @@ async fn write_loop(
                     let mut state = terminal.state.lock().unwrap();
                     state.session.cols = cols;
                     state.session.rows = rows;
+                    drop(state);
+                    terminal.changed.notify_waiters();
                 }
                 let _ = reply.send(result);
             }
@@ -695,11 +742,111 @@ mod tests {
                 },
                 output: Output::default(),
             }),
+            changed: Notify::new(),
             sequence: 1,
             commands,
             cancel: CancellationToken::new(),
             task: Mutex::new(None),
         })
+    }
+
+    fn running_terminal(manager: &TerminalManager) -> Arc<Terminal> {
+        let terminal = completed_terminal();
+        {
+            let mut state = terminal.state.lock().unwrap();
+            state.session.status = "running".into();
+            state.session.exit_code = None;
+        }
+        manager
+            .sessions
+            .lock()
+            .unwrap()
+            .entries
+            .insert(terminal.session().id, terminal.clone());
+        terminal
+    }
+
+    #[tokio::test]
+    async fn waiting_reads_coalesce_output_and_wake_independent_readers() {
+        let manager = TerminalManager::new();
+        let terminal = running_terminal(&manager);
+        let wait = |cursor| manager.read_wait("server-a", "retained-terminal", cursor, MAX_WAIT_MS);
+        let first = wait(0);
+        let second = wait(0);
+        tokio::pin!(first, second);
+        tokio::select! {
+            biased;
+            _ = &mut first => panic!("first read did not wait"),
+            _ = &mut second => panic!("second read did not wait"),
+            _ = std::future::ready(()) => {}
+        }
+        terminal.output(&[0xe4]);
+        terminal.output(&[0xb8, 0xad]);
+        for read in [first, second] {
+            let result = timeout(Duration::from_secs(1), read)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(STANDARD.decode(result.data).unwrap(), "中".as_bytes());
+            assert_eq!(result.cursor, 3);
+        }
+        // A reader arriving between notifications still sees buffered data.
+        let replay = timeout(Duration::from_secs(1), wait(0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(replay.end_cursor, 3);
+        assert!(wait(4).await.is_err());
+        assert!(manager
+            .read_wait("server-b", "retained-terminal", 3, 1)
+            .await
+            .is_err());
+        assert!(manager
+            .read_wait("server-a", "retained-terminal", 3, MAX_WAIT_MS + 1)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn idle_reads_return_on_timeout_exit_and_explicit_close() {
+        let manager = TerminalManager::new();
+        let terminal = running_terminal(&manager);
+        let wait = |ms| manager.read_wait("server-a", "retained-terminal", 0, ms);
+        assert_eq!(wait(1).await.unwrap().data, "");
+        let pending = wait(MAX_WAIT_MS);
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("read did not wait"),
+            _ = std::future::ready(()) => {}
+        }
+        terminal.finish(None);
+        let exited = timeout(Duration::from_secs(1), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(exited.session.status, "exited");
+        assert!(timeout(Duration::from_secs(1), wait(MAX_WAIT_MS))
+            .await
+            .unwrap()
+            .is_ok());
+
+        let _terminal = running_terminal(&manager);
+        let pending = wait(MAX_WAIT_MS);
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("read did not wait"),
+            _ = std::future::ready(()) => {}
+        }
+        manager
+            .close("server-a", "retained-terminal")
+            .await
+            .unwrap();
+        assert!(timeout(Duration::from_secs(1), pending)
+            .await
+            .unwrap()
+            .is_err());
     }
 
     #[tokio::test]

@@ -2,6 +2,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import type { LionApi } from './types';
+import { createStateStream } from './state-events';
 
 type BinaryResponse = ArrayBuffer | ArrayBufferView | number[];
 
@@ -46,6 +47,31 @@ function createTauriApi(): LionApi {
     while (args.length && args[args.length - 1] === undefined) args.pop();
     return invoke<T>('lion_request', { method, args });
   };
+  const detached = currentWindow.label !== 'main';
+  const states = createStateStream(
+    receive => {
+      const unsubscribe = subscribe('lion:state', receive);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let disposed = false;
+      const resume = () => {
+        clearTimeout(timer);
+        timer = setTimeout(async () => {
+          try {
+            const revisions = detached ? undefined : await request<Record<string, number>>('state-snapshot');
+            if (!disposed) states.refresh(revisions);
+          } catch { /* Regular events will also detect any gaps. */ }
+        }, 250);
+      };
+      window.addEventListener('focus', resume);
+      return () => {
+        disposed = true;
+        clearTimeout(timer);
+        window.removeEventListener('focus', resume);
+        unsubscribe();
+      };
+    },
+    id => request(detached ? 'detached-state-snapshot' : 'state-snapshot', id),
+  );
   return {
     fileRequest: (action, args) => request('files', action, args),
     fileDialog: kind => request('files-dialog', kind),
@@ -61,7 +87,8 @@ function createTauriApi(): LionApi {
     getInitial: async () => {
       // Establish every event listener before the snapshot can start SSH work.
       await Promise.all([...subscriptions].map(ensureListening => ensureListening()));
-      return request<Awaited<ReturnType<LionApi['getInitial']>>>('initial');
+      const initial = await request<Awaited<ReturnType<LionApi['getInitial']>>>('initial');
+      return { ...initial, states: states.initialize(initial.states) };
     },
     getUpdateState: () => request('get-update-state'),
     checkUpdate: () => request('check-update'),
@@ -70,7 +97,8 @@ function createTauriApi(): LionApi {
     openWebLink: url => request('open-web-link', url),
     onUpdate: callback => subscribe('lion:update', callback),
     getSshConfigSettings: () => request('get-ssh-config-settings'),
-    setSshConfigPath: path => request('set-ssh-config-path', path),
+    setSshConfigPath: (path, token) => request('set-ssh-config-path', path, token),
+    previewSshConfigPath: path => request('preview-ssh-config-path', path),
     pickSshConfigFile: () => request('pick-ssh-config-file'),
     listSshConfigHosts: () => request('list-ssh-config-hosts'),
     setGpuScope: (id, scope) => request('set-gpu-scope', id, scope),
@@ -88,7 +116,10 @@ function createTauriApi(): LionApi {
     setLanguage: preference => request('set-language', preference),
     onLanguage: callback => subscribe('lion:language', callback),
     saveProfile: (profile, secrets) => request('save-profile', profile, secrets),
-    deleteProfile: id => request('delete-profile', id),
+    deleteProfile: async id => {
+      await request('delete-profile', id);
+      states.forget(id);
+    },
     reorderProfiles: ids => request('reorder-profiles', ids),
     connect: (id, secrets) => request('connect', id, secrets),
     testConnection: (id, profile, secrets, through) => request('test-connection', id, profile, secrets, through),
@@ -105,6 +136,7 @@ function createTauriApi(): LionApi {
     listTerminals: id => request('terminal-list', id),
     openTerminal: (id, cols, rows) => request('terminal-open', id, cols, rows),
     readTerminal: (id, terminalId, cursor) => request('terminal-read', id, terminalId, cursor),
+    waitTerminal: (id, terminalId, cursor, waitMs) => request('terminal-read', id, terminalId, cursor, waitMs),
     writeTerminal: (id, terminalId, data) => request('terminal-write', id, terminalId, data),
     resizeTerminal: (id, terminalId, cols, rows) => request('terminal-resize', id, terminalId, cols, rows),
     renameTerminal: (id, terminalId, title) => request('terminal-rename', id, terminalId, title),
@@ -121,7 +153,7 @@ function createTauriApi(): LionApi {
     restartTunnel: (id, tunnelId) => request('restart-tunnel', id, tunnelId),
     pickKey: () => request('pick-key'),
     trustHost: (id, accepted, fingerprint) => request('trust-host', id, accepted, fingerprint),
-    onState: callback => subscribe('lion:state', callback),
+    onState: states.subscribe,
     onHostKey: callback => subscribe('lion:host-key', callback),
     onTheme: callback => subscribe('lion:theme', callback),
     onShutdown: callback => subscribe('lion:shutdown', callback),
@@ -137,6 +169,11 @@ function createTauriApi(): LionApi {
     onDetachedWindows: callback => subscribe('lion:detached-windows', callback),
     onDetachedFlush: callback => subscribe('lion:detached-flush', callback),
     onDetachedCloseRequest: callback => subscribe('lion:detached-close-request', callback),
+    onDraftReview: callback => subscribe('lion:draft-review', callback),
+    reviewDrafts: (action, id) => request('draft-review', action, id),
+    saveLocalCopy: file => request('draft-local-copy', file),
+    onQuitRequested: callback => subscribe('lion:quit-requested', callback),
+    confirmQuit: () => request('quit-confirmed'),
     onProfileUpdated: callback => subscribe('lion:profile-updated', callback),
   };
 }

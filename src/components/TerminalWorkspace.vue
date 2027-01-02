@@ -191,10 +191,17 @@ async function saveTitle() {
 function updateSession(session: TerminalSession, confirmTitle = true) {
   const target = groups[session.profileId];
   if (!target) return;
-  const index = target.sessions.findIndex(item => item.id === session.id);
-  if (index < 0) return;
+  const current = target.sessions.find(item => item.id === session.id);
+  if (!current) return;
   if (confirmTitle && session.title === titleOverrides[session.id]) delete titleOverrides[session.id];
-  target.sessions[index] = { ...session, title: titleOverrides[session.id] || session.title, defaultTitleNumber: titleOverrides[session.id] ? null : session.defaultTitleNumber };
+  const title = titleOverrides[session.id] || session.title;
+  const defaultTitleNumber = titleOverrides[session.id] ? null : session.defaultTitleNumber;
+  // Most reads change only xterm's private byte buffer. Keep the reactive
+  // session stable so idle checks and streaming output don't render the tabs.
+  if (current.status === session.status && current.exitCode === session.exitCode && current.error === session.error
+    && current.cols === session.cols && current.rows === session.rows
+    && current.title === title && current.defaultTitleNumber === defaultTitleNumber) return;
+  Object.assign(current, session, { title, defaultTitleNumber });
 }
 function reportError(profileId: string, error: string) {
   if (groups[profileId]) groups[profileId].error = error;

@@ -768,19 +768,30 @@ test('sync retires active transport and NUL leaves host pins untouched', integra
   const known = path.join(dir, 'known-hosts.json');
   const before = await fs.stat(known);
   const contents = await fs.readFile(known);
-  const setHost = async host => {
-    await fs.writeFile(config, ['Host fixture', 'HostName ' + host, 'Port ' + ssh.port,
+  const include = path.join(dir, 'fixture-targets');
+  await fs.writeFile(config, 'Include fixture-targets\n');
+  const writeHost = async host => {
+    await fs.writeFile(include, ['Host fixture', 'HostName ' + host, 'Port ' + ssh.port,
       'User tester', 'IdentityAgent none', 'IdentityFile none', 'IdentitiesOnly yes',
       'StrictHostKeyChecking accept-new', 'UserKnownHostsFile NUL'].join('\n'));
-    await backend.invoke('set-ssh-config-path', config);
   };
-  await setHost('127.0.0.1');
+  await writeHost('127.0.0.1');
+  await backend.invoke('set-ssh-config-path', config);
   const hosts = await backend.invoke('list-ssh-config-hosts');
   const { draft } = hosts.find(h => h.alias === 'fixture');
   await backend.invoke('save-profile', draft);
   await backend.invoke('connect', draft.id, {password:'test-password'});
   await backend.state(draft.id, s => s.status === 'connected', 'auto password');
-  await setHost('localhost');
+  await writeHost('localhost');
+  const preview = await backend.invoke('preview-ssh-config-path', config);
+  assert.deepEqual(preview.devices, [draft.name]);
+  await writeHost('different-target.invalid');
+  await assert.rejects(backend.invoke('set-ssh-config-path', config, preview.token), /重新应用/);
+  const unchanged = await backend.invoke('initial');
+  assert.equal(unchanged.profiles[0].host, '127.0.0.1');
+  assert.equal(unchanged.states.find(s => s.profileId === draft.id).status, 'connected');
+  await writeHost('localhost');
+  await backend.invoke('set-ssh-config-path', config, preview.token);
   await backend.state(draft.id, s => s.status === 'disconnected', 'retired old endpoint');
   assert.equal((await backend.invoke('initial')).profiles[0].host, 'localhost');
   assert.equal((await fs.stat(known)).mtimeMs, before.mtimeMs);

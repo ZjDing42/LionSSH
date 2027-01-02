@@ -76,6 +76,26 @@ pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+// Capture the actual login route once at authentication. A profile ID can be
+// reused for another server while a detached or offline draft is still open.
+pub(crate) fn editor_target(profile: &Value) -> String {
+    let route: Vec<_> = crate::model::connection_endpoints(profile)
+        .into_iter()
+        .map(|hop| {
+            json!([
+                hop["host"],
+                hop["port"].as_u64().unwrap_or(22),
+                hop["username"]
+            ])
+        })
+        .collect();
+    digest(json!([profile["id"], route]).to_string().as_bytes())
+}
+
+fn editor_revision(target: &str, data: &[u8]) -> String {
+    format!("{target}:{}", digest(data))
+}
+
 impl FileManager {
     pub fn new(transfers_path: Option<std::path::PathBuf>) -> Arc<Self> {
         Arc::new(Self {
@@ -107,6 +127,14 @@ impl FileManager {
         profile: &str,
     ) -> Result<Arc<SftpSession>, String> {
         let connection = service.file_connection(profile)?;
+        self.session_for(profile, connection).await
+    }
+
+    async fn session_for(
+        &self,
+        profile: &str,
+        connection: Arc<Connection>,
+    ) -> Result<Arc<SftpSession>, String> {
         let cache = self
             .sessions
             .lock()
@@ -245,7 +273,10 @@ impl FileManager {
             _ => {}
         }
         let profile = field(args, "profileId")?;
-        let session = self.session(service, profile).await?;
+        // Keep the file revision, SFTP session and atomic rename on the
+        // very same transport, even if a reconnect races this operation.
+        let connection = service.file_connection(profile)?;
+        let session = self.session_for(profile, connection.clone()).await?;
         let path = args["path"].as_str().unwrap_or(".");
         valid_path(path)?;
         let path = if path == "~" {
@@ -294,16 +325,8 @@ impl FileManager {
                 choices.truncate(100);
                 Ok(json!(choices))
             }
-            "read" => read(&session, &path).await,
-            "save" => {
-                save(
-                    &session,
-                    service.file_connection(profile)?.as_ref(),
-                    &path,
-                    args,
-                )
-                .await
-            }
+            "read" => read(&session, &path, &connection.file_target).await,
+            "save" => save(&session, &connection, &path, args).await,
             "create" => {
                 let label = field(args, "name")?;
                 valid_name(label)?;
@@ -347,16 +370,7 @@ impl FileManager {
                 Ok(json!({"path":target}))
             }
             "move" => move_entry(&session, &path, field(args, "target")?).await,
-            "delete" => {
-                delete_entry(
-                    service,
-                    profile,
-                    &session,
-                    service.file_connection(profile)?.as_ref(),
-                    &path,
-                )
-                .await
-            }
+            "delete" => delete_entry(service, profile, &session, connection.as_ref(), &path).await,
             _ => Err("不支持的文件操作".into()),
         };
         if result.is_err() {
@@ -682,7 +696,7 @@ fn decode(data: &[u8]) -> Result<(String, &'static str), String> {
         .map(|s| (s, encoding))
         .map_err(|_| "文本编码不受支持，请下载后打开".into())
 }
-async fn read(session: &SftpSession, path: &str) -> Result<Value, String> {
+async fn read(session: &SftpSession, path: &str, target: &str) -> Result<Value, String> {
     let data = bytes(session, path, PREVIEW_LIMIT).await?;
     if let Some(mime) = image_type(&data, path) {
         return Ok(
@@ -694,22 +708,11 @@ async fn read(session: &SftpSession, path: &str) -> Result<Value, String> {
     }
     let (text, encoding) = decode(&data)?;
     Ok(
-        json!({"kind":"text","text":text,"encoding":encoding,"revision":digest(&data),"size":data.len()}),
+        json!({"kind":"text","text":text,"encoding":encoding,"revision":editor_revision(target, &data),"size":data.len()}),
     )
 }
-async fn save(
-    session: &SftpSession,
-    connection: &Connection,
-    path: &str,
-    args: &Value,
-) -> Result<Value, String> {
-    let text = field(args, "text")?;
-    // UTF-16 text can expand by 3/2 in the UTF-8 JSON request. The encoded
-    // file size below remains the actual editing limit for every encoding.
-    if text.len() > TEXT_LIMIT * 3 / 2 {
-        return Err("文本超过 5 MiB 编辑限制".into());
-    }
-    let data: Vec<u8> = match field(args, "encoding")? {
+pub fn encode_text(text: &str, encoding: &str) -> Result<Vec<u8>, String> {
+    let data: Vec<u8> = match encoding {
         "utf8" => text.as_bytes().to_vec(),
         "utf8bom" => [b"\xef\xbb\xbf".as_slice(), text.as_bytes()].concat(),
         "utf16le" => b"\xff\xfe"
@@ -724,10 +727,29 @@ async fn save(
             .collect(),
         _ => return Err("文本编码不受支持".into()),
     };
+    Ok(data)
+}
+async fn save(
+    session: &SftpSession,
+    connection: &Connection,
+    path: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    let (_, expected) = field(args, "revision")?
+        .split_once(':')
+        .filter(|(target, _)| *target == connection.file_target)
+        .ok_or("无法确认草稿属于当前 SSH 目标，请连接原服务器或另存本地副本")?;
+    let text = field(args, "text")?;
+    // UTF-16 text can expand by 3/2 in the UTF-8 JSON request. The encoded
+    // file size below remains the actual editing limit for every encoding.
+    if text.len() > TEXT_LIMIT * 3 / 2 {
+        return Err("文本超过 5 MiB 编辑限制".into());
+    }
+    let data = encode_text(text, field(args, "encoding")?)?;
     if data.len() > TEXT_LIMIT {
         return Err("编码后的文本超过 5 MiB 编辑限制".into());
     }
-    if digest(&bytes(session, path, TEXT_LIMIT as u64).await?) != field(args, "revision")? {
+    if digest(&bytes(session, path, TEXT_LIMIT as u64).await?) != expected {
         return Err("服务器上的文件已被修改，请重新打开文件后合并修改".into());
     }
     // Resolve a symlink before replacing, preserving the link itself.
@@ -757,14 +779,14 @@ async fn save(
             .map_err(|e| e.to_string())?;
         file.write_all(&data).await.map_err(|e| e.to_string())?;
         file.shutdown().await.map_err(|e| e.to_string())?;
-        if digest(&bytes(session, &target, TEXT_LIMIT as u64).await?) != field(args, "revision")? {
+        if digest(&bytes(session, &target, TEXT_LIMIT as u64).await?) != expected {
             return Err("保存期间远程文件发生变化，请重新打开后合并修改".into());
         }
         connection
             .replace_sftp(&temp, &target)
             .await
             .map_err(|e| format!("无法安全替换文件，原文件已保留：{e}"))?;
-        Ok(json!({"revision":digest(&data),"size":data.len()}))
+        Ok(json!({"revision":editor_revision(&connection.file_target, &data),"size":data.len()}))
     }
     .await;
     if outcome.is_err() {
@@ -780,6 +802,52 @@ mod tests {
     use async_trait::async_trait;
 
     struct StubExecutor(Result<CommandOutput, String>);
+
+    #[test]
+    fn draft_owner_tracks_login_route_but_ignores_labels_and_credentials() {
+        let profile = json!({
+            "id":"alpha","host":"server","username":"alice","port":22,"name":"Box",
+            "jumpHosts":[{"host":"gateway","username":"bob","port":2200}]
+        });
+        let owner = editor_target(&profile);
+        for (key, value) in [
+            ("host", json!("other")),
+            ("port", json!(2222)),
+            ("username", json!("eve")),
+            ("id", json!("beta")),
+            ("jumpHosts", json!([])),
+        ] {
+            let mut changed = profile.clone();
+            changed[key] = value;
+            assert_ne!(editor_target(&changed), owner, "{key}");
+        }
+        for (key, value) in [
+            ("host", json!("other")),
+            ("port", json!(2222)),
+            ("username", json!("eve")),
+        ] {
+            let mut changed = profile.clone();
+            changed["jumpHosts"][0][key] = value;
+            assert_ne!(editor_target(&changed), owner, "jump host {key}");
+        }
+        let mut changed = profile;
+        changed["name"] = json!("Other");
+        changed["keyPath"] = json!("new-key");
+        changed["jumpHosts"][0]["name"] = json!("Other gateway");
+        assert_eq!(editor_target(&changed), owner);
+    }
+
+    #[test]
+    fn local_draft_copy_preserves_original_encoding_and_mixed_line_breaks() {
+        let source = "草稿\r\ntest\rline\n";
+        for format in ["utf8", "utf8bom", "utf16le", "utf16be"] {
+            let encoded = encode_text(source, format).unwrap();
+            let (text, encoding) = decode(&encoded).unwrap();
+            assert_eq!(text, source);
+            assert_eq!(encoding, format);
+        }
+        assert!(encode_text(source, "unknown").is_err());
+    }
 
     #[async_trait]
     impl Executor for StubExecutor {

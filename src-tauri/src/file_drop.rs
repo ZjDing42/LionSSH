@@ -8,6 +8,10 @@ use std::{
 };
 use tauri::{Emitter, EventTarget, Manager};
 
+// Native uploads use the same batched transfer queue as the file picker.
+// Keep a separate bound on OS-provided data before forwarding to the webview.
+const MAX_DROP_PATHS: usize = 10_000;
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]

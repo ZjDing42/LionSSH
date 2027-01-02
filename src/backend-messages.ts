@@ -55,6 +55,7 @@ SSH 未连接|SSH is not connected
 不支持的独立窗口类型|Unsupported detached window type
 保存独立窗口内容失败，已保留当前窗口|Could not save the detached workspace. The window has been kept open.
 目标文件已变化，请重新确认|The destination file changed. Please confirm again.
+同名文件已变化，请重新确认|The file conflict changed. Please check the current files and try again.
 任务管理器尚未就绪，请稍后重试|Task manager is not ready; retry shortly
 任务管理器操作参数格式不正确|Invalid task manager request arguments
 独立任务管理器窗口只能访问所属服务器|A detached task manager window can access only its own server

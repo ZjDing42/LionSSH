@@ -1,4 +1,5 @@
 //! Detached window registry, IPC authorization, and workspace state handoff.
+mod drafts;
 use crate::{file_drop, locale, service::Service};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -103,6 +104,7 @@ pub struct DetachedManager {
     by_label: Mutex<HashMap<String, DetachedKey>>,
     snapshots: Mutex<HashMap<DetachedKey, SnapshotRecord>>,
     pending_flushes: Mutex<HashMap<String, PendingFlush>>,
+    draft_review: Mutex<Option<drafts::Review>>,
     closing_labels: Mutex<HashSet<String>>,
     closing_waiters: Mutex<HashMap<String, watch::Receiver<bool>>>,
     op_lock: AsyncMutex<()>,
@@ -152,6 +154,12 @@ impl DetachedManager {
     }
 
     pub fn autosave(&self, label: &str, key: &DetachedKey, snapshot: Value) -> Result<(), String> {
+        // Finish any in-flight background write before a review takes its
+        // authoritative snapshot, including for a newly closed window.
+        let review = self.draft_review.lock().unwrap();
+        if review.as_ref().is_some_and(|r| r.includes(key)) {
+            return Ok(());
+        }
         // Serialize background writes with closing so a late autosave cannot replace the final snapshot.
         let registrations = self.by_label.lock().unwrap();
         let closing = self.closing_labels.lock().unwrap();
@@ -256,7 +264,15 @@ impl DetachedManager {
     }
 
     pub fn emit_scoped(&self, app: &AppHandle, event: &str, payload: Value) {
-        let _ = app.emit_to(EventTarget::webview_window("main"), event, payload.clone());
+        let _ = app.emit_to(EventTarget::webview_window("main"), event, &payload);
+        let payload = if event == "lion:state" {
+            let Some(connection) = crate::service::state_events::detached_state(&payload) else {
+                return;
+            };
+            connection
+        } else {
+            payload
+        };
         let entries = self.list();
         if entries.is_empty() {
             return;
@@ -289,7 +305,7 @@ impl DetachedManager {
             _ => Vec::new(),
         };
         for label in targets {
-            let _ = app.emit_to(EventTarget::webview_window(&label), event, payload.clone());
+            let _ = app.emit_to(EventTarget::webview_window(&label), event, &payload);
         }
     }
 
@@ -302,6 +318,9 @@ impl DetachedManager {
         snapshot: Option<Value>,
     ) -> Result<DetachedEntry, String> {
         let _op = self.op_lock.lock().await;
+        if self.reviewing(&key) {
+            return Err("正在检查未保存的文件".into());
+        }
         if service.quitting.load(Ordering::SeqCst) {
             return Err("应用正在关闭".into());
         }
@@ -485,6 +504,11 @@ impl DetachedManager {
         let owner = Arc::clone(self);
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
+            let _op = owner.op_lock.lock().await;
+            if owner.lookup(&label).is_some_and(|key| owner.reviewing(&key)) {
+                crate::show_window(&app);
+                return;
+            }
             let _ = owner
                 .flush_and_destroy(&app, &label, "lion:detached-close-request")
                 .await;
@@ -493,6 +517,9 @@ impl DetachedManager {
 
     pub async fn reclaim(self: &Arc<Self>, app: &AppHandle, key: DetachedKey) -> Result<Value, String> {
         let _op = self.op_lock.lock().await;
+        if self.reviewing(&key) {
+            return Err("正在检查未保存的文件".into());
+        }
         let existing_label = self.windows.lock().unwrap().get(&key).cloned();
         if let Some(label) = existing_label {
             self.flush_and_destroy(app, &label, "lion:detached-flush")
@@ -663,6 +690,12 @@ pub fn authorize_request(
         "open-web-link" | "detached-focus-main" => return Ok(()),
         "detached-save-snapshot" | "detached-flush-done" => return Ok(()),
         "detached-peek-snapshot" | "detached-commit-snapshot" => return Ok(()),
+        "detached-state-snapshot" => {
+            if args.len() == 1 && args[0].as_str() == Some(key.profile_id.as_str()) {
+                return Ok(());
+            }
+            return Err("独立窗口只能访问所属服务器".into());
+        }
         "connect" => {
             if args.first().and_then(Value::as_str) == Some(key.profile_id.as_str()) {
                 return Ok(());
@@ -773,6 +806,16 @@ mod tests {
             kind: DetachedKind::Terminal,
         };
         assert!(authorize_request("detached-terminal-1", Some(&term), "initial", &[]).is_ok());
+        for kind in [DetachedKind::Terminal, DetachedKind::Tasks, DetachedKind::Files] {
+            let key = DetachedKey { kind, profile_id: "srv-a".into() };
+            let allowed = |method: &str, args: &[Value]| {
+                authorize_request("detached-1", Some(&key), method, args).is_ok()
+            };
+            assert!(allowed("detached-state-snapshot", &[json!("srv-a")]));
+            assert!(!allowed("detached-state-snapshot", &[json!("srv-b")]));
+            assert!(!allowed("detached-state-snapshot", &[]));
+            assert!(!allowed("state-snapshot", &[json!("srv-a")]));
+        }
         assert!(authorize_request(
             "detached-terminal-1",
             Some(&term),

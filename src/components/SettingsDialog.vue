@@ -5,7 +5,7 @@ import SkinPreview from './SkinPreview.vue';
 import { t, message } from '../i18n';
 import { skins, type SkinId } from '../themes/registry';
 import { clampOpacity } from '../useAppearance';
-import type { LanguagePreference, LanguageState, ThemePreference, ThemeState } from '../types';
+import type { LanguagePreference, LanguageState, SshConfigPreview, ThemePreference, ThemeState } from '../types';
 
 const props = defineProps<{
   api?: import('../types').LionApi;
@@ -40,15 +40,28 @@ const config = ref<import('../types').SshConfigSettings>();
 const configPath = ref('');
 const configError = ref('');
 const configBusy = ref(false);
-async function changeConfig(mode: 'load' | 'pick' | 'reset' | 'apply') {
+const configConfirm = ref<SshConfigPreview & { path: string | null }>();
+async function changeConfig(mode: 'load' | 'pick' | 'reset' | 'apply' | 'confirm') {
   if (!props.api?.getSshConfigSettings || configBusy.value) return;
   configBusy.value = true;
   configError.value = '';
   try {
-    const path = mode === 'pick' ? await props.api.pickSshConfigFile() : configPath.value;
-    if (path === null) return;
+    let preview = mode === 'confirm' ? configConfirm.value : undefined;
+    if (mode === 'confirm' && !preview) return;
+    const path = preview ? preview.path
+      : mode === 'pick' ? await props.api.pickSshConfigFile() : mode === 'reset' ? null : configPath.value;
+    if (mode === 'pick' && path === null) return;
+    configConfirm.value = undefined;
+    if (mode !== 'load' && mode !== 'confirm' && props.api.previewSshConfigPath) {
+      preview = { path, ...await props.api.previewSshConfigPath(path) };
+      if (preview.devices.length || preview.unlinked.length) {
+        configPath.value = path || '';
+        configConfirm.value = preview;
+        return;
+      }
+    }
     config.value = mode === 'load' ? await props.api.getSshConfigSettings()
-      : await props.api.setSshConfigPath(mode === 'reset' ? null : path);
+      : await props.api.setSshConfigPath(path, preview?.token);
     configPath.value = config.value.path || '';
   } catch (error) { configError.value = error instanceof Error ? error.message : String(error); }
   finally { configBusy.value = false; }
@@ -361,6 +374,7 @@ function onLanguageChange(event: Event) {
                 <input
                   id="settings-ssh-config-input"
                   v-model="configPath"
+                  @input="configConfirm = undefined"
                   class="settings-input"
                   maxlength="2048"
                   :placeholder="config?.defaultPath"
@@ -368,6 +382,20 @@ function onLanguageChange(event: Event) {
                   @keydown.enter.prevent="changeConfig('apply')"
                 />
                 <button type="button" class="button primary small" :disabled="configBusy" @click="changeConfig('apply')">{{ t('应用路径') }}</button>
+              </div>
+              <div v-if="configConfirm" role="alert" data-testid="ssh-sync-confirm">
+                <template v-if="configConfirm.devices.length">
+                  <p>{{ t('应用此配置会断开以下设备的现有连接') }}</p>
+                  <p style="overflow-wrap:anywhere;max-height:90px;overflow:auto">{{ configConfirm.devices.join(' · ') }}</p>
+                </template>
+                <template v-if="configConfirm.unlinked.length">
+                  <p>{{ t('以下设备在新配置中没有对应别名，将保留当前连接参数并停止同步') }}</p>
+                  <p style="overflow-wrap:anywhere;max-height:90px;overflow:auto">{{ configConfirm.unlinked.join(' · ') }}</p>
+                </template>
+                <div class="ssh-config-actions-row">
+                  <button class="button secondary small" @click="configConfirm = undefined; configPath = config?.path || ''">{{ t('取消') }}</button>
+                  <button class="button danger small" @click="changeConfig('confirm')">{{ configConfirm.devices.length ? t('断开并应用') : t('停止同步并应用') }}</button>
+                </div>
               </div>
               <div class="ssh-config-actions-row">
                 <button type="button" class="button secondary small" :disabled="configBusy" @click="changeConfig('pick')">{{ t('浏览') }}</button>

@@ -8,6 +8,8 @@ import HostKeyPolicy from './components/HostKeyPolicy.vue';
 import JumpHostsEditor from './components/JumpHostsEditor.vue';
 import SettingsDialog from './components/SettingsDialog.vue';
 import AppBackground from './components/AppBackground.vue';
+import DraftReview from './components/DraftReview.vue';
+import type { DraftWorkspace } from './types';
 import { cachedTheme, writeAppearanceCache } from './appearance-bootstrap';
 import { useAppearance } from './useAppearance';
 import SlurmLogDialog from './components/SlurmLogDialog.vue';
@@ -38,7 +40,9 @@ const detachedTaskIds = computed(() =>
     detachedWindows.value.filter(entry => entry.kind === 'tasks').map(entry => entry.profileId),
 );
 const terminalWorkspaceRef = ref<{ exportSnapshot?: (id?: string) => unknown; restoreSnapshot?: (id: string, snap: unknown) => Promise<void>; refreshGroup?: (id?: string) => Promise<void> } | null>(null);
-const fileWorkspaceRef = ref<{ exportSnapshot?: (id?: string) => unknown; restoreSnapshot?: (id: string, snap: unknown) => void; clearGroupTabs?: (id?: string) => void; settleSaves?: (id?: string) => Promise<void> } | null>(null);
+const fileWorkspaceRef = ref<DraftWorkspace & { exportSnapshot?: (id?: string) => unknown; restoreSnapshot?: (id: string, snap: unknown) => void; clearGroupTabs?: (id?: string) => void } | null>(null);
+const draftReview = ref<InstanceType<typeof DraftReview> | null>(null);
+const reviewing = ref(false);
 const taskManagerWorkspaceRef = ref<{ exportSnapshot?: (id?: string) => unknown; restoreSnapshot?: (id: string, snap: unknown) => void } | null>(null);
 const pendingReclaimSnapshots = reactive<Record<string, DetachedSnapshotEnvelope>>({});
 const pendingTerminalRefresh = reactive<Record<string, boolean>>({});
@@ -196,6 +200,7 @@ let removeHost: (() => void) | undefined;
 let removeTheme: (() => void) | undefined;
 let removeLanguage: (() => void) | undefined;
 let removeShutdown: (() => void) | undefined;
+let removeQuitRequest: (() => void) | undefined;
 let removeDetachedWindows: (() => void) | undefined;
 let removeBackendError: (() => void) | undefined;
 let removeUpdate: (() => void) | undefined;
@@ -240,8 +245,9 @@ function systemThemeChanged() {
     if (preview && theme.value.preference === 'system')
         applyTheme({ preference: 'system', resolved: systemTheme.matches ? 'dark' : 'light' });
 }
-function beginShutdown(notice: ShutdownNotice) {
+function beginShutdown(notice: ShutdownNotice | null) {
     shutdown.value = notice;
+    if (!notice) return;
     drawer.value = null;
     closeSettings(false);
     deleting.value = null;
@@ -254,6 +260,11 @@ function receiveUpdate(state: UpdateState) {
     updateRevision += 1;
     update.value = state;
 }
+async function guardEditors(reason: 'quit' | 'update' | 'remove', work: () => Promise<void>, id?: string) {
+    if (reviewing.value || shutdown.value) return false;
+    if (handoffBusy.value || !draftReview.value) throw Error(t('文件窗口切换中，请稍后重试'));
+    return draftReview.value.run(reason, work, id);
+}
 async function installUpdate() {
     if (!api?.installUpdate || updating.value || shutdown.value)
         return;
@@ -265,7 +276,7 @@ async function installUpdate() {
             await api.openUpdateDownload();
         }
         else {
-            await api.installUpdate();
+            await guardEditors('update', () => api!.installUpdate!());
         }
     }
     catch (error) {
@@ -1222,9 +1233,14 @@ async function deleteConfirmed() {
     const target = deleting.value;
     if (!target)
         return;
+    let cancelled = false;
     const success = await action('delete', async () => {
         if (target.kind === 'device') {
-            await api!.deleteProfile(target.id);
+            if (!await guardEditors('remove', () => api!.deleteProfile(target.id), target.id)) {
+                cancelled = true;
+                return;
+            }
+            delete pendingReclaimSnapshots[reclaimKey('files', target.id)];
             profiles.value = profiles.value.filter(p => p.id !== target.id);
             delete states[target.id];
             delete runtimeSecrets[target.id];
@@ -1242,7 +1258,7 @@ async function deleteConfirmed() {
     });
     if (success) {
         deleting.value = null;
-        notify(target.kind === 'device' ? "设备已移除" : "隧道已移除");
+        if (!cancelled) notify(target.kind === 'device' ? "设备已移除" : "隧道已移除");
     }
 }
 async function trustHost(accepted: boolean) {
@@ -1256,6 +1272,7 @@ async function trustHost(accepted: boolean) {
     }
 }
 function keyHandler(event: KeyboardEvent) {
+    if (reviewing.value) return;
     if (shutdown.value) {
         event.preventDefault();
         return;
@@ -1320,7 +1337,7 @@ async function initialize() {
                 return;
             profiles.value = initial.profiles;
             for (const state of initial.states || [])
-                if (!receivedStates.has(state.profileId))
+                if (!receivedStates.has(state.profileId) || (state.revision ?? 0) > (states[state.profileId]?.revision ?? 0))
                     states[state.profileId] = state;
             version.value = initial.version;
             if (initial.update && updateRevision === startingUpdateRevision)
@@ -1372,6 +1389,15 @@ onMounted(() => {
         removeLanguage = api.onLanguage?.(receiveLanguage);
         removeUpdate = api.onUpdate?.(receiveUpdate);
         removeShutdown = api.onShutdown?.(beginShutdown);
+        removeQuitRequest = api.onQuitRequested?.(() => {
+            if (api.confirmQuit) void guardEditors('quit', async () => {
+                await api.confirmQuit!();
+                // The backend drains transfers and PTYs before its shutdown
+                // notice. Keep editors locked throughout that interval.
+                if (!shutdown.value) beginShutdown({ phase: 'closing', message: '正在关闭隧道和服务器连接…' });
+            })
+                .catch(error => notify(cleanError(error), true));
+        });
         removeDetachedWindows = api.onDetachedWindows?.(entries => {
             detachedWindows.value = entries;
         });
@@ -1422,10 +1448,12 @@ onMounted(() => {
     void initialize();
 });
 onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clockId); removeProfile?.(); removeState?.(); removeHost?.(); removeTheme?.(); removeLanguage?.(); removeShutdown?.(); removeDetachedWindows?.(); removeBackendError?.(); removeUpdate?.(); systemTheme.removeEventListener('change', systemThemeChanged); window.removeEventListener('languagechange', systemLanguageChanged); document.removeEventListener('keydown', keyHandler); });
+onUnmounted(() => removeQuitRequest?.());
 </script>
 
 <template>
   <AppBackground :url="backgroundUrl" />
+  <DraftReview ref="draftReview" :api="api" :workspace="fileWorkspaceRef" :profiles="profiles" @lock="reviewing = $event" />
   <main v-if="loading" class="startup-screen" data-testid="startup-screen" :aria-busy="!startupError" :inert="Boolean(shutdown)">
     <section class="startup-panel" :role="startupError ? 'alert' : 'status'" aria-live="polite">
       <div class="startup-mark"><Icon name="shield" :size="37" /></div>
@@ -1435,7 +1463,7 @@ onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clock
     </section>
     <span class="startup-caption">{{ t('让连接，始终在线') }}</span>
   </main>
-  <div v-else class="app-shell" :class="{ 'has-modal': anyModal }" :inert="anyModal || Boolean(shutdown)" :aria-busy="Boolean(shutdown)">
+  <div v-else class="app-shell" :class="{ 'has-modal': anyModal }" :inert="anyModal || Boolean(shutdown) || reviewing" :aria-busy="Boolean(shutdown) || reviewing">
     <aside class="sidebar" :aria-label="t('设备导航')">
       <div class="brand">
         <div class="brand-mark">
@@ -1470,7 +1498,7 @@ onUnmounted(() => { cancelConnectionTest(); disposed = true; clearInterval(clock
     <main class="workspace" :inert="Boolean(gpuProcessTarget && openedGpu)">
       <div v-if="preview" class="preview-banner"><Icon name="info" :size="17" /><span>{{ t('浏览器界面预览 · 此处未连接服务器，连接操作请使用桌面应用。') }}</span></div>
 
-      <FileWorkspace v-if="filesVisited" ref="fileWorkspaceRef" v-show="page === 'files'" :visible="page === 'files'" :api="api" :profile-id="selectedId" :profiles="profiles" :states="states" :disabled="Boolean(shutdown) || handoffBusy" :detached-profile-ids="detachedFileIds" @back="backFromFiles" @detach="detachFiles" @connect="selected && requestConnection(selected)" />
+      <FileWorkspace v-if="filesVisited" ref="fileWorkspaceRef" v-show="page === 'files'" :visible="page === 'files'" :api="api" :profile-id="selectedId" :profiles="profiles" :states="states" :disabled="Boolean(shutdown) || handoffBusy || reviewing" :detached-profile-ids="detachedFileIds" @back="backFromFiles" @detach="detachFiles" @connect="selected && requestConnection(selected)" />
       <TerminalWorkspace v-if="terminalVisited" ref="terminalWorkspaceRef" v-show="page === 'terminal'" :visible="page === 'terminal'" :api="api" :profile-id="selectedId" :profiles="profiles" :states="states" :disabled="Boolean(shutdown) || handoffBusy" :detached-profile-ids="detachedTerminalIds" @back="backFromTerminal" @detach="detachTerminal" @connect="selected && requestConnection(selected)" />
       <TaskManagerWorkspace v-if="tasksVisited" ref="taskManagerWorkspaceRef" v-show="page === 'tasks'" :visible="page === 'tasks'" :api="api" :profile-id="selectedId" :profiles="profiles" :states="states" :disabled="Boolean(shutdown) || handoffBusy" :detached-profile-ids="detachedTaskIds" @back="backFromTasks" @detach="detachTasks" @connect="selected && requestConnection(selected)" />
 

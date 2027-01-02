@@ -321,6 +321,9 @@ const root = path.resolve(__dirname, '..');
     await page.waitForFunction(() => document.querySelector('[data-testid="file-transfers"]')?.textContent.includes('计算服务器'));
     assert.equal(await page.locator('[data-transfer-id]').count(), 1);
     assert.ok(!(await page.locator('[data-testid="file-transfers"]').innerText()).includes('研究服务器'));
+    // A new conflict dismisses the queue menu so a stale click cannot
+    // accidentally overwrite a different file. Open this prompt once ready.
+    await page.locator('[data-transfer-id].conflict').waitFor();
     await page.locator('[data-transfer-id]').first().click({ button: 'right' });
     await page.getByRole('menuitem', { name: '取消传输', exact: true }).click();
     await page.locator('[data-testid="file-transfers"]').waitFor({ state: 'detached', timeout: 8000 });
@@ -422,6 +425,82 @@ const root = path.resolve(__dirname, '..');
     await page.evaluate(s => window.fileFixture.emit('state', s), state);
     await fileRow('reconnected.txt').waitFor({ timeout: 6000 });
     assert.ok((await editor.innerText()).includes('alpha-only-edit'));
+
+    // Large simulated listing avoids creating thousands of files on disk.
+    // Keep the real editor, selection, drag/drop and scroller under test.
+    await page.evaluate(() => {
+      const request = window.lion.fileRequest;
+      window.fileFixture.previewReads = 0;
+      window.fileFixture.albumReads = 0;
+      window.lion.fileRequest = async (action, args) => {
+        if (action === 'list' && args.path.startsWith('/large')) {
+          if (args.path === '/large/album') window.fileFixture.albumReads++;
+          const entry = (name, directory = false) => ({ name, path: args.path + '/' + name, directory, symlink: false, size: 100, modified: 0 });
+          const entries = args.path === '/large'
+            ? [entry('album', true), entry('album-two.png'), ...Array.from({ length: 3000 }, (_, i) => entry('pic-' + i + '.png'))]
+            : [entry('child.png')];
+          return { path: args.path, entries };
+        }
+        if (action === 'read' && args.path.startsWith('/large/')) {
+          window.fileFixture.previewReads++;
+          return { ...await request('read', { ...args, path: '/home/tester/image.png' }), size: 2 * 1024 * 1024 };
+        }
+        if (action === 'transfer' && args.target.path === '/large') {
+          window.fileFixture.largeSelection = args.sources.map(item => item.path);
+          return [];
+        }
+        return request(action, args);
+      };
+    });
+    const treeView = page.locator('.files-tree');
+    await page.getByTestId('files-path').fill('/large');
+    await page.getByTestId('files-path').press('Enter');
+    await page.locator('[data-file-path="/large/album"]').click();
+    await page.locator('[data-file-path="/large/album/child.png"]').waitFor();
+    assert.ok(await treeView.locator('.files-row').count() < 100);
+    await treeView.evaluate(el => { el.scrollTop = el.scrollHeight; });
+    const lastPhoto = page.locator('[data-file-path="/large/pic-2999.png"]');
+    await lastPhoto.click({ modifiers: ['Shift'] });
+    await treeView.focus();
+    await page.keyboard.press('Control+c');
+    await page.keyboard.press('Control+v');
+    await page.waitForFunction(() => window.fileFixture.largeSelection?.length === 3002);
+    assert.deepEqual(await page.evaluate(() => window.fileFixture.largeSelection.slice(0, 2)), ['/large/album', '/large/album-two.png']);
+    const lastBox = await lastPhoto.boundingBox();
+    await page.mouse.move(lastBox.x + 20, lastBox.y + 10);
+    await page.mouse.down();
+    await page.mouse.move(lastBox.x + lastBox.width + 50, lastBox.y);
+    await page.mouse.up();
+    await page.getByText(/一次最多拖出 256 个项目/).waitFor();
+    // The second destination must refresh even if the first is unrelated.
+    await page.evaluate(() => {
+      const transfer = {
+        name: 'elsewhere', sourceCount: 2, status: 'completed', source: { profileId: null, path: '/from' },
+        target: { profileId: 'alpha', path: '/large/elsewhere' }, currentPath: '/from', elapsed: 0,
+      };
+      for (const id of ['batch-a', 'batch-b']) {
+        window.fileFixture.emit('files', { id, ...transfer });
+        window.fileFixture.emit('files', { removed: id });
+      }
+    });
+    await page.waitForFunction(() => window.fileFixture.albumReads === 3);
+    await lastPhoto.click();
+    await page.locator('.files-pane:visible .files-image img').waitFor();
+    await treeView.focus();
+    await page.keyboard.press('F2');
+    await name.fill('still-editing.png');
+    await treeView.evaluate(el => { el.scrollTop = 0; });
+    await page.locator('[data-file-path="/large/album"]').waitFor();
+    assert.equal(await name.inputValue(), 'still-editing.png');
+    await name.press('Escape');
+    await page.locator('.files-tab[title="/home/tester/config.json"]').click();
+    assert.equal(await page.locator('.files-image img').count(), 0);
+    await page.locator('.files-tab[title="/large/pic-2999.png"]').click();
+    await page.locator('.files-pane:visible .files-image img').waitFor();
+    assert.equal(await page.evaluate(() => window.fileFixture.previewReads), 2);
+    await page.getByTestId('files-path').fill('/home/tester');
+    await page.getByTestId('files-path').press('Enter');
+    await fileRow('config.json').waitFor();
 
     const remaining = 32 - await page.locator('.files-tab').count();
     for (let i = 0; i <= remaining; i++) await external('limit-' + i + '.txt');

@@ -100,6 +100,7 @@ async function verifyTerminalLinks(page, id) {
       let onState = () => {}, onTheme = () => {}, sequence = 0;
       const sessions = { alpha: [], beta: [] };
       const outputs = {};
+      const waiting = new Map();
       const lookup = (profileId, id) => {
         const session = sessions[profileId]?.find(item => item.id === id);
         if (!session) throw Error('模拟终端不存在');
@@ -109,14 +110,15 @@ async function verifyTerminalLinks(page, id) {
         const old = outputs[id] || new Uint8Array();
         const result = new Uint8Array(old.length + bytes.length);
         result.set(old); result.set(bytes, old.length); outputs[id] = result;
+        waiting.get(id)?.();
       };
       const mock = window.terminalMock = {
-        profiles, states, sessions, outputs, calls: [], failList: '', failOpen: false,
+        profiles, states, sessions, outputs, waiting, calls: [], failList: '', failOpen: false,
         emit(profileId) { onState(clone(states[profileId])); },
         emitOutput(id, text) { append(id, new TextEncoder().encode(text)); },
         disconnect(profileId) {
           states[profileId].status = 'disconnected';
-          for (const session of sessions[profileId]) { session.status = 'exited'; session.exitCode = null; }
+          for (const session of sessions[profileId]) { session.status = 'exited'; session.exitCode = null; waiting.get(session.id)?.(); }
           this.emit(profileId);
         },
       };
@@ -146,7 +148,19 @@ async function verifyTerminalLinks(page, id) {
           const session = lookup(profileId, id);
           mock.calls.push(['read', profileId, id, cursor]);
           const bytes = outputs[id].slice(cursor, cursor + 65536);
-          return { data: encode(bytes), startCursor: cursor, cursor: cursor + bytes.length, session: clone(session) };
+          return { data: encode(bytes), startCursor: cursor, cursor: cursor + bytes.length, endCursor: outputs[id].length, session: clone(session) };
+        },
+        waitTerminal: async (profileId, id, cursor, ms) => {
+          if (waiting.has(id) || !(ms > 0 && ms <= 15000)) throw Error('Invalid concurrent or unbounded read');
+          mock.calls.push(['wait', profileId, id, cursor, ms]);
+          if (lookup(profileId, id).status === 'running' && outputs[id].length === cursor) {
+            await new Promise(resolve => {
+              const wake = () => { clearTimeout(timer); waiting.delete(id); resolve(); };
+              const timer = setTimeout(wake, ms);
+              waiting.set(id, wake);
+            });
+          }
+          return window.lion.readTerminal(profileId, id, cursor);
         },
         writeTerminal: async (profileId, id, data) => {
           const session = lookup(profileId, id);
@@ -156,14 +170,16 @@ async function verifyTerminalLinks(page, id) {
         resizeTerminal: async (profileId, id, cols, rows) => {
           mock.calls.push(['resize', profileId, id, cols, rows]);
           Object.assign(lookup(profileId, id), { cols, rows });
+          waiting.get(id)?.();
         },
         renameTerminal: async (profileId, id, title) => {
           mock.calls.push(['rename', profileId, id, title]);
-          const session = lookup(profileId, id); session.title = title; return clone(session);
+          const session = lookup(profileId, id); session.title = title; waiting.get(id)?.(); return clone(session);
         },
         closeTerminal: async (profileId, id) => {
           mock.calls.push(['close', profileId, id]); lookup(profileId, id);
           sessions[profileId] = sessions[profileId].filter(item => item.id !== id); delete outputs[id];
+          waiting.get(id)?.();
         },
       };
     });
@@ -226,6 +242,18 @@ async function verifyTerminalLinks(page, id) {
     const opensBefore = await page.evaluate(() => window.terminalMock.calls.filter(item => item[0] === 'open').length);
     await page.getByTestId('terminal-back').click();
     await page.getByTestId('tools-card').waitFor({ state: 'visible' });
+    // Let the last PTY resize settle, then refresh deadlines together so a
+    // previous timeout or size change can't overlap the idle check.
+    await page.waitForTimeout(250);
+    await page.evaluate(ids => ids.forEach(id => window.terminalMock.emitOutput(id, '\x1b[0m')), ids);
+    await page.waitForFunction(() => window.terminalMock.waiting.size === 3);
+    const idleCount = () => page.evaluate(() => window.terminalMock.calls.filter(c => c[0] === 'wait').length);
+    const beforeIdle = await idleCount();
+    await page.waitForTimeout(650);
+    assert.equal(await idleCount(), beforeIdle, 'inactive panes do not issue periodic reads while a long read is pending');
+    await page.evaluate(id => window.terminalMock.emitOutput(id, '\r\nIDLE_WAKE 中文\r\n'), firstId);
+    await page.waitForFunction(n => window.terminalMock.calls.filter(c => c[0] === 'wait').length > n, beforeIdle, { timeout: 3000 });
+    assert.equal(await idleCount(), beforeIdle + 1, 'only the terminal receiving data wakes in the background');
     await page.getByTestId('tool-terminal').click();
     await page.getByTestId('terminal-page').waitFor({ state: 'visible' });
     assert.deepEqual(await page.getByTestId('terminal-tab').evaluateAll(tabs => tabs.map(item => item.dataset.terminalId)), ids);

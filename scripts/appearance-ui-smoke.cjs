@@ -210,6 +210,16 @@ const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR
       };
       window.lion = {
         getInitial: async () => ({ profiles: [], states: [], version: 'test' }),
+        getSshConfigSettings: async () => ({ path: '/original', exists: true, hostCount: 2 }),
+        previewSshConfigPath: async path => ({
+          devices: path === '/switch' ? ['Device Alpha'] : [],
+          unlinked: path === '/switch' ? ['Device Beta'] : [],
+          token: 'reviewed-' + path,
+        }),
+        setSshConfigPath: async (path, token) => {
+          (window.appliedPaths ||= []).push([path, token]);
+          return { path, exists: true, hostCount: 1 };
+        },
         onState: () => () => {},
         onHostKey: () => () => {},
         onAppearance: callback => { onAppearance = callback; return () => {}; },
@@ -242,6 +252,33 @@ const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR
     await page.waitForFunction(() => window.appearanceFixture.returned.includes(3));
     assert.equal(await page.evaluate(() => window.appearanceFixture.urlCount()), blobCount);
     assert.equal(await page.locator('html').getAttribute('data-has-bg'), null);
+    // Confirm the exact reviewed path. Cancelling or typing a new path must
+    // invalidate the old confirmation, including when only aliases disappear.
+    await page.getByTestId('open-settings').click();
+    const configPath = page.locator('#settings-ssh-config-input');
+    const review = page.getByTestId('ssh-sync-confirm');
+    await configPath.fill('/switch');
+    await configPath.press('Enter');
+    await review.waitFor();
+    assert.match(await review.innerText(), /Device Alpha/);
+    assert.match(await review.innerText(), /Device Beta/);
+    await review.locator('button.secondary').click();
+    assert.equal(await configPath.inputValue(), '/original');
+    assert.equal(await page.evaluate(() => window.appliedPaths), undefined);
+    await configPath.fill('/switch');
+    await configPath.press('Enter');
+    await review.waitFor();
+    await configPath.fill('/safe');
+    await review.waitFor({ state: 'hidden' });
+    await configPath.press('Enter');
+    await page.waitForFunction(() => window.appliedPaths?.length === 1);
+    await configPath.fill('/switch');
+    await configPath.press('Enter');
+    await review.locator('button.danger').click();
+    await page.waitForFunction(() => window.appliedPaths.length === 2);
+    assert.deepEqual(await page.evaluate(() => window.appliedPaths),
+      [['/safe', 'reviewed-/safe'], ['/switch', 'reviewed-/switch']]);
+    await page.getByTestId('settings-close').click();
     assert.deepEqual(errors, []);
     console.log('Appearance previews, startup cache, web image persistence, opacity controls and narrow layout passed.');
   } finally {

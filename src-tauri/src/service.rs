@@ -1,4 +1,8 @@
 mod connection_test;
+mod ssh_sync;
+pub(crate) mod state_events;
+
+use state_events::{Change, StateEvents};
 
 use crate::{
     locale, model,
@@ -28,7 +32,10 @@ type Reply = Result<Value, String>;
 pub const PUBLIC_METHODS: &[&str] = &[
     "files",
     "initial",
+    "state-snapshot",
+    "detached-state-snapshot",
     "get-ssh-config-settings",
+    "preview-ssh-config-path",
     "set-ssh-config-path",
     "list-ssh-config-hosts",
     "set-gpu-scope",
@@ -163,6 +170,7 @@ fn select_data_directory(
 
 struct Device {
     id: String,
+    session_id: uuid::Uuid,
     profile: Mutex<Value>,
     secrets: Mutex<Value>,
     desired: AtomicBool,
@@ -178,6 +186,7 @@ pub struct Service {
     directory: PathBuf,
     store: AsyncMutex<Option<Store>>,
     states: Mutex<HashMap<String, Value>>,
+    state_events: Mutex<StateEvents>,
     devices: Mutex<HashMap<String, Arc<Device>>>,
     secrets: Mutex<HashMap<String, Value>>,
     host_keys: Mutex<HashMap<String, Value>>,
@@ -195,6 +204,7 @@ pub struct Service {
     pub quitting: AtomicBool,
     pub finished: AtomicBool,
     pub tray_available: AtomicBool,
+    pub editors_used: AtomicBool,
 }
 
 fn argument<'a>(args: &'a [Value], index: usize, label: &str) -> Result<&'a Value, String> {
@@ -325,10 +335,26 @@ impl Service {
                 let _ = app.emit_to(EventTarget::webview_window("main"), event, payload);
             }
         });
-        Ok(Self::open(directory.to_path_buf(), resolved, sink))
+        Ok(Self::open_with_events(
+            directory.to_path_buf(),
+            resolved,
+            sink,
+            true,
+        ))
     }
 
     pub fn open(directory: PathBuf, resolved: &str, sink: Sink) -> Arc<Self> {
+        // Pipe clients use the original full snapshots unless testing the desktop protocol.
+        let incremental = std::env::var("LION_TEST_STATE_PATCHES").as_deref() == Ok("1");
+        Self::open_with_events(directory, resolved, sink, incremental)
+    }
+
+    fn open_with_events(
+        directory: PathBuf,
+        resolved: &str,
+        sink: Sink,
+        incremental: bool,
+    ) -> Arc<Self> {
         let store = Store::open(directory.clone()).ok();
         let language_preference = store
             .as_ref()
@@ -344,7 +370,7 @@ impl Service {
                     .filter_map(|profile| {
                         Some((
                             profile["id"].as_str()?.to_string(),
-                            model::blank_state(profile),
+                            state_events::initial(profile),
                         ))
                     })
                     .collect()
@@ -355,6 +381,7 @@ impl Service {
             directory,
             store: AsyncMutex::new(store),
             states: Mutex::new(states),
+            state_events: Mutex::new(StateEvents::new(incremental)),
             devices: Mutex::new(HashMap::new()),
             secrets: Mutex::new(HashMap::new()),
             host_keys: Mutex::new(HashMap::new()),
@@ -372,6 +399,7 @@ impl Service {
             quitting: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             tray_available: AtomicBool::new(false),
+            editors_used: AtomicBool::new(false),
         })
     }
 
@@ -386,7 +414,7 @@ impl Service {
             let mut states = self.states.lock().unwrap();
             for profile in &store.profiles {
                 if let Some(id) = profile["id"].as_str() {
-                    states.insert(id.into(), model::blank_state(profile));
+                    states.insert(id.into(), state_events::initial(profile));
                 }
             }
             *guard = Some(store);
@@ -413,57 +441,33 @@ impl Service {
         })
     }
     async fn sync_one(&self, id: &str, worker: bool) -> Reply {
-        let mut guard = self.store.lock().await;
-        let store = guard.as_mut().unwrap();
-        let old = store.get(id)?;
-        if let Some(public) = store.sync_profile(id)? {
-            let new = store.get(id)?;
-            drop(guard);
-            if !same_connection(&old, &new) {
-                if !worker && self.devices.lock().unwrap().contains_key(id) {
-                    let forgotten = self.forget_connection(id).await;
-                    self.disconnect(id).await?;
-                    self.update_disconnected_profile(&new, true);
-                    forgotten?;
-                } else if !worker {
-                    self.update_disconnected_profile(&new, true);
-                }
-
-                if let Some(cached) = self.secrets.lock().unwrap().get_mut(id) {
-                    *cached = matching_secrets(&old, &new, cached)
-                }
-            }
-            if new["syncWithSshConfig"] != true {
-                self.event(
-                    id,
-                    "info",
-                    "SSH 配置文件或别名已移除，已保留连接参数并停止同步",
-                )
-            }
-            (self.sink)("lion:profile-updated", public);
-            return Ok(new);
-        }
-        Ok(old)
+        self.sync_from(id, worker, None).await
     }
-    async fn sync_all(&self) {
-        let ids: Vec<_> = self
-            .store
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .profiles
-            .iter()
-            .filter(|p| p["syncWithSshConfig"] == true)
-            .map(|p| p["id"].as_str().unwrap().to_owned())
-            .collect();
+    async fn sync_all(&self) -> Value {
+        let (settings, ids) = {
+            let store = self.store.lock().await;
+            let store = store.as_ref().unwrap();
+            let ids = store.profiles.iter()
+                .filter(|p| p["syncWithSshConfig"] == true)
+                .map(|p| p["id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>();
+            (store.settings.clone(), ids)
+        };
+        // Parse Include files once per explicit sync, outside the store lock.
+        let config = crate::ssh_config::Config::load(&crate::ssh_config::path(&settings));
         for id in ids {
             let lock = self.operation_lock(&id);
             let _guard = lock.lock().await;
-            if let Err(e) = self.sync_one(&id, false).await {
-                self.event(&id, "warning", &e)
+            match &config {
+                Ok(config) => {
+                    if let Err(e) = self.sync_from(&id, false, Some(config)).await {
+                        self.event(&id, "warning", &e);
+                    }
+                }
+                Err(error) => self.event(&id, "warning", error),
             }
         }
+        crate::ssh_config::settings_from(&settings, &config)
     }
     async fn profile(&self, id: &str) -> Reply {
         self.store
@@ -501,11 +505,13 @@ impl Service {
             .clone()
     }
 
-    async fn restore_connections(self: &Arc<Self>) {
+    async fn restore_connections(self: &Arc<Self>) -> Value {
         let mut restored = self.startup_restored.lock().await;
         if *restored {
-            return;
+            let settings = self.store.lock().await.as_ref().unwrap().settings.clone();
+            return crate::ssh_config::settings(&settings);
         }
+        let config = self.sync_all().await;
         // Run after the UI subscribes and asks for its initial snapshot, so any
         // credential errors or new host-key confirmations remain visible.
         let ids = self
@@ -547,6 +553,7 @@ impl Service {
             }
         }
         *restored = true;
+        config
     }
 
     async fn forget_connection(&self, id: &str) -> Result<(), String> {
@@ -583,6 +590,7 @@ impl Service {
             return Err("应用正在关闭".into());
         }
         let device = Arc::new(Device {
+            session_id: uuid::Uuid::new_v4(),
             id: id.to_owned(),
             profile: Mutex::new(profile),
             secrets: Mutex::new(secrets),
@@ -606,14 +614,16 @@ impl Service {
         }));
         Ok(())
     }
-    fn update_state(&self, id: &str, change: impl FnOnce(&mut Value)) {
+    fn update_state(&self, id: &str, kind: Change<'_>, change: impl FnOnce(&mut Value)) {
+        // Sequence publication along with mutation. The sink never holds the state map lock.
+        let mut events = self.state_events.lock().unwrap();
         let value = {
             let mut states = self.states.lock().unwrap();
             let Some(state) = states.get_mut(id) else {
                 return;
             };
             change(state);
-            state.clone()
+            events.encode(state, kind)
         };
         (self.sink)("lion:state", value);
     }
@@ -621,10 +631,11 @@ impl Service {
         if status != "awaiting-trust" {
             self.host_keys.lock().unwrap().remove(id);
         }
-        self.update_state(id, |state| {
+        let reset = !matches!(status, "connected" | "awaiting-trust" | "connecting");
+        self.update_state(id, Change::Status { reset }, |state| {
             state["status"] = json!(status);
             state["error"] = error.map(|v| json!(v)).unwrap_or(Value::Null);
-            if status != "connected" && status != "awaiting-trust" && status != "connecting" {
+            if reset {
                 for kind in ["gpu", "slurm", "storage"] {
                     state[kind]["status"] = json!("unknown");
                     state[kind]["nextPollAt"] = Value::Null;
@@ -633,7 +644,13 @@ impl Service {
         });
     }
     fn event(&self, id: &str, level: &str, message: &str) {
-        self.update_state(id, |state| { let event = json!({"id":uuid::Uuid::new_v4().to_string(), "time":now(), "level":level, "message":message}); if let Some(events) = state["events"].as_array_mut() { events.insert(0,event); events.truncate(100); } });
+        self.update_state(id, Change::Field("events"), |state| {
+            let event = json!({"id":uuid::Uuid::new_v4().to_string(), "time":now(), "level":level, "message":message});
+            if let Some(events) = state["events"].as_array_mut() {
+                events.insert(0, event);
+                events.truncate(100);
+            }
+        });
     }
     fn current(&self, device: &Arc<Device>) -> bool {
         self.devices
@@ -649,9 +666,11 @@ impl Service {
             return;
         }
         match event {
-            "gpu" | "slurm" | "storage" => self.update_state(&device.id, |state| {
-                state[event] = payload;
-            }),
+            "gpu" | "slurm" | "storage" => {
+                self.update_state(&device.id, Change::Field(event), |state| {
+                    state[event] = payload;
+                })
+            }
             "event" => self.event(
                 &device.id,
                 payload["level"].as_str().unwrap_or("info"),
@@ -673,7 +692,7 @@ impl Service {
                         .insert(device.id.clone(), request.clone());
                     (self.sink)("lion:host-key", request);
                 }
-                "tunnel" => self.update_state(&device.id, |state| {
+                "tunnel" => self.update_state(&device.id, Change::Field("tunnels"), |state| {
                     let value = payload["state"].clone();
                     if let Some(tunnels) = state["tunnels"].as_array_mut() {
                         if let Some(old) = tunnels.iter_mut().find(|t| t["id"] == value["id"]) {
@@ -683,7 +702,7 @@ impl Service {
                         }
                     }
                 }),
-                "tunnels" => self.update_state(&device.id, |state| {
+                "tunnels" => self.update_state(&device.id, Change::Field("tunnels"), |state| {
                     state["tunnels"] = payload["states"].clone();
                 }),
                 "event" => self.event(
@@ -801,6 +820,7 @@ impl Service {
                     connection.close().await;
                     device.monitor.lock().unwrap().take();
                     device.connection.lock().unwrap().take();
+                    self.files.invalidate(&device.id);
                     reason
                 }
                 Err(error) => error,
@@ -870,8 +890,9 @@ impl Service {
                 connection.close().await;
             }
         }
+        self.files.invalidate(id);
         self.status(id, "disconnected", None);
-        self.update_state(id, |state| {
+        self.update_state(id, Change::Field("tunnels"), |state| {
             if let Some(tunnels) = state["tunnels"].as_array_mut() {
                 for tunnel in tunnels {
                     tunnel["status"] = json!("stopped");
@@ -1141,6 +1162,23 @@ impl Service {
         Ok(appearance)
     }
 
+    /// A new tool window only reads its own live session. It must never trigger
+    /// startup restoration or resync unrelated endpoints behind the user's back.
+    pub async fn detached_initial(&self, id: &str) -> Reply {
+        let (profiles, appearance) = {
+            let guard = self.store.lock().await;
+            let store = guard.as_ref().ok_or("配置未就绪")?;
+            (store.public_profiles_for(Some(id)), store.appearance())
+        };
+        let states = self.states.lock().unwrap().get(id)
+            .and_then(state_events::detached_state).into_iter().collect::<Vec<_>>();
+        Ok(json!({
+            "profiles": profiles, "states": states, "version": env!("CARGO_PKG_VERSION"),
+            "theme": self.theme_state().await, "appearance": appearance, "language": self.language_state(),
+            "shutdown": Value::Null, "pendingHostKeys": []
+        }))
+    }
+
     pub async fn request(self: &Arc<Self>, method: &str, args: Vec<Value>) -> Reply {
         if method == "files" {
             if self.quitting.load(Ordering::SeqCst) {
@@ -1168,6 +1206,24 @@ impl Service {
             return Err("调用参数格式不正确".into());
         }
         self.ensure_store().await?;
+        if matches!(method, "state-snapshot" | "detached-state-snapshot") {
+            let states = self.states.lock().unwrap();
+            if method == "state-snapshot" && args.is_empty() {
+                // A cheap resume check, restricted to the main window.
+                return Ok(Value::Object(
+                    states.iter().map(|(id, state)| (id.clone(), state["revision"].clone())).collect()
+                ));
+            }
+            let id = string_argument(&args, 0, "设备标识")?;
+            let Some(state) = states.get(id) else {
+                return Ok(Value::Null);
+            };
+            return Ok(if method == "detached-state-snapshot" {
+                state_events::detached_state(state).unwrap_or(Value::Null)
+            } else {
+                state.clone()
+            });
+        }
         if method == "test-connection" {
             return self.test_connection(&args).await;
         }
@@ -1179,18 +1235,12 @@ impl Service {
         if method == "trust-host" {
             return self.trust_connection_host(&args).await;
         }
-        if method == "set-ssh-config-path" {
-            self.store
-                .lock()
-                .await
-                .as_mut()
-                .unwrap()
-                .set_config(argument(&args, 0, "SSH 配置路径")?)?;
-            self.sync_all().await;
+        if matches!(method, "preview-ssh-config-path" | "set-ssh-config-path") {
+            return self.configure_ssh(&args, method == "preview-ssh-config-path").await;
         }
         if matches!(
             method,
-            "get-ssh-config-settings" | "set-ssh-config-path" | "list-ssh-config-hosts"
+            "get-ssh-config-settings" | "list-ssh-config-hosts"
         ) {
             let settings = self.store.lock().await.as_ref().unwrap().settings.clone();
             let path = crate::ssh_config::path(&settings);
@@ -1200,10 +1250,7 @@ impl Service {
             };
         }
         if method == "initial" {
-            self.sync_all().await;
-            let config =
-                crate::ssh_config::settings(&self.store.lock().await.as_ref().unwrap().settings);
-            self.restore_connections().await;
+            let config = self.restore_connections().await;
             let (profiles, appearance) = {
                 let store = self.store.lock().await;
                 let store = store.as_ref().unwrap();
@@ -1425,6 +1472,7 @@ impl Service {
         if method.starts_with("terminal-") {
             let expected = match method {
                 "terminal-list" => 1,
+                "terminal-read" if args.len() == 4 => 4,
                 "terminal-open" | "terminal-read" | "terminal-write" | "terminal-rename" => 3,
                 "terminal-resize" => 4,
                 "terminal-close" => 2,
@@ -1475,8 +1523,13 @@ impl Service {
                     let cursor = argument(&args, 2, "读取位置")?
                         .as_u64()
                         .ok_or("终端读取位置格式不正确")?;
-                    serde_json::to_value(self.terminals.read(&id, terminal_id, cursor)?)
-                        .map_err(|e| e.to_string())
+                    let read = if let Some(wait) = args.get(3) {
+                        let ms = wait.as_u64().ok_or("终端操作参数格式不正确")?;
+                        self.terminals.read_wait(&id, terminal_id, cursor, ms).await?
+                    } else {
+                        self.terminals.read(&id, terminal_id, cursor)?
+                    };
+                    serde_json::to_value(read).map_err(|e| e.to_string())
                 }
                 "terminal-write" => {
                     self.terminals
@@ -1712,11 +1765,13 @@ impl Service {
     }
     fn update_disconnected_profile(&self, profile: &Value, reset: bool) {
         let id = profile["id"].as_str().unwrap();
+        let mut events = self.state_events.lock().unwrap();
+        let mut states = self.states.lock().unwrap();
         let mut state = model::blank_state(profile);
         if !reset {
-            if let Some(previous) = self.states.lock().unwrap().get(id).cloned() {
+            if let Some(previous) = states.get_mut(id) {
                 for key in ["events", "gpu", "slurm", "storage"] {
-                    state[key] = previous[key].clone();
+                    state[key] = previous[key].take();
                 }
                 if state["gpu"]["scope"] != crate::monitor::normalize_gpu(&profile["gpu"])["scope"]
                 {
@@ -1725,8 +1780,10 @@ impl Service {
                 state["gpu"]["intervalSec"] = profile["gpu"]["intervalSec"].clone();
             }
         }
-        self.states.lock().unwrap().insert(id.into(), state.clone());
-        (self.sink)("lion:state", state);
+        let payload = events.encode(&mut state, Change::Full);
+        states.insert(id.into(), state);
+        drop(states);
+        (self.sink)("lion:state", payload);
     }
     pub async fn shutdown(&self) {
         self.quitting.store(true, Ordering::SeqCst);
@@ -1767,6 +1824,7 @@ impl Service {
         self.terminals.resume();
         self.finished.store(false, Ordering::SeqCst);
         self.quitting.store(false, Ordering::SeqCst);
+        (self.sink)("lion:shutdown", Value::Null);
     }
     pub fn quit(self: &Arc<Self>, app: &AppHandle) {
         self.quit_with_code(app, 0);
@@ -2084,7 +2142,19 @@ mod tests {
             .await
             .unwrap();
         let profile = service.profile("sync-fixture").await.unwrap();
+        service.request("initial", vec![]).await.unwrap();
+        let unrelated = json!({"id":"other","name":"other","host":"localhost","username":"test","authType":"password"});
+        service.request("save-profile", vec![unrelated]).await.unwrap();
+        // A connection may come online after an apparently harmless preview.
+        std::fs::write(&file, "Host x\n HostName second\n User test").unwrap();
+        let offline = service.request("preview-ssh-config-path", vec![json!(file)]).await.unwrap();
+        assert_eq!(offline["devices"], json!([]));
+        let connecting = service.operation_lock("sync-fixture").lock_owned().await;
+        let apply = service.request("set-ssh-config-path", vec![json!(file), offline["token"].clone()]);
+        tokio::pin!(apply);
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut apply).await.is_err());
         let device = Arc::new(Device {
+            session_id: uuid::Uuid::new_v4(),
             id: "sync-fixture".into(),
             profile: Mutex::new(profile),
             secrets: Mutex::new(json!({})),
@@ -2103,10 +2173,41 @@ mod tests {
             .insert(device.id.clone(), device.clone());
 
         service.status(&device.id, "connected", None);
-        std::fs::write(&file, "Host x\n HostName second\n User test").unwrap();
-        tokio::time::timeout(Duration::from_secs(2), service.sync_all())
-            .await
-            .unwrap();
+        drop(connecting);
+        assert!(apply.await.unwrap_err().contains("重新应用"));
+        let tool = service.detached_initial("other").await.unwrap();
+        assert_eq!(tool["states"].as_array().unwrap().len(), 1);
+        assert_eq!(tool["profiles"].as_array().unwrap().len(), 1);
+        assert_eq!(tool["states"][0]["profileId"], "other");
+        assert!(tool["sshConfig"].is_null());
+        let view = service.request("initial", vec![]).await.unwrap();
+        assert_eq!(view["profiles"][0]["host"], "first");
+        let affected = service.request("preview-ssh-config-path", vec![json!(file)]).await.unwrap();
+        assert_eq!(affected["devices"], json!(["x"]));
+        assert!(service.request("set-ssh-config-path", vec![json!(file)]).await.is_err());
+        service.secrets.lock().unwrap().insert(device.id.clone(), json!({"password":"old"}));
+        {
+            let mut guard = service.store.lock().await;
+            let store = guard.as_mut().unwrap();
+            store.set_connection_state(&device.id, true).unwrap();
+            store.dir = temporary.path().join("missing-data-directory");
+        }
+        let approved = vec![json!(file), affected["token"].clone()];
+        assert!(service.request("set-ssh-config-path", approved.clone()).await.is_err());
+        {
+            let mut guard = service.store.lock().await;
+            let store = guard.as_mut().unwrap();
+            store.dir = temporary.path().into();
+            assert_eq!(store.connected_profile_ids(), vec![device.id.clone()]);
+        }
+        assert_eq!(service.secrets.lock().unwrap()[&device.id]["password"], "old");
+        assert_eq!(service.profile(&device.id).await.unwrap()["host"], "first");
+        assert!(!device.cancel.is_cancelled());
+        assert!(device.desired.load(Ordering::SeqCst));
+        tokio::time::timeout(Duration::from_secs(2), service.request("set-ssh-config-path", approved))
+            .await.unwrap().unwrap();
+        assert!(service.secrets.lock().unwrap()[&device.id]["password"].is_null());
+        assert!(Store::open(temporary.path().into()).unwrap().connected_profile_ids().is_empty());
         assert!(device.cancel.is_cancelled());
         assert!(service.devices.lock().unwrap().is_empty());
         assert_eq!(
@@ -2449,6 +2550,7 @@ mod tests {
         assert!(monitor.slurm_without_node_gpu().await);
 
         let device = Arc::new(Device {
+            session_id: uuid::Uuid::new_v4(),
             id: "queued-device".into(),
             profile: Mutex::new(saved),
             secrets: Mutex::new(json!({})),

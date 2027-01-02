@@ -82,8 +82,9 @@ pub fn install(window: &tauri::WebviewWindow, state: Arc<DropState>) -> Result<(
                     })
                     .map(|(path, _)| path)
                     .collect();
-                let accept =
-                    state.accepts(data_window.label(), x as f64, y as f64) && !paths.is_empty() && paths.len() <= 256;
+                let accept = state.accepts(data_window.label(), x as f64, y as f64)
+                    && !paths.is_empty()
+                    && paths.len() <= super::MAX_DROP_PATHS;
                 if accept {
                     emit(&data_window, "drop", x as f64, y as f64, paths);
                 }

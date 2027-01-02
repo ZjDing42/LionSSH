@@ -138,7 +138,7 @@ fn read_trusted(dir: &Path) -> Result<Map<String, Value>, String> {
     object(read_json(dir, FILES[2], json!({}))?, FILES[2])
 }
 impl Store {
-    pub fn set_config(&mut self, v: &Value) -> Result<(), String> {
+    pub fn config_path(v: &Value) -> Result<Value, String> {
         let raw = if v.is_null() {
             ""
         } else {
@@ -147,18 +147,65 @@ impl Store {
         if raw.encode_utf16().count() > 2048 || raw.chars().any(char::is_control) {
             return Err("SSH 配置路径格式不正确".into());
         }
-        let previous = self.settings.clone();
-        self.settings["sshConfigPath"] = json!((!raw.trim().is_empty()).then_some(raw.trim()));
-        self.persist().inspect_err(|_| self.settings = previous)
+        Ok(json!((!raw.trim().is_empty()).then_some(raw.trim())))
+    }
+    #[cfg(test)]
+    fn set_config(&mut self, v: &Value) -> Result<(), String> {
+        self.commit_ssh_sync(Some(&Self::config_path(v)?), &[])
+    }
+    // A changed route, its saved credentials and its restore flag must commit
+    // together. No live transport is touched until persist succeeds.
+    pub fn commit_ssh_sync(
+        &mut self,
+        path: Option<&Value>,
+        updates: &[(&Value, bool)],
+    ) -> Result<(), String> {
+        let previous_profiles = self.profiles.clone();
+        let previous_secrets = self.secrets.clone();
+        let previous_settings = self.settings.clone();
+        let result = (|| {
+            if let Some(path) = path {
+                self.settings["sshConfigPath"] = path.clone();
+            }
+            for &(profile, forget) in updates {
+                let id = self.stage_profile(profile, None)?;
+                if forget {
+                    if let Some(ids) = self.settings.get_mut("connectedProfileIds").and_then(Value::as_array_mut) {
+                        ids.retain(|saved| saved != &id);
+                    }
+                }
+            }
+            self.persist()
+        })();
+        if result.is_err() {
+            self.profiles = previous_profiles;
+            self.secrets = previous_secrets;
+            self.settings = previous_settings;
+        }
+        result
     }
     pub fn synced(&self, p: &Value) -> Result<Value, String> {
+        self.synced_from(p, None)
+    }
+    pub fn synced_from(
+        &self,
+        p: &Value,
+        batch: Option<&crate::ssh_config::Config>,
+    ) -> Result<Value, String> {
         let Some(alias) = p["sshConfigAlias"]
             .as_str()
             .filter(|s| !s.is_empty() && p["syncWithSshConfig"] == true)
         else {
             return Ok(p.clone());
         };
-        let config = crate::ssh_config::Config::load(&crate::ssh_config::path(&self.settings))?;
+        let fresh_config;
+        let config = match batch {
+            Some(config) => config,
+            None => {
+                fresh_config = crate::ssh_config::Config::load(&crate::ssh_config::path(&self.settings))?;
+                &fresh_config
+            }
+        };
         if config.alias(alias).is_none() {
             let mut detached = p.clone();
             detached.as_object_mut().unwrap().remove("sshConfigAlias");
@@ -188,7 +235,8 @@ impl Store {
         }
         Ok(fresh)
     }
-    pub fn sync_profile(&mut self, id: &str) -> Result<Option<Value>, String> {
+    #[cfg(test)]
+    fn sync_profile(&mut self, id: &str) -> Result<Option<Value>, String> {
         let old = self.get(id)?;
         let new = self.synced(&old)?;
         if new == old {
@@ -274,8 +322,12 @@ impl Store {
     }
 
     pub fn public_profiles(&self) -> Vec<Value> {
+        self.public_profiles_for(None)
+    }
+    pub fn public_profiles_for(&self, id: Option<&str>) -> Vec<Value> {
         self.profiles
             .iter()
+            .filter(|profile| id.is_none_or(|id| profile["id"] == id))
             .map(|profile| {
                 let mut profile = profile.clone();
                 // Keep direct profiles on the existing metadata-only path: merely
@@ -334,10 +386,23 @@ impl Store {
     }
 
     pub fn save(&mut self, input: &Value, secret: Option<&Value>) -> Result<Value, String> {
-        let profile = model::normalize_profile(input)?;
-        let id = profile["id"].as_str().unwrap().to_owned();
         let previous_profiles = self.profiles.clone();
         let previous_secrets = self.secrets.clone();
+        let id = self.stage_profile(input, secret)?;
+        if let Err(error) = self.persist() {
+            self.profiles = previous_profiles;
+            self.secrets = previous_secrets;
+            return Err(error);
+        }
+        self.public_profiles_for(Some(&id))
+            .into_iter()
+            .find(|value| value["id"] == id)
+            .ok_or_else(|| "设备不存在".into())
+    }
+
+    fn stage_profile(&mut self, input: &Value, secret: Option<&Value>) -> Result<String, String> {
+        let profile = model::normalize_profile(input)?;
+        let id = profile["id"].as_str().unwrap().to_owned();
         // Stage all remembered hop/target credentials together before changing memory or disk.
         let old = self.profiles.iter().find(|p| p["id"] == id);
         let same_logins = old.is_some_and(|old| {
@@ -468,15 +533,7 @@ impl Store {
         } else {
             self.profiles.push(profile);
         }
-        if let Err(error) = self.persist() {
-            self.profiles = previous_profiles;
-            self.secrets = previous_secrets;
-            return Err(error);
-        }
-        self.public_profiles()
-            .into_iter()
-            .find(|value| value["id"] == id)
-            .ok_or_else(|| "设备不存在".into())
+        Ok(id)
     }
 
     pub fn remove(&mut self, id: &str) -> Result<(), String> {

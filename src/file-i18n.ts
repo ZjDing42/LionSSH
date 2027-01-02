@@ -1,4 +1,10 @@
 export const fileTranslations: Record<string, string> = {
+  '无法确认草稿属于当前 SSH 目标，请连接原服务器或另存本地副本': 'This draft cannot be verified for the current SSH destination. Reconnect to the original server or save a local copy.',
+  '已选 {n} 项': '{n} selected',
+  '共 {n} 项': '{n} items',
+  '一次最多拖出 256 个项目，更多项目请使用下载按钮。': 'Drag out up to 256 items at a time. Use Download for larger selections.',
+  '传输记录已满，请清除已完成任务': 'The transfer queue is full. Clear completed transfers first.',
+  '来源已不存在': 'Source no longer exists',
   '文件管理器': 'File manager', '小工具 / 文件管理器': 'Tools / File manager', '浏览、编辑与传输远程文件': 'Browse, edit and transfer remote files',
   '文件管理器后台不可用': 'The file manager backend is unavailable', '远程路径': 'Remote path', '远程文件': 'Remote files',
   '连接服务器后可浏览和编辑文件，未保存内容会保留。': 'Connect to browse and edit files. Unsaved changes are retained.',

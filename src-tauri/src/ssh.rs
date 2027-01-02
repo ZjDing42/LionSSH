@@ -858,6 +858,7 @@ impl client::Handler for Handler {
 
 pub struct Connection {
     handle: Arc<client::Handle<Handler>>,
+    pub(crate) file_target: String,
     shared: Arc<Shared>,
     lifecycle: AsyncMutex<()>,
     terminal_opens: Arc<Semaphore>,
@@ -1164,6 +1165,7 @@ impl Connection {
         shared.handshake_done.store(true, Ordering::Release);
         let connection = Arc::new(Self {
             handle: Arc::new(handle),
+            file_target: crate::files::editor_target(&profile),
             shared,
             lifecycle: AsyncMutex::new(()),
             terminal_opens: Arc::new(Semaphore::new(16)),

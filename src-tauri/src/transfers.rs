@@ -37,6 +37,24 @@ const SAMPLE_WINDOW: u64 = 1024 * 1024;
 const PERSIST_INTERVAL: Duration = Duration::from_secs(3);
 const PERSIST_BYTES: u64 = 16 * 1024 * 1024;
 const PERSIST_VERSION: u32 = 1;
+const MAX_JOBS: usize = 512;
+const ROOTS_PER_BATCH: usize = 256;
+
+// Keep small selections individually controllable. For larger selections use
+// the existing multi-step directory worker, without exceeding queue capacity.
+fn roots_per_job(count: usize, available: usize) -> Result<usize, String> {
+    if count == 0 {
+        return Err("传输来源无效".into());
+    }
+    if available == 0 {
+        return Err("传输记录已满，请清除已完成任务".into());
+    }
+    if count <= ROOTS_PER_BATCH && count <= available {
+        return Ok(1);
+    }
+    let jobs = count.div_ceil(ROOTS_PER_BATCH).min(available);
+    Ok(count.div_ceil(jobs))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -637,6 +655,10 @@ struct Step {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Plan {
+    // Before the scan completes these roots are needed for resume. Afterwards
+    // the remaining steps alone are authoritative, as with a single folder.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra_roots: Vec<(Location, Location)>,
     steps: Vec<Step>,
     index: usize,
     completed: u64,
@@ -647,6 +669,7 @@ impl Plan {
     fn to_persisted(&self) -> Self {
         let start = self.index.min(self.steps.len());
         Self {
+            extra_roots: self.extra_roots.clone(),
             steps: self.steps[start..].to_vec(),
             index: 0,
             completed: self.completed,
@@ -694,7 +717,6 @@ struct PersistedJob {
     target: Location,
     batch: String,
     state: Value,
-    decision: Option<String>,
     elapsed: f64,
     plan: Plan,
 }
@@ -709,6 +731,9 @@ struct PersistedTransfers {
 struct JobRuntime {
     state: Value,
     elapsed: Elapsed,
+    // Decisions apply only to the active prompt. Never replay an in-flight
+    // answer after restart, when the target may be completely different.
+    decision: Option<String>,
 }
 struct Job {
     id: String,
@@ -720,7 +745,6 @@ struct Job {
     running: AtomicBool,
     streaming: AtomicBool,
     wake: Notify,
-    decision: Mutex<Option<String>>,
     plan: AsyncMutex<Plan>,
     snapshot: Mutex<Plan>,
 }
@@ -781,12 +805,11 @@ impl Transfers {
                     source: saved.source,
                     target: saved.target,
                     batch: saved.batch,
-                    runtime: Mutex::new(JobRuntime { state, elapsed }),
+                    runtime: Mutex::new(JobRuntime { state, elapsed, decision: None }),
                     desired: AtomicU8::new(1),
                     running: AtomicBool::new(false),
                     streaming: AtomicBool::new(false),
                     wake: Notify::new(),
-                    decision: Mutex::new(saved.decision),
                     plan: AsyncMutex::new(snapshot.clone()),
                     snapshot: Mutex::new(snapshot),
                 });
@@ -825,21 +848,18 @@ impl Transfers {
     pub fn list_for_profile(&self, profile_id: &str) -> Value {
         self.list_matching(Some(profile_id))
     }
-    pub fn job_belongs_to_profile(&self, job_id: &str, profile_id: &str) -> bool {
-        self.jobs
-            .lock()
-            .unwrap()
-            .get(job_id)
-            .is_some_and(|job| job_matches_profile(job, profile_id))
-    }
-    pub fn all_batch_jobs_belong_to_profile(&self, job_id: &str, profile_id: &str) -> bool {
+    pub fn can_control(&self, job_id: &str, args: &Value, profile_id: &str) -> bool {
         let jobs = self.jobs.lock().unwrap();
         let Some(target) = jobs.get(job_id) else {
             return false;
         };
-        jobs.values()
-            .filter(|job| job.batch == target.batch)
-            .all(|job| job_matches_profile(job, profile_id))
+        if args["action"] == "resolve" && args["all"] == true {
+            jobs.values()
+                .filter(|job| job.batch == target.batch)
+                .all(|job| job_matches_profile(job, profile_id))
+        } else {
+            job_matches_profile(target, profile_id)
+        }
     }
     pub fn persist(&self) -> Result<(), String> {
         let Some(path) = self.storage.as_deref() else {
@@ -866,14 +886,15 @@ impl Transfers {
             state["remaining"] = Value::Null;
             state["elapsed"] = json!(elapsed);
             let plan = job.snapshot.lock().unwrap().to_persisted();
-            let decision = job.decision.lock().unwrap().clone();
+            if let Some(fields) = state.as_object_mut() {
+                fields.remove("conflictId");
+            }
             persisted.push(PersistedJob {
                 id: job.id.clone(),
                 source: job.source.clone(),
                 target: job.target.clone(),
                 batch: job.batch.clone(),
                 state,
-                decision,
                 elapsed,
                 plan,
             });
@@ -1175,43 +1196,68 @@ impl Transfers {
             serde_json::from_value(args["sources"].clone()).map_err(|_| "传输来源无效")?;
         let mut target: Location =
             serde_json::from_value(args["target"].clone()).map_err(|_| "传输目标无效")?;
-        if sources.is_empty() || sources.len() > 256 {
-            return Err("每批请选择 1–256 个项目".into());
-        }
+        let available = MAX_JOBS.saturating_sub(self.jobs.lock().unwrap().len());
+        let width = if sources.windows(2).all(|pair| pair[0].profile_id == pair[1].profile_id) {
+            roots_per_job(sources.len(), available)?
+        } else if sources.len() <= available {
+            // One worker must never cross source profile boundaries.
+            1
+        } else {
+            return Err("传输记录已满，请清除已完成任务".into());
+        };
         let disk = Disk::connect(service, &target).await?;
         target.path = disk.canonical(&target.path).await?;
         if disk.stat(&target.path).await?.is_none_or(|s| s.kind != 1) {
             return Err("目标必须是文件夹".into());
         }
         let batch = uuid::Uuid::new_v4().to_string();
-        let mut pending = Vec::new();
+        let mut roots = Vec::with_capacity(sources.len());
+        let mut canonical_parents = HashMap::new();
         let single_name = if sources.len() == 1 {
             args["name"].as_str().map(str::to_owned)
         } else {
             None
         };
-        for mut source in sources {
+        for source in sources {
             if source.profile_id.is_none() && target.profile_id.is_none() {
                 return Err("不支持本地文件间复制".into());
             }
-            let disk = Disk::connect(service, &source).await?;
-            // Canonicalize only the parent so symlinks themselves remain copyable.
+            files::valid_path(&source.path)?;
+            // Canonicalize only parents so links remain copyable. Most large
+            // selections share one parent and need just one SFTP realpath.
             let label = source.name()?;
-            source = Location {
-                profile_id: source.profile_id.clone(),
-                path: disk.canonical(&source.parent().path).await?,
+            let parent = source.parent();
+            let key = (parent.profile_id.clone(), parent.path.clone());
+            if !canonical_parents.contains_key(&key) {
+                let disk = Disk::connect(service, &source).await?;
+                let path = disk.canonical(&parent.path).await?;
+                canonical_parents.insert(key.clone(), (disk, Location { path, ..parent }));
             }
-            .child(&label)?;
+            let (disk, parent) = &canonical_parents[&key];
+            let source = parent.child(&label)?;
             let destination = target.child(single_name.as_deref().unwrap_or(&label))?;
-            let stamp = disk.stat(&source.path).await?.ok_or("来源文件已不存在")?;
+            // Batched scans check every source in prepare under the worker
+            // semaphore so a high-latency listing can be paused or cancelled.
+            if width == 1 && disk.stat(&source.path).await?.is_none() {
+                return Err("来源文件已不存在".into());
+            }
             if source.profile_id == destination.profile_id
-                && stamp.kind == 1
                 && destination
                     .path
                     .starts_with(&format!("{}/", source.path.trim_end_matches('/')))
             {
                 return Err("不能将文件夹复制到自身或其子目录".into());
             }
+            roots.push((source, destination));
+        }
+        let mut pending = Vec::new();
+        for chunk in roots.chunks(width) {
+            let (source, destination) = chunk[0].clone();
+            let label = source.name()?;
+            let plan = Plan {
+                extra_roots: chunk[1..].to_vec(),
+                ..Default::default()
+            };
             let id = uuid::Uuid::new_v4().to_string();
             let direction = if source.profile_id.is_none() {
                 "upload"
@@ -1220,7 +1266,10 @@ impl Transfers {
             } else {
                 "copy"
             };
-            let state = json!({"id":id,"name":label,"source":source,"target":destination,"direction":direction,"status":"queued","total":null,"transferred":0,"skipped":0,"nativeDrop":args["nativeDrop"] == true,"speed":0,"elapsed":0,"remaining":null,"error":null,"createdAt":crate::service::now(),"currentPath":source.path});
+            let mut state = json!({"id":id,"name":label,"source":source,"target":destination,"direction":direction,"status":"queued","total":null,"transferred":0,"skipped":0,"nativeDrop":args["nativeDrop"] == true,"speed":0,"elapsed":0,"remaining":null,"error":null,"createdAt":crate::service::now(),"currentPath":source.path});
+            if chunk.len() > 1 {
+                state["sourceCount"] = json!(chunk.len());
+            }
             pending.push(Arc::new(Job {
                 id,
                 source,
@@ -1229,14 +1278,14 @@ impl Transfers {
                 runtime: Mutex::new(JobRuntime {
                     state,
                     elapsed: Elapsed::default(),
+                    decision: None,
                 }),
                 desired: AtomicU8::new(0),
                 running: AtomicBool::new(false),
                 streaming: AtomicBool::new(false),
                 wake: Notify::new(),
-                decision: Mutex::new(None),
-                plan: AsyncMutex::new(Plan::default()),
-                snapshot: Mutex::new(Plan::default()),
+                plan: AsyncMutex::new(plan.clone()),
+                snapshot: Mutex::new(plan),
             }));
         }
         {
@@ -1244,7 +1293,7 @@ impl Transfers {
             if self.closing.load(Ordering::SeqCst) {
                 return Err("应用正在关闭".into());
             }
-            if jobs.len() + pending.len() > 512 {
+            if jobs.len() + pending.len() > MAX_JOBS {
                 return Err("传输记录已满，请清除已完成任务".into());
             }
             for job in &pending {
@@ -1310,14 +1359,23 @@ impl Transfers {
                 if !["overwrite", "skip", "keep"].contains(&decision) {
                     return Err("同名文件选项无效".into());
                 }
-                if args["all"] == true {
-                    self.decisions
-                        .lock()
-                        .unwrap()
-                        .insert(job.batch.clone(), decision.into());
+                // A group can encounter the same destination more than once.
+                // Check and consume the prompt while holding both decision locks.
+                let mut rt = job.runtime.lock().unwrap();
+                let mut batch = self.decisions.lock().unwrap();
+                if rt.state["status"] != "conflict"
+                    || job.desired.load(Ordering::SeqCst) != 0
+                    || !args["conflictId"].is_string()
+                    || args["conflictId"] != rt.state["conflictId"]
+                    || rt.decision.is_some()
+                    || batch.contains_key(&job.batch)
+                {
+                    return Err("同名文件已变化，请重新确认".into());
                 }
-                *job.decision.lock().unwrap() = Some(decision.into());
-                self.request_persist();
+                if args["all"] == true {
+                    batch.insert(job.batch.clone(), decision.into());
+                }
+                rt.decision = Some(decision.into());
             }
             "dismiss" => {
                 if !["completed", "cancelled"].contains(&status.as_str())
@@ -1637,7 +1695,8 @@ impl Transfers {
         let _slot = self.slot(job).await?;
         job.update(service, "scanning", None);
         let source = Disk::connect(service, &job.source).await?;
-        let mut stack = vec![(job.source.clone(), job.target.clone())];
+        let mut stack: Vec<_> = plan.extra_roots.iter().rev().cloned().collect();
+        stack.push((job.source.clone(), job.target.clone()));
         let mut steps = Vec::new();
         let mut total = 0u64;
         while let Some((from, to)) = stack.pop() {
@@ -1647,6 +1706,9 @@ impl Transfers {
                 _ => {}
             }
             job.ready().await?;
+            if !plan.extra_roots.is_empty() {
+                job.set_batch_paths(&from, &to);
+            }
             let stamp = source.stat(&from.path).await?.ok_or("来源已不存在")?;
             if stamp.kind == 3 {
                 return Err(format!("不能传输特殊文件：{}", from.path));
@@ -1673,6 +1735,7 @@ impl Transfers {
                 return Err("目录项目过多，请分批传输".into());
             }
         }
+        plan.extra_roots.clear();
         plan.steps = steps;
         plan.prepared = true;
         job.runtime.lock().unwrap().state["total"] = json!(total);
@@ -1717,16 +1780,17 @@ impl Transfers {
         let remaining_steps = plan.steps.len().saturating_sub(step_index);
         let mut renamed_dir: Option<(String, String)> = None;
         let step = &mut plan.steps[step_index];
+        job.set_batch_paths(&step.source, &step.target);
         let source = Disk::connect(service, &step.source).await?;
         let target = Disk::connect(service, &step.target).await?;
         Self::check_step_paths(&source, &target, step).await?;
         if !step.approved {
             let existing = target.stat(&step.target.path).await?;
             if let Some(existing) = existing.as_ref() {
-                job.runtime.lock().unwrap().state["currentPath"] = json!(step.target.path);
                 // Waiting for a human must not occupy one of the global transfer slots.
                 drop(_slot);
-                let decision = self.conflict(service, job).await?;
+                let decision = self.conflict(service, job, step).await?;
+                job.update(service, "running", None);
                 if decision == "skip" {
                     step.skipped = true;
                     return Ok(());
@@ -1760,6 +1824,7 @@ impl Transfers {
                                 renamed_dir = Some((original.path.clone(), candidate.path.clone()));
                             }
                             step.target = candidate;
+                            job.set_batch_paths(&step.source, &step.target);
                             if step.source.profile_id == job.source.profile_id
                                 && step.source.path == job.source.path
                             {
@@ -1878,8 +1943,8 @@ impl Transfers {
             return Ok(());
         }
 
-        job.update(service, "running", None);
         job.runtime.lock().unwrap().state["currentPath"] = json!(step.source.path);
+        job.update(service, "running", None);
 
         if let Some(part) = step.part.clone() {
             #[cfg(unix)]
@@ -2562,20 +2627,35 @@ impl Transfers {
         Ok(())
     }
 
-    async fn conflict(self: &Arc<Self>, service: &Service, job: &Job) -> Result<String, String> {
-        if let Some(value) = self.decisions.lock().unwrap().get(&job.batch).cloned() {
-            return Ok(value);
-        }
-        job.update(service, "conflict", None);
-        self.request_persist();
+    async fn conflict(
+        self: &Arc<Self>,
+        service: &Service,
+        job: &Job,
+        step: &Step,
+    ) -> Result<String, String> {
         loop {
             let notified = job.wake.notified();
             job.ready().await?;
-            if let Some(value) = job.decision.lock().unwrap().take() {
-                return Ok(value);
-            }
-            if let Some(value) = self.decisions.lock().unwrap().get(&job.batch).cloned() {
-                return Ok(value);
+            let prompt = {
+                let mut rt = job.runtime.lock().unwrap();
+                let answer = rt.decision.take().or_else(|| {
+                    self.decisions.lock().unwrap().get(&job.batch).cloned()
+                });
+                if let Some(value) = answer {
+                    rt.state["conflictId"] = Value::Null;
+                    return Ok(value);
+                }
+                if rt.state["status"] == "conflict" {
+                    false
+                } else {
+                    rt.state["currentPath"] = json!(step.target.path);
+                    rt.state["currentSource"] = json!(step.source.path);
+                    true
+                }
+            };
+            if prompt {
+                job.update(service, "conflict", None);
+                self.request_persist();
             }
             tokio::select! { _ = notified => {}, _ = tokio::time::sleep(Duration::from_millis(250)) => {} }
         }
@@ -2647,6 +2727,14 @@ async fn create_empty_part(target: &Disk, path: &str) -> Result<(), String> {
 }
 
 impl Job {
+    fn set_batch_paths(&self, source: &Location, target: &Location) {
+        let mut rt = self.runtime.lock().unwrap();
+        if rt.state["sourceCount"].is_number() {
+            rt.state["currentPath"] = json!(source.path);
+            rt.state["currentSource"] = json!(source.path);
+            rt.state["currentTarget"] = json!(target.path);
+        }
+    }
     fn sync_prepared_plan(&self, plan: &Plan) {
         *self.snapshot.lock().unwrap() = plan.clone();
     }
@@ -2720,7 +2808,7 @@ impl Job {
         let mut rt = self.runtime.lock().unwrap();
         let desired = self.desired.load(Ordering::SeqCst);
         let effective_status =
-            if ["running", "scanning", "waiting", "queued"].contains(&status) && desired == 1 {
+            if ["running", "scanning", "waiting", "queued", "conflict"].contains(&status) && desired == 1 {
                 "paused"
             } else {
                 status
@@ -2732,6 +2820,14 @@ impl Job {
         }
         let elapsed = rt.elapsed.total();
         rt.state["status"] = json!(effective_status);
+        if effective_status == "conflict" {
+            rt.state["conflictId"] = json!(uuid::Uuid::new_v4());
+        } else if let Some(fields) = rt.state.as_object_mut() {
+            fields.remove("conflictId");
+            if !fields.contains_key("sourceCount") {
+                fields.remove("currentSource");
+            }
+        }
         rt.state["error"] = json!(error);
         rt.state["elapsed"] = json!(elapsed);
         if effective_status != "running" {
@@ -2872,6 +2968,36 @@ async fn verify_resume_prefix(
 mod tests {
     use super::*;
 
+    #[test]
+    fn batch_width_keeps_small_selections_independent_and_respects_available_slots() {
+        assert!(roots_per_job(0, MAX_JOBS).is_err());
+        assert!(roots_per_job(1, 0).is_err());
+        assert_eq!(roots_per_job(256, MAX_JOBS).unwrap(), 1);
+        for n in [2usize, 256, 257, 512, 513, 3000, 15000] {
+            for slots in [1, 2, 10, 32, MAX_JOBS] {
+                let width = roots_per_job(n, slots).unwrap();
+                assert!(n.div_ceil(width) <= slots);
+                if n <= slots * ROOTS_PER_BATCH {
+                    assert!(width <= ROOTS_PER_BATCH);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pending_batch_survives_restart_before_scan_and_legacy_plans_still_load() {
+        let legacy = json!({"steps":[],"index":0,"completed":0,"skipped":0,"prepared":false});
+        let mut plan: Plan = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&plan).unwrap(), legacy);
+        plan.extra_roots.push((
+            Location { profile_id: Some("alpha".into()), path: "/data/a".into() },
+            Location { profile_id: Some("beta".into()), path: "/work/a".into() },
+        ));
+        let persisted = serde_json::to_value(plan.to_persisted()).unwrap();
+        let restored: Plan = serde_json::from_value(persisted).unwrap();
+        assert_eq!(plan.extra_roots, restored.extra_roots);
+    }
+
     fn test_job(id: &str, status: &str, path: &str, part: Option<&str>) -> Arc<Job> {
         let source = Location {
             profile_id: None,
@@ -2900,6 +3026,7 @@ mod tests {
             finalizing: false,
         };
         let plan = Plan {
+            extra_roots: Vec::new(),
             steps: vec![step],
             index: 0,
             completed: 0,
@@ -2923,12 +3050,12 @@ mod tests {
                     "error": if status == "failed" { json!("disk full") } else { Value::Null },
                 }),
                 elapsed: Elapsed::from_saved(12.5),
+                decision: None,
             }),
             desired: AtomicU8::new(0),
             running: AtomicBool::new(false),
             streaming: AtomicBool::new(false),
             wake: Notify::new(),
-            decision: Mutex::new(None),
             plan: AsyncMutex::new(plan.clone()),
             snapshot: Mutex::new(plan),
         })
@@ -2999,6 +3126,33 @@ mod tests {
                 "tamper at {tamper} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn an_unconsumed_overwrite_answer_does_not_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("transfers.json");
+        let transfers = Transfers::new(Some(storage.clone()));
+        let job = test_job("pending", "conflict", "source", None);
+        {
+            let mut rt = job.runtime.lock().unwrap();
+            rt.state["conflictId"] = json!("old");
+            rt.decision = Some("overwrite".into());
+        }
+        transfers.jobs.lock().unwrap().insert(job.id.clone(), job);
+        transfers.persist().unwrap();
+        let mut stored: Value = serde_json::from_slice(&std::fs::read(&storage).unwrap()).unwrap();
+        let saved = &mut stored["jobs"][0];
+        assert!(saved.get("decision").is_none());
+        assert!(saved["state"].get("conflictId").is_none());
+        // A queue from an older version can still contain a pending answer.
+        saved["decision"] = json!("overwrite");
+        std::fs::write(&storage, serde_json::to_vec(&stored).unwrap()).unwrap();
+        let restored = Transfers::new(Some(storage));
+        let jobs = restored.jobs.lock().unwrap();
+        let rt = jobs["pending"].runtime.lock().unwrap();
+        assert_eq!(rt.state["status"], "paused");
+        assert!(rt.decision.is_none());
     }
 
     #[test]
@@ -3084,6 +3238,7 @@ mod tests {
             finalizing: false,
         };
         let plan = Plan {
+            extra_roots: Vec::new(),
             steps: vec![make_step("a.bin"), make_step("b.bin"), make_step("c.bin")],
             index: 0,
             completed: 0,
@@ -3144,6 +3299,7 @@ mod tests {
             finalizing: false,
         };
         let mut plan = Plan {
+            extra_roots: Vec::new(),
             steps: vec![make_step("a.bin"), make_step("b.bin"), make_step("c.bin")],
             index: 0,
             completed: 0,
@@ -3198,8 +3354,13 @@ mod tests {
         let items = alpha_list.as_array().unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["id"], "job-alpha");
-        assert!(transfers.job_belongs_to_profile("job-alpha", "alpha"));
-        assert!(!transfers.job_belongs_to_profile("job-beta", "alpha"));
-        assert!(!transfers.job_belongs_to_profile("missing", "alpha"));
+        let one = json!({"action": "resolve", "all": false});
+        let all = json!({"action": "resolve", "all": true});
+        assert!(transfers.can_control("job-alpha", &one, "alpha"));
+        assert!(!transfers.can_control("job-beta", &one, "alpha"));
+        assert!(!transfers.can_control("missing", &one, "alpha"));
+        assert!(!transfers.can_control("job-alpha", &all, "alpha"));
+        transfers.jobs.lock().unwrap().remove("job-beta");
+        assert!(transfers.can_control("job-alpha", &all, "alpha"));
     }
 }

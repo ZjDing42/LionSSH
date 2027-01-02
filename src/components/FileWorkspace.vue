@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, markRaw, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import Icon from './Icon.vue';
 import FileIcon from './FileIcon.vue';
 import FileTransfers from './FileTransfers.vue';
 import { t, message } from '../i18n';
 import type { LionApi, Profile, ServerState } from '../types';
 import type { FileContent, FileDeleteProgress, FileDrop, FileEntry, FileListing, FileLocation, FileTransfer } from '../file-types';
+import { FILE_ROW_HEIGHT, fileWindow, pruneListings, selectionRoots } from '../file-tree';
 const FileEditor = defineAsyncComponent(() => import('./FileEditor.vue'));
 const props = defineProps<{ visible: boolean; api: LionApi | undefined; profileId: string; profiles: Profile[]; states: Record<string, ServerState>; disabled: boolean; detached?: boolean; detachedProfileIds?: string[] }>();
 const emit = defineEmits<{ back: []; connect: []; detach: []; snapshotChange: [snapshot: unknown] }>();
@@ -13,7 +14,16 @@ interface Tab extends FileContent { path: string; name: string; text: string; sa
 interface SnapshotTab { kind: 'text' | 'image'; path: string; name: string; text?: string; saved?: string; clean?: boolean; reload?: boolean; encoding?: string; revision?: string; size?: number; zoom?: number; data?: string }
 interface Group { path: string; input: string; tree: Record<string, FileEntry[]>; expanded: string[]; selected: string[]; anchor: string; tabs: Tab[]; active: string; loading: string[]; initialized: boolean; treeLoaded: boolean; navigation: number; error: string }
 const groups = reactive<Record<string, Group>>({});
+const refreshAfterLoad = new WeakMap<Group, Set<string>>();
 const treeRoot = ref<HTMLElement>();
+const treeTop = ref(0);
+const treeHeight = ref(0);
+const dragOwner = ref('');
+function measureTree() {
+  if (!treeRoot.value || !props.visible) return;
+  treeTop.value = treeRoot.value.scrollTop;
+  treeHeight.value = treeRoot.value.clientHeight;
+}
 const nameInput = ref<HTMLInputElement>();
 function setNameInput(element: unknown) { if (element instanceof HTMLInputElement) nameInput.value = element; }
 const suggestions = ref<string[]>([]);
@@ -169,6 +179,8 @@ const profile = computed(() => props.profiles.find(p => p.id === props.profileId
 const connected = computed(() => props.states[props.profileId]?.status === 'connected' && !props.disabled);
 const group = computed(() => getGroup(props.profileId));
 const active = computed(() => group.value.tabs.find(tab => tab.path === group.value.active));
+const expandedPaths = computed(() => new Set(group.value.expanded));
+const selectedPaths = computed(() => new Set(group.value.selected));
 const rows = computed(() => {
   const result: { entry: FileEntry; depth: number }[] = [];
   function visit(path: string, depth: number) {
@@ -176,14 +188,27 @@ const rows = computed(() => {
     for (const entry of group.value.tree[path] || []) {
       if (!showHidden.value && entry.name.startsWith('.')) continue;
       result.push({ entry, depth });
-      if (entry.directory && group.value.expanded.includes(entry.path)) visit(entry.path, depth + 1);
+      if (entry.directory && expandedPaths.value.has(entry.path)) visit(entry.path, depth + 1);
     }
   }
   visit(group.value.path, 0); return result;
 });
-const selectedEntries = computed(() => rows.value.filter(row => group.value.selected.includes(row.entry.path)).map(row => row.entry));
+const pinnedIndex = computed(() => {
+  const path = editing.value?.path || editing.value?.parent || dragOwner.value;
+  return path && path !== group.value.path ? rows.value.findIndex(row => row.entry.path === path) : -1;
+});
+const viewport = computed(() => fileWindow(rows.value, treeTop.value, treeHeight.value, pinnedIndex.value));
+const visibleEntries = computed(() => new Map(viewport.value.items.map(row => [row.entry.path, row.entry])));
+watch([() => props.profileId, () => group.value.path], () => {
+  if (treeRoot.value) treeRoot.value.scrollTop = 0;
+  treeTop.value = 0;
+});
+const selectedEntries = computed(() => {
+  const paths = selectedPaths.value;
+  return paths.size ? rows.value.filter(row => paths.has(row.entry.path)).map(row => row.entry) : [];
+});
 // Selecting an expanded directory and its children transfers each item only once.
-const selectedRoots = computed(() => selectedEntries.value.filter(entry => !selectedEntries.value.some(parent => parent.directory && entry.path.startsWith(`${parent.path}/`))));
+const selectedRoots = computed(() => selectionRoots(selectedEntries.value));
 const destination = computed(() => selectedEntries.value.length === 1 && selectedEntries.value[0]!.directory ? selectedEntries.value[0]!.path : group.value.path);
 const inputParent = (path: string) => path.slice(0, path.lastIndexOf('/')) || '/';
 let completionTimer: ReturnType<typeof setTimeout> | undefined;
@@ -191,8 +216,21 @@ let completionGeneration = 0;
 let unsubFiles: (() => void) | undefined, unsubDrop: (() => void) | undefined;
 
 function getGroup(id: string): Group {
-  return groups[id] ||= { path: '', input: '', tree: {}, expanded: [], selected: [], anchor: '', tabs: [], active: '', loading: [], initialized: false, treeLoaded: false, navigation: 0, error: '' };
+  groups[id] ||= { path: '', input: '', tree: {}, expanded: [], selected: [], anchor: '', tabs: [], active: '', loading: [], initialized: false, treeLoaded: false, navigation: 0, error: '' };
+  return groups[id];
 }
+watch(() => props.profiles.map(p => p.id), (ids, previous) => {
+  for (const id of previous) {
+    if (ids.includes(id)) continue;
+    if (groups[id]) groups[id].navigation++;
+    if (closePrompt.value?.group === groups[id]) closePrompt.value = null;
+    if (operationPrompt.value?.profileId === id) operationPrompt.value = null;
+    delete groups[id];
+    delete expiredViews[id];
+    clipboard.value = clipboard.value.filter(source => source.profileId !== id);
+    try { localStorage.removeItem(`lion-files-path:${id}`); } catch { /* Storage is optional. */ }
+  }
+});
 function request<T>(action: string, args: Record<string, unknown>): Promise<T> {
   if (!props.api?.fileRequest) return Promise.reject(Error(t('文件管理器后台不可用')));
   return props.api.fileRequest<T>(action, args);
@@ -203,6 +241,7 @@ async function guarded(operation: () => Promise<unknown>, target = group.value) 
 }
 function cachedPath(id: string) { try { return localStorage.getItem(`lion-files-path:${id}`) || '.'; } catch { return '.'; } }
 async function load(path: string, navigate = false, id = props.profileId) {
+  if (!props.profiles.some(p => p.id === id)) return;
   const current = getGroup(id);
   if (!navigate && current.loading.includes(path)) return;
   const navigation = navigate ? ++current.navigation : current.navigation;
@@ -210,8 +249,10 @@ async function load(path: string, navigate = false, id = props.profileId) {
   try {
     const result = await request<FileListing>('list', { profileId: id, path });
     if (navigation !== current.navigation) return;
-    current.tree[result.path] = result.entries;
-    if (result.path !== path) current.tree[path] = result.entries;
+    // Listings are replaced as a whole. Avoid per-entry reactive proxies.
+    const key = navigate ? result.path : path;
+    delete current.tree[key];
+    current.tree[key] = markRaw(result.entries);
     if (navigate && navigation === current.navigation) {
       current.path = result.path; current.input = result.path; current.selected = []; current.initialized = true; current.treeLoaded = true;
       localStorage.setItem(`lion-files-path:${id}`, result.path);
@@ -219,53 +260,74 @@ async function load(path: string, navigate = false, id = props.profileId) {
     } else if (path === current.path && navigation === current.navigation) {
       current.treeLoaded = true;
     }
+    pruneListings(current.tree, current.path, new Set(current.expanded));
     if (navigation === current.navigation) current.error = '';
+    if (navigate && current.expanded.length) await guarded(() => refreshTree(current.path, id, false), current);
   } catch (error) {
     if (navigation === current.navigation) throw error;
-  } finally { current.loading = current.loading.filter(p => p !== path); }
+  } finally {
+    current.loading = current.loading.filter(p => p !== path);
+    // A second batch may complete while the previous listing is in flight.
+    // Coalesce all later completions into one final read of the directory.
+    if (refreshAfterLoad.get(current)?.delete(path) && current.navigation === navigation) {
+      void guarded(() => load(path, false, id), current);
+    }
+  }
 }
-async function refreshTree(path = group.value.path, id = props.profileId) {
+async function refreshTree(path = group.value.path, id = props.profileId, reloadRoot = true) {
   if (!path || props.states[id]?.status !== 'connected' || props.disabled) return;
   const current = getGroup(id), navigation = current.navigation, visited = new Set<string>(), errors: unknown[] = [];
   async function refresh(path: string, depth: number) {
     if (depth > 80 || visited.has(path) || navigation !== current.navigation) return;
     visited.add(path);
-    try { await load(path, false, id); }
+    try { if (depth || reloadRoot) await load(path, false, id); }
     catch (error) { errors.push(error); return; }
     // Follow the fresh parent listing so deleted directories are not queried.
     // Closed branches are fetched when expanded, keeping refresh proportional
     // to the open tree rather than scanning the entire remote filesystem.
+    const expanded = new Set(current.expanded);
     for (const entry of current.tree[path] || []) {
-      if (entry.directory && current.expanded.includes(entry.path)) await refresh(entry.path, depth + 1);
+      if (entry.directory && expanded.has(entry.path)) await refresh(entry.path, depth + 1);
     }
   }
   await refresh(path, 0);
   if (navigation === current.navigation && errors.length) throw errors[0];
 }
-async function reloadPendingFiles(profileId: string) {
+const reading = new WeakSet<Tab>();
+function releasePreview(tab: Tab | undefined) {
+  if (tab?.kind === 'image' && tab.data && tab.size >= 1024 * 1024) tab.data = '';
+}
+async function readTab(profileId: string, current: Group, tab: Tab) {
+  if (reading.has(tab)) return;
+  reading.add(tab);
+  tab.loading = true;
+  tab.error = '';
+  try {
+    const content = await request<FileContent>('read', { profileId, path: tab.path });
+    if (!current.tabs.includes(tab)) return;
+    Object.assign(tab, content, { text: content.text || '', saved: content.text || '' });
+    if (!props.visible || profileId !== props.profileId || tab !== active.value) releasePreview(tab);
+  } catch (error) {
+    if (current.tabs.includes(tab)) tab.error = errorText(error);
+  } finally {
+    reading.delete(tab);
+    tab.loading = false;
+  }
+}
+function reloadPendingFiles(profileId: string) {
   if (props.states[profileId]?.status !== 'connected' || props.disabled) return;
   const current = groups[profileId];
   if (!current) return;
-  const targets = current.tabs.filter(tab => (tab.kind === 'image' && !tab.data) || (tab.kind === 'text' && tab.loading && !tab.text));
-  await Promise.all(targets.map(async tab => {
-    tab.loading = true;
-    tab.error = '';
-    try {
-      const content = await request<FileContent>('read', { profileId, path: tab.path });
-      if (current.tabs.includes(tab)) {
-        if (content.kind === 'image') {
-          Object.assign(tab, content, { text: '', saved: '' });
-        } else {
-          Object.assign(tab, content, { text: content.text || '', saved: content.text || '' });
-        }
-      }
-    } catch (error) {
-      if (current.tabs.includes(tab)) tab.error = errorText(error);
-    } finally {
-      if (current.tabs.includes(tab)) tab.loading = false;
+  for (const tab of current.tabs) {
+    if (tab.kind === 'image' ? !tab.data && props.visible && tab === active.value : tab.loading && !tab.text) {
+      void readTab(profileId, current, tab);
     }
-  }));
+  }
 }
+watch([active, () => props.visible, connected], ([tab, visible, online], [old]) => {
+  if (old !== tab || !visible) releasePreview(old);
+  if (visible && online && tab?.kind === 'image' && !tab.data) void readTab(props.profileId, group.value, tab);
+});
 watch(() => Object.keys(groups).filter(id => props.states[id]?.status !== 'connected'), ids => {
   for (const id of ids) {
     const current = groups[id];
@@ -287,7 +349,7 @@ async function initialize() {
       catch { await load('.', true, id); }
     }
   }, current);
-  void reloadPendingFiles(id);
+  reloadPendingFiles(id);
 }
 watch(() => [props.visible, props.profileId, connected.value], () => { dismissMenu(); suggestions.value = []; editing.value = null; cancelDrag(); completionGeneration++; void initialize(); }, { immediate: true });
 watch(showHidden, value => localStorage.setItem('lion-files-hidden', String(value)));
@@ -419,7 +481,7 @@ function restoreSnapshot(profileId: string, raw: unknown) {
   }
   if (current.path && props.states[profileId]?.status === 'connected' && !props.disabled) {
     void guarded(() => refreshTree(current.path, profileId), current);
-    void reloadPendingFiles(profileId);
+    reloadPendingFiles(profileId);
   }
 }
 async function settleSaves(profileId = props.profileId) {
@@ -438,20 +500,42 @@ function clearGroupTabs(profileId = props.profileId) {
   current.active = '';
   closePrompt.value = null;
 }
-defineExpose({ exportSnapshot, restoreSnapshot, clearGroupTabs, settleSaves });
+function listUnsaved(profileId?: string) {
+  return Object.entries(groups).flatMap(([id, current]) => {
+    if (profileId !== undefined && id !== profileId) return [];
+    return current.tabs
+      .filter(tab => tab.kind === 'text' && (tab.saving || tab.text !== tab.saved))
+      .map(tab => ({ profileId: id, path: tab.path, saving: tab.saving }));
+  });
+}
+function getDraft(profileId: string, path: string) {
+  const tab = groups[profileId]?.tabs.find(t => t.path === path && t.kind === 'text');
+  return tab ? { text: tab.text, encoding: tab.encoding || 'utf8' } : undefined;
+}
+async function saveUnsaved(profileId?: string) {
+  for (const id of new Set(listUnsaved(profileId).map(file => file.profileId))) {
+    await settleSaves(id);
+    for (const tab of groups[id]?.tabs || []) {
+      if (tab.kind !== 'text' || tab.text === tab.saved) continue;
+      if (!await save(tab, id)) throw new Error(`${tab.path} — ${tab.error || t('文件仍在保存，请稍后重试')}`);
+    }
+  }
+  if (listUnsaved(profileId).length) throw new Error(t('文件仍在保存，请稍后重试'));
+}
+defineExpose({ exportSnapshot, restoreSnapshot, clearGroupTabs, settleSaves, listUnsaved, saveUnsaved, getDraft });
 watch(
   () => {
     if (!props.detached || !props.profileId) return '';
     const current = group.value;
-    return JSON.stringify({
+    return {
       path: current.path,
       input: current.input,
-      expanded: current.expanded,
-      selected: current.selected,
+      expanded: [...current.expanded],
+      selected: [...current.selected],
       active: current.active,
       sidebarWidth: sidebarWidth.value,
       tabs: current.tabs.map(t => [t.path, t.revision, t.text, t.saved, t.zoom]),
-    });
+    };
   },
   value => {
     if (!props.detached || !value) return;
@@ -499,7 +583,11 @@ function enterDirectory(entry: FileEntry) {
 }
 async function toggle(entry: FileEntry) {
   const current = group.value;
-  if (current.expanded.includes(entry.path)) { current.expanded = current.expanded.filter(p => p !== entry.path); return; }
+  if (expandedPaths.value.has(entry.path)) {
+    current.expanded = current.expanded.filter(p => p !== entry.path);
+    pruneListings(current.tree, current.path, expandedPaths.value);
+    return;
+  }
   current.expanded.push(entry.path);
   await guarded(() => refreshTree(entry.path), current);
 }
@@ -513,9 +601,7 @@ async function open(entry: FileEntry, id = props.profileId) {
   const tab: Tab = reactive({ path: entry.path, name: entry.name, kind: 'text', size: entry.size || 0, text: '', saved: '', loading: true, saving: false, error: '', zoom: 1 });
   current.tabs.push(tab);
   current.active = entry.path;
-  try { const content = await request<FileContent>('read', { profileId: id, path: entry.path }); Object.assign(tab, content, { text: content.text || '', saved: content.text || '' }); }
-  catch (error) { tab.error = errorText(error); }
-  finally { tab.loading = false; }
+  await readTab(id, current, tab);
 }
 async function save(tab: Tab, id = props.profileId): Promise<boolean> {
   if (tab.saving || tab.kind !== 'text' || tab.saved === tab.text) return tab.saved === tab.text;
@@ -672,9 +758,9 @@ function treeKey(event: KeyboardEvent) {
 }
 function targetAt(x: number, y: number): string | null {
   const element = document.elementFromPoint(x, y);
-  if (!element || !treeRoot.value?.contains(element)) return null;
+  if (!element || !treeRoot.value?.contains(element) || element.closest('.files-spacer')) return null;
   const row = element.closest<HTMLElement>('[data-file-path]');
-  const entry = rows.value.find(r => r.entry.path === row?.dataset.filePath)?.entry;
+  const entry = visibleEntries.value.get(row?.dataset.filePath || '');
   return entry ? entry.directory ? entry.path : inputParent(entry.path) : group.value.path || null;
 }
 function dropped(event: FileDrop) {
@@ -684,8 +770,9 @@ function dropped(event: FileDrop) {
   const target = targetAt((event.x || 0) / scale, (event.y || 0) / scale);
   if (event.sources?.length) {
     const id = event.sources[0]!.profileId;
-    const cache = id ? getGroup(id) : null;
-    const entries = event.sources.map(source => (nativeDrag.value?.entries || Object.values(cache?.tree || {}).flat()).find(entry => entry.path === source.path));
+    const cache = id ? groups[id] : null;
+    const byPath = new Map((nativeDrag.value?.entries || Object.values(cache?.tree || {}).flat()).map(entry => [entry.path, entry]));
+    const entries = event.sources.map(source => byPath.get(source.path));
     const allowed = id === props.profileId && event.sources.every(source => source.profileId === id) && entries.every((entry): entry is FileEntry => Boolean(entry)) && canMoveEntries(entries, target);
     moving.value = true; dropTarget.value = allowed ? target : null;
     if (allowed && target && event.type === 'drop') {
@@ -704,12 +791,12 @@ function dropped(event: FileDrop) {
 function beginDrag(event: PointerEvent, entry: FileEntry) {
   if (nativeDrag.value || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || !connected.value || editing.value) return;
   const element = event.currentTarget as HTMLElement;
-  dragging = { x: event.clientX, y: event.clientY, entries: group.value.selected.includes(entry.path) ? [...selectedRoots.value] : [entry], profileId: props.profileId, pointer: event.pointerId, element };
+  dragging = { x: event.clientX, y: event.clientY, entries: selectedPaths.value.has(entry.path) ? [...selectedRoots.value] : [entry], profileId: props.profileId, pointer: event.pointerId, element };
   element.setPointerCapture(event.pointerId);
 }
 function cancelDrag() {
   if (dragging?.element.hasPointerCapture(dragging.pointer)) dragging.element.releasePointerCapture(dragging.pointer);
-  dragging = null; moving.value = false; dropTarget.value = null;
+  dragging = null; dragOwner.value = ''; moving.value = false; dropTarget.value = null;
   document.documentElement.classList.remove('files-moving', 'files-move-allowed');
 }
 function canMove(target: string | null) {
@@ -720,6 +807,11 @@ function canMoveEntries(entries: FileEntry[], target: string | null) {
 }
 async function handOffDrag() {
   if (!dragging || nativeDrag.value || !props.api?.dragFiles) return;
+  if (dragging.entries.length > 256) {
+    group.value.error = t('一次最多拖出 256 个项目，更多项目请使用下载按钮。');
+    cancelDrag();
+    return;
+  }
   const gesture = { entries: dragging.entries, profileId: dragging.profileId };
   cancelDrag(); nativeDrag.value = gesture;
   try {
@@ -732,8 +824,11 @@ async function handOffDrag() {
 function moveDrag(event: PointerEvent) {
   if (!dragging || !event.buttons) { cancelDrag(); return; }
   if (Math.hypot(event.clientX - dragging.x, event.clientY - dragging.y) < 7) return;
-  moving.value = true; suppressClick = true;
-  group.value.selected = dragging.entries.map(e => e.path);
+  if (!moving.value) {
+    moving.value = true; suppressClick = true;
+    dragOwner.value = dragging.element.dataset.filePath || '';
+    group.value.selected = dragging.entries.map(e => e.path);
+  }
   // Hand off while still inside the webview so crossing its window edge
   // cannot lose the gesture. Native drops back onto the tree use the same sources.
   const rect = treeRoot.value?.getBoundingClientRect();
@@ -762,9 +857,8 @@ async function updateDropRegion() {
   const rect = treeRoot.value?.getBoundingClientRect();
   const enabled = props.visible && connected.value && group.value.path && !operationPrompt.value && !closePrompt.value && !editing.value && !menu.value && !uploadMenu.value;
   const own = nativeDrag.value?.profileId === props.profileId ? nativeDrag.value.entries : [];
-  const entriesByPath = new Map(rows.value.map(row => [row.entry.path, row.entry]));
   const moveRows = own.length && treeRoot.value ? [...treeRoot.value.querySelectorAll<HTMLElement>('[data-file-path]')].map(element => {
-    const bounds = element.getBoundingClientRect(), entry = entriesByPath.get(element.dataset.filePath || '');
+    const bounds = element.getBoundingClientRect(), entry = visibleEntries.value.get(element.dataset.filePath || '');
     return { top: bounds.top, bottom: bounds.bottom, allowed: Boolean(entry && canMoveEntries(own, entry.directory ? entry.path : inputParent(entry.path))) };
   }).filter(row => rect && row.bottom > rect.top && row.top < rect.bottom) : [];
   const region = enabled && rect ? { left: Math.max(0, rect.left), top: Math.max(0, rect.top), right: Math.min(innerWidth, rect.right), bottom: Math.min(innerHeight, rect.bottom), scale: devicePixelRatio, moveAllowed: canMoveEntries(own, group.value.path), moveRows } : null;
@@ -801,8 +895,16 @@ function fileEvent(event: FileTransfer | { removed: string } | { deleteProgress:
   if (event.status === 'completed' && old?.status !== 'completed' && event.target.profileId) {
     const current = groups[event.target.profileId];
     if (current?.initialized) {
-      const paths = new Set([current.path, inputParent(event.target.path), ...current.expanded.filter(path => path === event.target.path || path.startsWith(`${event.target.path}/`))]);
-      for (const path of paths) void guarded(() => load(path, false, event.target.profileId!), current);
+      const parent = inputParent(event.target.path);
+      const subtree = event.sourceCount ? parent : event.target.path;
+      const paths = new Set([current.path, parent, ...current.expanded.filter(path =>
+        path === subtree || path.startsWith(subtree === '/' ? '/' : `${subtree}/`))]);
+      for (const path of paths) {
+        if (current.loading.includes(path)) {
+          if (!refreshAfterLoad.has(current)) refreshAfterLoad.set(current, new Set());
+          refreshAfterLoad.get(current)!.add(path);
+        } else void guarded(() => load(path, false, event.target.profileId!), current);
+      }
     }
   }
 }
@@ -813,7 +915,10 @@ onMounted(() => {
   unsubFiles = props.api?.onFiles?.(fileEvent); unsubDrop = props.api?.onFileDrop?.(dropped);
   void request<FileTransfer[]>('transfers', {}).then(values => { for (const value of values) if (!tasks.value.some(t => t.id === value.id)) tasks.value.push(value); }).catch(() => {});
   document.addEventListener('pointerdown', dismissMenu); document.addEventListener('click', preventDragClick, true); window.addEventListener('pointermove', moveDrag); window.addEventListener('pointerup', endDrag); window.addEventListener('pointercancel', cancelDrag); window.addEventListener('beforeunload', unload); updateDropRegion();
-  regionObserver = new ResizeObserver(scheduleDropRegion); if (treeRoot.value) regionObserver.observe(treeRoot.value); regionObserver.observe(document.body);
+  regionObserver = new ResizeObserver(() => { measureTree(); scheduleDropRegion(); });
+  if (treeRoot.value) regionObserver.observe(treeRoot.value);
+  regionObserver.observe(document.body);
+  measureTree();
   window.addEventListener('resize', scheduleDropRegion); window.addEventListener('scroll', scheduleDropRegion, true);
 });
 onBeforeUnmount(() => { unmounted = true; clearTimeout(snapshotTimer); clearTimeout(completionTimer); completionGeneration++; for (const entry of autoDismissTimers.values()) clearTimeout(entry.timer); autoDismissTimers.clear(); for (const timer of retryTimers.values()) clearTimeout(timer); retryTimers.clear(); unsubFiles?.(); unsubDrop?.(); cancelAnimationFrame(regionFrame); regionObserver?.disconnect(); window.removeEventListener('resize', scheduleDropRegion); window.removeEventListener('scroll', scheduleDropRegion, true); void props.api?.setFileDropRegion?.(null); cancelDrag(); document.removeEventListener('click', preventDragClick, true); document.removeEventListener('pointerdown', dismissMenu); window.removeEventListener('pointermove', moveDrag); window.removeEventListener('pointerup', endDrag); window.removeEventListener('pointercancel', cancelDrag); window.removeEventListener('beforeunload', unload); });
@@ -833,43 +938,45 @@ onBeforeUnmount(() => { unmounted = true; clearTimeout(snapshotTimer); clearTime
           <ul v-if="pathFocused && suggestions.length" id="files-path-choices" class="files-suggestions" role="listbox"><li v-for="(path, index) in suggestions" :id="`files-choice-${index}`" :key="path" role="option" :aria-selected="index === suggestionIndex" :class="{ active: index === suggestionIndex }" @mousedown.prevent="choosePath(path, true)"><Icon name="folder" :size="14" />{{ path }}</li></ul>
         </div>
         <div class="files-actions"><button v-for="[icon, label] in tools" :key="icon" class="icon-button" :title="t(label!)" :aria-label="t(label!)" :disabled="toolDisabled(icon!)" :data-testid="`files-${icon}`" @click="action(icon!, $event)"><Icon :name="icon!" :size="17" /></button><button class="icon-button" :title="t('刷新')" :aria-label="t('刷新')" :disabled="!connected || !group.path" data-testid="files-refresh" @click="guarded(() => refreshTree())"><Icon name="refresh" :size="17" /></button></div>
-        <div ref="treeRoot" class="files-tree" :class="{ 'drop-active': dropTarget === group.path }" role="tree" :aria-label="t('远程文件')" aria-multiselectable="true" tabindex="0" @click="blankClick" @keydown="treeKey" @contextmenu="context($event)">
+        <div ref="treeRoot" class="files-tree" :style="{ '--file-row-height': `${FILE_ROW_HEIGHT}px` }" @scroll.passive="measureTree" :class="{ 'drop-active': dropTarget === group.path }" role="tree" :aria-label="t('远程文件')" aria-multiselectable="true" tabindex="0" @click="blankClick" @keydown="treeKey" @contextmenu="context($event)">
           <div v-if="editing && editing.parent === group.path && !editing.path" class="files-new"><FileIcon :name="editing.name" :directory="editing.directory" /><input :ref="setNameInput" v-model="editing.name" :aria-label="t('名称')" :disabled="editing.busy" @blur="commitName" @keydown.enter.prevent="commitName" @keydown.esc.prevent="editing = null" /></div>
-          <template v-for="{ entry, depth } in rows" :key="entry.path">
-            <div class="files-row" :class="{ selected: group.selected.includes(entry.path), 'drop-active': dropTarget === entry.path }" :style="{ paddingLeft: `${12 + depth * 17}px` }" role="treeitem" :aria-level="depth + 1" :aria-expanded="entry.directory ? group.expanded.includes(entry.path) : undefined" :aria-selected="group.selected.includes(entry.path)" :data-file-path="entry.path" :title="entry.path" @click="select(entry, $event)" @contextmenu="context($event, entry)" @pointerdown="beginDrag($event, entry)">
-              <Icon v-if="entry.directory" name="chevron" :size="12" class="files-chevron" :class="{ expanded: group.expanded.includes(entry.path) }" /><span v-else class="files-chevron-space" />
-              <FileIcon :name="editing?.path === entry.path ? editing.name : entry.name" :directory="entry.directory" :expanded="group.expanded.includes(entry.path)" />
+          <template v-for="{ entry, depth, gap } in viewport.items" :key="entry.path">
+            <div v-if="gap" class="files-spacer" aria-hidden="true" :style="{ height: `${gap}px` }" />
+            <div class="files-row" :class="{ selected: selectedPaths.has(entry.path), 'drop-active': dropTarget === entry.path }" :style="{ paddingLeft: `${12 + depth * 17}px` }" role="treeitem" :aria-level="depth + 1" :aria-expanded="entry.directory ? expandedPaths.has(entry.path) : undefined" :aria-selected="selectedPaths.has(entry.path)" :data-file-path="entry.path" :title="entry.path" @click="select(entry, $event)" @contextmenu="context($event, entry)" @pointerdown="beginDrag($event, entry)">
+              <Icon v-if="entry.directory" name="chevron" :size="12" class="files-chevron" :class="{ expanded: expandedPaths.has(entry.path) }" /><span v-else class="files-chevron-space" />
+              <FileIcon :name="editing?.path === entry.path ? editing.name : entry.name" :directory="entry.directory" :expanded="expandedPaths.has(entry.path)" />
               <input v-if="editing?.path === entry.path" :ref="setNameInput" v-model="editing.name" :aria-label="t('名称')" :disabled="editing.busy" @click.stop @pointerdown.stop @blur="commitName" @keydown.enter.prevent="commitName" @keydown.esc.prevent="editing = null" />
               <span v-else class="files-row-name">{{ entry.name }}</span><small v-if="entry.symlink" class="files-link">↗</small><span v-if="group.loading.includes(entry.path)" class="files-loading">…</span>
-              <button v-if="entry.directory && group.selected.includes(entry.path) && editing?.path !== entry.path" type="button" class="icon-button files-enter" :title="`${t('进入目录')}: ${entry.path}`" :aria-label="t('进入目录')" :disabled="!connected || !!editing" @pointerdown.stop @click.stop="enterDirectory(entry)"><Icon name="arrow" :size="15" /></button>
+              <button v-if="entry.directory && selectedPaths.has(entry.path) && editing?.path !== entry.path" type="button" class="icon-button files-enter" :title="`${t('进入目录')}: ${entry.path}`" :aria-label="t('进入目录')" :disabled="!connected || !!editing" @pointerdown.stop @click.stop="enterDirectory(entry)"><Icon name="arrow" :size="15" /></button>
             </div>
             <div v-if="editing && !editing.path && editing.parent === entry.path" class="files-new" :style="{ paddingLeft: `${41 + depth * 17}px` }"><FileIcon :name="editing.name" :directory="editing.directory" /><input :ref="setNameInput" v-model="editing.name" :aria-label="t('名称')" :disabled="editing.busy" @blur="commitName" @keydown.enter.prevent="commitName" @keydown.esc.prevent="editing = null" /></div>
           </template>
+          <div v-if="viewport.bottom" class="files-spacer" aria-hidden="true" :style="{ height: `${viewport.bottom}px` }" />
           <p v-if="editing?.error" class="files-inline-error" role="alert">{{ editing.error }}</p>
           <div v-if="!rows.length && !editing" class="files-tree-empty">{{ t(group.loading.length ? '正在读取目录…' : group.initialized ? '此文件夹为空' : '等待连接') }}</div>
           <div v-if="dropTarget" class="files-drop-label">{{ t(moving ? '松开以移动到' : '松开以上传到') }} {{ dropTarget }}</div>
         </div>
-        <div class="files-tree-footer"><span>{{ rows.length }} {{ t('个项目') }}</span><button class="icon-button" :title="t('刷新')" :disabled="!connected || !group.path" @click="guarded(() => refreshTree())"><Icon name="refresh" :size="14" /></button></div>
+        <div class="files-tree-footer"><span>{{ rows.length }} {{ t('个项目') }}<template v-if="selectedEntries.length > 1"> · {{ t('已选 {n} 项', { n: selectedEntries.length }) }}</template></span><button class="icon-button" :title="t('刷新')" :disabled="!connected || !group.path" @click="guarded(() => refreshTree())"><Icon name="refresh" :size="14" /></button></div>
       </aside>
       <div class="files-divider" role="separator" aria-orientation="vertical" :aria-label="t('调整文件树宽度')" @pointerdown="resize" />
       <main class="files-content">
         <div class="files-tabs" role="tablist" :aria-label="t('打开的文件')"><div v-for="tab in group.tabs" :key="tab.path" class="files-tab" :class="{ active: group.active === tab.path }" role="tab" :aria-selected="group.active === tab.path" :title="tab.path" tabindex="0" @click="group.active = tab.path" @keydown.enter="group.active = tab.path"><FileIcon :name="tab.name" :size="14" /><span>{{ tab.name }}</span><span v-if="tab.text !== tab.saved" class="files-dirty" :title="t('未保存')">●</span><button class="icon-button" :title="t('关闭文件')" :disabled="tab.saving" @click.stop="close(tab)"><Icon name="close" :size="13" /></button></div></div>
         <div v-if="active" class="files-content-toolbar"><span :title="active.path">{{ active.path }}</span><template v-if="active.kind === 'image'"><button class="icon-button" :title="t('缩小')" @click="active.zoom = Math.max(.1, active.zoom - .25)">−</button><button class="files-zoom" :title="t('恢复缩放')" @click="active.zoom = 1">{{ Math.round(active.zoom * 100) }}%</button><button class="icon-button" :title="t('放大')" @click="active.zoom = Math.min(5, active.zoom + .25)">+</button></template><button v-else class="icon-button" :title="t('保存（Ctrl+S）')" :disabled="!connected || active.loading || active.saving || active.text === active.saved" @click="save(active)"><Icon name="save" :size="16" /></button></div>
-        <div class="files-panes"><template v-for="tab in group.tabs" :key="JSON.stringify([profileId, tab.path])"><div v-show="group.active === tab.path" class="files-pane" role="tabpanel"><div v-if="tab.loading" class="files-empty">{{ t('正在打开文件…') }}</div><template v-else><div v-if="tab.error" class="files-notice error" role="alert">{{ tab.error }}</div><div v-if="tab.kind === 'image'" class="files-image" @wheel="zoomImage(tab, $event)"><img :src="tab.data" :alt="tab.name" :style="{ width: `${tab.zoom * 100}%`, maxWidth: `${tab.zoom * 100}%` }" draggable="false" /></div><FileEditor v-else-if="tab.revision" v-model="tab.text" :path="tab.path" :active="visible && group.active === tab.path" :disabled="!connected || tab.saving" @save="save(tab)" @error="tab.error = $event" /></template></div></template><div v-if="!group.tabs.length" class="files-empty"><Icon name="folder" :size="48" /><strong>{{ t('选择文件开始浏览') }}</strong><span>{{ t('文本可编辑 · 图片可预览') }}</span></div></div>
+        <div class="files-panes"><template v-for="tab in group.tabs" :key="JSON.stringify([profileId, tab.path])"><div v-show="group.active === tab.path" class="files-pane" role="tabpanel"><div v-if="tab.loading" class="files-empty">{{ t('正在打开文件…') }}</div><template v-else><div v-if="tab.error" class="files-notice error" role="alert">{{ tab.error }}</div><div v-if="tab.kind === 'image'" class="files-image" @wheel="zoomImage(tab, $event)"><img v-if="tab.data && visible && group.active === tab.path" :src="tab.data" :alt="tab.name" :style="{ width: `${tab.zoom * 100}%`, maxWidth: `${tab.zoom * 100}%` }" draggable="false" /></div><FileEditor v-else-if="tab.revision" v-model="tab.text" :path="tab.path" :active="visible && group.active === tab.path" :disabled="!connected || tab.saving" @save="save(tab)" @error="tab.error = $event" /></template></div></template><div v-if="!group.tabs.length" class="files-empty"><Icon name="folder" :size="48" /><strong>{{ t('选择文件开始浏览') }}</strong><span>{{ t('文本可编辑 · 图片可预览') }}</span></div></div>
         <footer class="files-status"><span>{{ active?.kind === 'image' ? t('图片预览') : active?.encoding?.toUpperCase() || 'SFTP' }}</span><span v-if="active?.text !== active?.saved">{{ t('未保存') }}</span><span class="files-status-end">{{ profile?.name }}</span></footer>
       </main>
-      <FileTransfers :tasks="visibleTasks" :profile-id="profileId" :profiles="profiles" :api="api" @error="(value, id) => { getGroup(id || props.profileId).error = value; }" />
+      <FileTransfers :tasks="visibleTasks" :profile-id="profileId" :profiles="profiles" :api="api" :disabled="disabled" @error="(value, id) => { getGroup(id || props.profileId).error = value; }" />
     </div>
     <Teleport to="body">
-      <div v-if="menu" class="files-context" role="menu" :style="{ left: `${menu.x}px`, top: `${menu.y}px` }" @pointerdown.stop>
+      <div v-if="menu" :inert="disabled" class="files-context" role="menu" :style="{ left: `${menu.x}px`, top: `${menu.y}px` }" @pointerdown.stop>
         <button v-for="[icon, label] in tools" :key="icon" role="menuitem" :disabled="toolDisabled(icon!)" @click="action(icon!, $event); menu = null"><Icon :name="icon!" :size="15" />{{ t(label!) }}</button>
         <button role="menuitem" :disabled="!connected" @click="upload(true)"><Icon name="folder" :size="15" />{{ t('上传文件夹…') }}</button><hr /><button role="menuitemcheckbox" :aria-checked="showHidden" @click="showHidden = !showHidden; menu = null"><Icon name="eye" :size="15" />{{ t(showHidden ? '隐藏隐藏文件' : '显示隐藏文件') }}</button><button role="menuitem" :disabled="!connected" @click="guarded(() => refreshTree()); menu = null"><Icon name="refresh" :size="15" />{{ t('刷新') }}<kbd>F5</kbd></button>
       </div>
-      <div v-if="uploadMenu" class="files-context" role="menu" :aria-label="t('上传')" :style="{ left: `${uploadMenu.x}px`, top: `${uploadMenu.y}px` }" @pointerdown.stop>
+      <div v-if="uploadMenu" :inert="disabled" class="files-context" role="menu" :aria-label="t('上传')" :style="{ left: `${uploadMenu.x}px`, top: `${uploadMenu.y}px` }" @pointerdown.stop>
         <button role="menuitem" @click="upload(false)"><Icon name="file" :size="15" />{{ t('上传文件…') }}</button>
         <button role="menuitem" @click="upload(true)"><Icon name="folder" :size="15" />{{ t('上传文件夹…') }}</button>
       </div>
-      <div v-if="operationPrompt" class="modal-backdrop"><section class="modal files-operation" role="alertdialog" aria-modal="true" aria-labelledby="files-operation-title">
+      <div v-if="operationPrompt" :inert="disabled" class="modal-backdrop"><section class="modal files-operation" role="alertdialog" aria-modal="true" aria-labelledby="files-operation-title">
         <h2 id="files-operation-title">{{ t(operationPrompt.kind === 'move' ? '确认移动' : '确认删除') }}</h2>
         <p>{{ t(operationPrompt.kind === 'move' ? '将以下项目移动到目标目录：' : '删除以下项目？文件夹中的内容也会删除，此操作无法撤销。') }}</p>
         <ul><li v-for="entry in operationPrompt.entries" :key="entry.path"><Icon :name="entry.directory ? 'folder' : 'file'" :size="15" /><span>{{ entry.path }}</span></li></ul>
@@ -882,7 +989,7 @@ onBeforeUnmount(() => { unmounted = true; clearTimeout(snapshotTimer); clearTime
         </div>
         <div class="modal-actions"><button class="button secondary" :disabled="operationPrompt.busy" @click="operationPrompt = null">{{ t('取消') }}</button><button class="button primary" :disabled="operationPrompt.busy" data-testid="files-confirm-operation" @click="confirmOperation"><span v-if="operationPrompt.busy" class="files-btn-spinner" aria-hidden="true" />{{ t(operationPrompt.busy ? (operationPrompt.kind === 'move' ? '正在移动…' : '正在删除…') : (operationPrompt.kind === 'move' ? '确认移动' : '确认删除')) }}</button></div>
       </section></div>
-      <div v-if="closePrompt" class="modal-backdrop"><section class="modal" role="alertdialog" aria-modal="true" aria-labelledby="files-unsaved-title"><h2 id="files-unsaved-title">{{ t('保存文件修改？') }}</h2><p>{{ closePrompt.tab.path }}</p><p v-if="closePrompt.tab.error" class="files-inline-error">{{ closePrompt.tab.error }}</p><div class="modal-actions"><button class="button secondary" @click="closePrompt = null">{{ t('取消') }}</button><button class="button secondary" :disabled="closePrompt.tab.saving" @click="removeTab(closePrompt.group, closePrompt.tab)">{{ t('不保存') }}</button><button class="button primary" :disabled="closePrompt.tab.saving" @click="saveAndClose">{{ t('保存') }}</button></div></section></div>
+      <div v-if="closePrompt" :inert="disabled" class="modal-backdrop"><section class="modal" role="alertdialog" aria-modal="true" aria-labelledby="files-unsaved-title"><h2 id="files-unsaved-title">{{ t('保存文件修改？') }}</h2><p>{{ closePrompt.tab.path }}</p><p v-if="closePrompt.tab.error" class="files-inline-error">{{ closePrompt.tab.error }}</p><div class="modal-actions"><button class="button secondary" @click="closePrompt = null">{{ t('取消') }}</button><button class="button secondary" :disabled="closePrompt.tab.saving" @click="removeTab(closePrompt.group, closePrompt.tab)">{{ t('不保存') }}</button><button class="button primary" :disabled="closePrompt.tab.saving" @click="saveAndClose">{{ t('保存') }}</button></div></section></div>
     </Teleport>
   </section>
 </template>
@@ -891,7 +998,7 @@ onBeforeUnmount(() => { unmounted = true; clearTimeout(snapshotTimer); clearTime
 .files-workspace { display:grid; grid-template-columns:var(--files-width) 5px minmax(0,1fr); grid-template-rows:minmax(0,1fr) auto; flex:1; min-height:0; margin-bottom:0; padding:0; overflow:hidden; border-radius:var(--radius-lg); }
 .files-sidebar { display:flex; flex-direction:column; min-height:0; background:var(--surface-soft); min-width:0; }.files-path { position:relative; display:flex; align-items:center; gap:7px; margin:12px 10px 6px; padding:2px 8px; border:1px solid var(--surface-border); border-radius:var(--radius-sm); background:var(--surface-input); transition:border-color .16s, box-shadow .16s; }.files-path:focus-within { border-color:var(--blue); box-shadow:0 0 0 3px var(--focus-ring); }.files-path input { width:100%; min-width:0; background:transparent; border:0; outline:none; color:var(--text); padding:6px 0; font:12px var(--font-mono); }.files-path .icon-button { padding:3px; }
 .files-suggestions { position:absolute; top:100%; left:-1px; right:-1px; z-index:20; margin:4px 0 0; padding:4px; max-height:260px; overflow:auto; list-style:none; background:var(--surface-elevated); border:1px solid var(--surface-border); box-shadow:var(--shadow-elevated); border-radius:var(--radius-sm); }.files-suggestions li { display:flex; align-items:center; gap:8px; padding:7px 9px; border-radius:var(--radius-xs); font:12px var(--font-mono); overflow-wrap:anywhere; cursor:pointer; }.files-suggestions li:hover,.files-suggestions li.active { background:var(--accent-soft); color:var(--blue); }
-.files-actions { display:flex; align-items:center; justify-content:space-between; padding:4px 8px 8px; border-bottom:1px solid var(--line); }.files-actions .icon-button { padding:6px; }.files-tree { flex:1; overflow:auto; min-height:0; padding:6px 4px; position:relative; outline:none; }.files-row,.files-new { display:flex; align-items:center; gap:7px; min-height:30px; padding-right:10px; border-radius:6px; cursor:default; font-size:12px; user-select:none; transition:background .12s; }.files-row:hover { background:var(--surface); }.files-row.selected { background:var(--accent-soft); color:var(--blue); font-weight:500; }.files-row-name { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }.files-chevron { transition:transform .12s; color:var(--icon-muted); }.files-chevron.expanded { transform:rotate(90deg); }.files-chevron-space { width:12px; flex-shrink:0; }.files-row input,.files-new input { min-width:0; flex:1; border:1px solid var(--blue); color:var(--text); background:var(--surface-input); padding:4px 6px; border-radius:4px; font-size:12px; }.files-new { padding-left:31px; }.files-tree-empty { padding:20px 14px; font-size:12px; color:var(--muted); }.files-inline-error { color:var(--red); font-size:12px; padding:5px 12px; overflow-wrap:anywhere; }.files-loading { margin-left:auto; }.files-tree-footer { padding:5px 10px 5px 14px; display:flex; align-items:center; justify-content:space-between; color:var(--muted); font-size:11px; border-top:1px solid var(--line); }.files-tree-footer .icon-button { padding:5px; }.drop-active { outline:2px solid var(--blue); outline-offset:-2px; }.files-drop-label { position:sticky; bottom:0; padding:8px 10px; margin:0 8px; background:var(--accent-soft); border:1px solid var(--blue); border-radius:var(--radius-xs); color:var(--blue); font-size:11px; overflow-wrap:anywhere; }
+.files-actions { display:flex; align-items:center; justify-content:space-between; padding:4px 8px 8px; border-bottom:1px solid var(--line); }.files-actions .icon-button { padding:6px; }.files-tree { flex:1; overflow:auto; min-height:0; padding:6px 4px; position:relative; outline:none; overflow-anchor:none; }.files-row,.files-new { display:flex; align-items:center; gap:7px; height:var(--file-row-height); padding-right:10px; border-radius:6px; cursor:default; font-size:12px; user-select:none; transition:background .12s; }.files-row:hover { background:var(--surface); }.files-row.selected { background:var(--accent-soft); color:var(--blue); font-weight:500; }.files-row-name { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }.files-chevron { transition:transform .12s; color:var(--icon-muted); }.files-chevron.expanded { transform:rotate(90deg); }.files-chevron-space { width:12px; flex-shrink:0; }.files-row input,.files-new input { min-width:0; flex:1; border:1px solid var(--blue); color:var(--text); background:var(--surface-input); padding:4px 6px; border-radius:4px; font-size:12px; }.files-new { padding-left:31px; }.files-tree-empty { padding:20px 14px; font-size:12px; color:var(--muted); }.files-inline-error { color:var(--red); font-size:12px; padding:5px 12px; overflow-wrap:anywhere; }.files-loading { margin-left:auto; }.files-tree-footer { padding:5px 10px 5px 14px; display:flex; align-items:center; justify-content:space-between; color:var(--muted); font-size:11px; border-top:1px solid var(--line); }.files-tree-footer .icon-button { padding:5px; }.drop-active { outline:2px solid var(--blue); outline-offset:-2px; }.files-drop-label { position:sticky; bottom:0; padding:8px 10px; margin:0 8px; background:var(--accent-soft); border:1px solid var(--blue); border-radius:var(--radius-xs); color:var(--blue); font-size:11px; overflow-wrap:anywhere; }
 .files-divider { background:var(--line); cursor:col-resize; touch-action:none; transition:background .15s; }.files-divider:hover { background:var(--blue); }.files-content { min-width:0; min-height:0; display:flex; flex-direction:column; background:var(--surface-input); }.files-tabs { height:38px; display:flex; flex-shrink:0; overflow:auto hidden; background:var(--surface-soft); border-bottom:1px solid var(--line); }.files-tab { display:flex; align-items:center; gap:7px; padding:0 8px 0 13px; border-right:1px solid var(--line); border-top:2px solid transparent; min-width:125px; max-width:235px; color:var(--muted); cursor:pointer; font-size:12px; transition:background .12s, color .12s; }.files-tab:hover { color:var(--text); background:var(--surface); }.files-tab.active { color:var(--text); font-weight:500; border-top-color:var(--blue); background:var(--surface-input); }.files-tab>span:first-of-type { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }.files-tab .icon-button { margin-left:auto; padding:3px; }.files-dirty { color:var(--amber); font-size:8px; }.files-content-toolbar { height:34px; padding:0 12px; display:flex; align-items:center; gap:6px; border-bottom:1px solid var(--line); font-family:var(--font-mono); font-size:11px; color:var(--muted); }.files-content-toolbar>span { flex:1; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }.files-content-toolbar .icon-button { padding:4px; }.files-zoom { border:0; background:none; color:var(--muted); font-family:var(--font-mono); font-size:11px; }.files-panes { flex:1; min-height:0; position:relative; }.files-pane { position:absolute; inset:0; display:flex; flex-direction:column; min-height:0; }.file-editor { flex:1; min-height:0; overflow:hidden; }.files-empty { height:100%; display:flex; flex-direction:column; justify-content:center; align-items:center; gap:14px; color:var(--muted); font-size:12px; }.files-empty>svg { opacity:.45; margin-bottom:4px; }.files-empty strong { font-size:15px; font-weight:600; color:var(--text); }.files-image { flex:1; min-height:0; overflow:auto; padding:24px; background:repeating-conic-gradient(var(--surface-soft) 0% 25%,var(--surface-input) 0% 50%) 50% / 20px 20px; }.files-image img { display:block; height:auto; margin:auto; object-fit:contain; }.files-status { display:flex; align-items:center; gap:15px; height:26px; padding:0 12px; font-family:var(--font-mono); font-size:11px; background:var(--surface-soft); color:var(--muted); border-top:1px solid var(--line); }.files-status-end { margin-left:auto; }.files-notice { display:flex; align-items:center; gap:10px; padding:9px 12px; margin-bottom:8px; font-size:12px; background:var(--surface-soft); border:1px solid var(--line); border-radius:var(--radius-sm); overflow-wrap:anywhere; }.files-notice.error { color:var(--red); background:var(--red-soft); border-color:var(--red-border); }.files-notice>.icon-button { margin-left:auto; }.files-pane>.files-notice { margin:0; border-radius:0; }
 .files-context { position:fixed; z-index:1500; width:220px; padding:5px; border:1px solid var(--surface-border); border-radius:var(--radius-sm); background:var(--surface-elevated); box-shadow:var(--shadow-elevated); }.files-context button { display:flex; width:100%; align-items:center; gap:10px; padding:7px 10px; border:0; background:none; color:var(--text); font-size:12px; text-align:left; border-radius:var(--radius-xs); }.files-context button:hover:not(:disabled) { background:var(--accent-soft); color:var(--blue); }.files-context kbd { margin-left:auto; font-family:var(--font-mono); font-size:10px; color:var(--muted); }.files-context hr { border:0; border-top:1px solid var(--line); margin:4px; }
 .files-actions { padding-inline:6px; }.files-actions .icon-button { width:28px; height:28px; min-width:24px; flex:0 1 28px; padding:4px; }.files-moving * { cursor:not-allowed!important; }.files-moving.files-move-allowed * { cursor:move!important; }.files-row.drop-active { background:var(--accent-soft); color:var(--blue); }.files-drop-label { pointer-events:none; }.files-operation ul { list-style:none; padding:0; max-height:220px; overflow:auto; }.files-operation li { display:flex; gap:8px; align-items:start; margin:8px 0; overflow-wrap:anywhere; }.files-operation li svg { flex-shrink:0; }.files-operation-target { overflow-wrap:anywhere; }
